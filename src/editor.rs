@@ -1,0 +1,353 @@
+use crate::{
+    history::{History, Settings},
+    shell::Session,
+    terminal,
+};
+use nix::poll::{PollFd, PollFlags, poll};
+use nix::sys::termios::{self, LocalFlags, SetArg, SpecialCharacterIndices as C, Termios};
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::{env, fs, io};
+use unicode_width::UnicodeWidthChar;
+
+struct Editing(Termios);
+
+impl Editing {
+    fn begin() -> io::Result<Self> {
+        let saved = termios::tcgetattr(io::stdin())?;
+        let mut mode = saved.clone();
+        // 保留 ISIG，让控制终端继续发送 Ctrl+C。执行前恢复原属性。
+        mode.local_flags
+            .remove(LocalFlags::ECHO | LocalFlags::ICANON);
+        mode.control_chars[C::VMIN as usize] = 1;
+        mode.control_chars[C::VTIME as usize] = 0;
+        termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &mode)?;
+        Ok(Self(saved))
+    }
+}
+impl Drop for Editing {
+    fn drop(&mut self) {
+        if let Err(e) = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0) {
+            eprintln!("rush: 退出编辑模式: {e}");
+        }
+    }
+}
+
+pub struct Editor {
+    settings: Settings,
+    pub history: History,
+}
+
+pub enum Input {
+    Line(Vec<u8>),
+    Cancel,
+    Eof,
+}
+
+impl Editor {
+    pub fn new() -> Self {
+        let mut settings = Settings::load();
+        settings.highlight &= env::var_os("NO_COLOR").is_none();
+        let history = History::new(&settings);
+        Self { settings, history }
+    }
+
+    pub fn read(&self, reader: &mut impl Read, session: &mut Session) -> io::Result<Input> {
+        let _mode = Editing::begin()?;
+        let mut out = io::stderr().lock();
+        write!(out, "rush> ")?;
+        let lines = &self.history.lines;
+        let mut index = lines.len();
+        let mut draft = Vec::new();
+        let mut line = Vec::new();
+        let mut pos = 0;
+        let mut escape = Vec::new();
+        let stdin = io::stdin();
+        loop {
+            session.jobs.refresh();
+            if terminal::interrupted() {
+                writeln!(out, "^C")?;
+                return Ok(Input::Cancel);
+            }
+            let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, 100u16) {
+                Ok(0) => {
+                    escape.clear();
+                    continue;
+                }
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(e.into()),
+                _ => {}
+            }
+            let mut key = [0u8];
+            if reader.read(&mut key)? == 0 {
+                return Ok(Input::Eof);
+            }
+            let byte = key[0];
+            if !escape.is_empty() {
+                escape.push(byte);
+                if matches!(escape.as_slice(), b"\x1b[" | b"\x1bO")
+                    || (byte.is_ascii_digit() || byte == b';') && escape.len() < 12
+                {
+                    continue;
+                }
+            }
+            let code = match escape.as_slice() {
+                b"\x1b[A" => 16,
+                b"\x1b[B" => 14,
+                b"\x1b[D" => 2,
+                b"\x1b[C" => 6,
+                b"\x1b[H" | b"\x1bOH" => 1,
+                b"\x1b[F" | b"\x1bOF" => 5,
+                b"\x1b[3~" => 4,
+                [] => byte,
+                _ => 0,
+            };
+            escape.clear();
+            match code {
+                27 => {
+                    escape.push(code);
+                    continue;
+                }
+                10 | 13 => {
+                    writeln!(out)?;
+                    return Ok(Input::Line(line));
+                }
+                4 if line.is_empty() => {
+                    writeln!(out)?;
+                    return Ok(Input::Eof);
+                }
+                1 => pos = 0,
+                5 => pos = line.len(),
+                2 => pos = left(&line, pos),
+                6 => pos = right(&line, pos),
+                8 | 127 => {
+                    let start = left(&line, pos);
+                    line.drain(start..pos);
+                    pos = start;
+                }
+                4 => {
+                    line.drain(pos..right(&line, pos));
+                }
+                21 => {
+                    line.drain(..pos);
+                    pos = 0;
+                }
+                11 => line.truncate(pos),
+                16 | 14 => {
+                    if index == lines.len() {
+                        draft.clone_from(&line);
+                    }
+                    index = if code == 16 {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(lines.len())
+                    };
+                    line = lines
+                        .get(index)
+                        .map_or_else(|| draft.clone(), |s| s.as_bytes().to_vec());
+                    pos = line.len();
+                }
+                9 if self.settings.completion && pos == line.len() => {
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        let matches = candidates(text);
+                        if let [suffix] = matches.as_slice() {
+                            line.extend_from_slice(suffix.as_bytes());
+                            pos = line.len();
+                        } else if !matches.is_empty() {
+                            writeln!(out, "\n{}", matches.join("  "))?;
+                        }
+                    }
+                }
+                32..=255 => {
+                    line.insert(pos, code);
+                    pos += 1;
+                }
+                _ => continue,
+            }
+            // 显示替换字符时仍按原始字节提交，避免无效 UTF-8 隐藏后续输入。
+            let text = String::from_utf8_lossy(&line);
+            let display_pos = if matches!(text, std::borrow::Cow::Borrowed(_)) {
+                pos
+            } else {
+                String::from_utf8_lossy(&line[..pos]).len()
+            };
+            redraw(&mut out, &text, display_pos, self.settings.highlight)?;
+        }
+    }
+}
+
+fn left(line: &[u8], pos: usize) -> usize {
+    let mut start = pos.saturating_sub(1);
+    while start > 0 && matches!(line.get(start), Some(128..=191)) {
+        start -= 1;
+    }
+    start
+}
+fn right(line: &[u8], pos: usize) -> usize {
+    let mut end = (pos + 1).min(line.len());
+    while matches!(line.get(end), Some(128..=191)) {
+        end += 1;
+    }
+    end
+}
+
+fn columns() -> usize {
+    let mut size = nix::libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ 只写入有效的 winsize，fd 2 是当前终端输出。
+    if unsafe { nix::libc::ioctl(2, nix::libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 8 {
+        usize::from(size.ws_col)
+    } else {
+        80
+    }
+}
+
+fn redraw(out: &mut impl Write, text: &str, pos: usize, color: bool) -> io::Result<()> {
+    let width = columns() - 8;
+    let mut start = pos;
+    let mut cursor = 0;
+    for (i, c) in text.get(..pos).unwrap_or_default().char_indices().rev() {
+        let w = c.width().unwrap_or(1);
+        if cursor + w > width {
+            break;
+        }
+        start = i;
+        cursor += w;
+    }
+    let mut render = String::from("\r\x1b[2Krush> ");
+    let mut quote = None;
+    let mut escaped = false;
+    let mut command = true;
+    let mut in_word = false;
+    let mut used = 0;
+    let mut style = 0;
+    for (i, c) in text.char_indices() {
+        let next = if escaped {
+            escaped = false;
+            command = false;
+            32
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+            32
+        } else if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            }
+            32
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+            32
+        } else if "|&<>".contains(c) {
+            command = matches!(c, '|' | '&');
+            35
+        } else if c == '$' {
+            33
+        } else if c == ' ' {
+            if in_word {
+                command = false
+            }
+            0
+        } else if command {
+            36
+        } else {
+            0
+        };
+        in_word = quote.is_some() || !" |&<>".contains(c);
+        if i < start {
+            continue;
+        }
+        used += c.width().unwrap_or(1);
+        if used > width {
+            break;
+        }
+        if color && style != next {
+            render.push_str(&format!("\x1b[{next}m"));
+        }
+        style = next;
+        render.push(if c.is_control() { '�' } else { c });
+    }
+    if color && style != 0 {
+        render.push_str("\x1b[0m");
+    }
+    write!(out, "{render}\r\x1b[{}C", 6 + cursor)
+}
+
+fn candidates(text: &str) -> Vec<String> {
+    let token = text
+        .rsplit([' ', '|', '&', '<', '>'])
+        .next()
+        .unwrap_or_default();
+    if token.is_empty() || token.contains(['\\', '\'', '"', '$']) {
+        return Vec::new();
+    }
+    let prefix = text.strip_suffix(token).unwrap_or_default().trim_end();
+    let command = (prefix.is_empty() || prefix.ends_with(['|', '&'])) && !token.contains('/');
+    let mut options = std::collections::BTreeSet::new();
+    let (dir, base) = token.rsplit_once('/').map_or((".", token), |(d, b)| {
+        (if d.is_empty() { "/" } else { d }, b)
+    });
+    let dirs = if command {
+        for name in ["cd", "pwd", "exit", "jobs", "fg", "bg"] {
+            if name.starts_with(base) {
+                options.insert(name.to_string());
+            }
+        }
+        env::split_paths(&env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into()))
+            .map(|dir| {
+                if dir.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    dir
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![Path::new(dir).to_owned()]
+    };
+    for path in dirs {
+        let Ok(entries) = fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(mut name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.starts_with(base) || name.chars().any(char::is_control) {
+                continue;
+            }
+            let Ok(meta) = entry.path().metadata() else {
+                continue;
+            };
+            if command && (!meta.is_file() || meta.permissions().mode() & 0o111 == 0) {
+                continue;
+            }
+            if meta.is_dir() {
+                name.push('/');
+            }
+            options.insert(name);
+        }
+    }
+    if options.len() != 1 {
+        return options.into_iter().take(30).collect();
+    }
+    let mut suffix = String::new();
+    if let Some(rest) = options.first().and_then(|s| s.strip_prefix(base)) {
+        for c in rest.chars() {
+            if !c.is_alphanumeric() && !"._-/".contains(c) {
+                suffix.push('\\');
+            }
+            suffix.push(c);
+        }
+        if !rest.ends_with('/') {
+            suffix.push(' ');
+        }
+    }
+    vec![suffix]
+}

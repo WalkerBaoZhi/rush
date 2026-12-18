@@ -1,4 +1,6 @@
+mod editor;
 mod executor;
+mod history;
 mod jobs;
 mod parser;
 mod shell;
@@ -31,6 +33,8 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 暂不支持变量赋值、命令替换、通配符和多行命令。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
+交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
+配置: $XDG_CONFIG_HOME/rush/config（默认 ~/.config/rush/config）。
 用法或语法错误返回 2，无法执行返回 126，找不到程序返回 127。";
 
 fn main() -> ExitCode {
@@ -78,6 +82,31 @@ fn read_commands() -> io::Result<u8> {
     let mut session = Session::default();
     if interactive {
         session.jobs.tty = terminal::init()?;
+    }
+    if interactive
+        && session.jobs.tty
+        && io::stderr().is_terminal()
+        && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty())
+    {
+        let mut editor = editor::Editor::new();
+        loop {
+            match editor.read(&mut reader, &mut session)? {
+                editor::Input::Cancel => session.status = 130,
+                editor::Input::Eof => break,
+                editor::Input::Line(line) => {
+                    let outcome = session.execute(&line);
+                    if matches!(outcome, Outcome::Exit) {
+                        break;
+                    }
+                    if matches!(outcome, Outcome::Continue)
+                        && let Ok(text) = std::str::from_utf8(&line)
+                    {
+                        editor.history.record(text);
+                    }
+                }
+            }
+        }
+        return Ok(session.status);
     }
     let mut line = Vec::new();
     'repl: loop {

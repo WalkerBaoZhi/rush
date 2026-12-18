@@ -1,7 +1,8 @@
 [package]
 name = "rush"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["signal", "term", "process", "poll", "fs"] }
+unicode-width = { version = "0.2.3", default-features = false }

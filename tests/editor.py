@@ -1,0 +1,117 @@
+"""Run under the isolated HOME and PATH from tests/shell.rs."""
+import os
+import pty
+import select
+import signal
+import sys
+import time
+import termios
+from pathlib import Path
+from contextlib import contextmanager
+
+home = Path.cwd()
+config = home / 'config/rush/config'
+history = home / 'state/rush/history'
+config.parent.mkdir(parents=True)
+(home / '中文 file').write_text('file contents\n')
+probe = home / 'probe'
+probe.write_text('#!/bin/sh\necho "result:$1"\n')
+probe.chmod(0o700)
+
+
+@contextmanager
+def shell():
+    pid, fd = pty.fork()
+    if not pid:
+        os.environ.update(TERM='xterm', XDG_CONFIG_HOME=str(home / 'config'),
+                          XDG_STATE_HOME=str(home / 'state'))
+        os.execv(sys.argv[1], [sys.argv[1]])
+
+    def run(keys=b''):
+        if keys:
+            os.write(fd, keys)
+        data = b''
+        end = time.monotonic() + 1
+        while not data.endswith(b'rush> '):
+            assert select.select([fd], [], [], max(0, end-time.monotonic()))[0], data
+            data += os.read(fd, 4096)
+        return data
+
+    run.fd = fd
+    run.pid = pid
+    try:
+        yield run
+        os.write(fd, b'exit 0\n')
+        assert os.waitpid(pid, 0)[1] == 0
+        pid = 0
+    finally:
+        if pid:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+        os.close(fd)
+
+
+with shell() as run:
+    run()
+    data = run(b'pro\t ac\x1b[Db\n')
+    assert b'result:abc\r\n' in data and b'\x1b[3' in data, data
+    assert b'result:abc\r\n' in run(b'\x1b[A\n')
+    assert b'file contents\r\n' in run('/bin/cat 中\t\n'.encode())
+    assert b'result:ok\r\n' in run(b'probe ok\n')
+    assert 'result:你好'.encode() in run('probe 你错\x7f好\n'.encode())
+    assert b'result:draft' in run(b'probe draft\x1b[A\x1b[B\n')
+    assert b'result:ok' in run(b'probe ok | /bin/cat\n')
+    os.write(run.fd, b'/bin/sleep 10\n')
+    end = time.monotonic() + 1
+    while os.tcgetpgrp(run.fd) == run.pid:
+        assert time.monotonic() < end
+        time.sleep(.01)
+    flags = termios.tcgetattr(run.fd)[3]
+    assert flags & termios.ECHO and flags & termios.ICANON
+    run(b'\x1a')
+    assert b'Stopped' in run(b'jobs\n')
+    assert b'Running' in run(b'bg\n')
+    os.write(run.fd, b'fg\n')
+    end = time.monotonic() + 1
+    while os.tcgetpgrp(run.fd) == run.pid:
+        assert time.monotonic() < end
+        time.sleep(.01)
+    run(b'\x03')
+    assert b'result:130' in run(b'probe $?\n')
+    os.write(run.fd,b'probe cancel')
+    time.sleep(.02)
+    run(b'\x03')
+    assert b'result:130' in run(b'probe $?\n')
+assert not history.exists()
+
+config.write_text('history=file\nhighlight=false\n')
+with shell() as run:
+    run()
+    assert b'\x1b[3' not in run(b'probe saved\n')
+    run(b' probe private\n')
+    run(b'probe token=example\n')
+assert history.read_text() == 'probe saved\n'
+assert history.stat().st_mode & 0o077 == 0
+with shell() as run:
+    run()
+    assert b'result:saved\r\n' in run(b'\x1b[A\n')
+config.write_bytes(b'history=file\n\xff')
+with shell() as run:
+    assert b'config' in run()
+    assert b'result:ok\r\n' in run(b'probe ok\n')
+assert history.read_text() == 'probe saved\n'
+config.write_text('history=off\ncompletion=false\n')
+with shell() as run:
+    run()
+    run(b'probe ignored\n')
+    assert b'result:' not in run(b'\x1b[A\n')
+    assert b'result:' not in run(b'pro\t test\n')
+history.chmod(0o644)
+config.write_text('history=file\n')
+with shell() as run:
+    assert b'history' in run()
+    assert b'result:ok' in run(b'probe ok\n')
+assert history.read_text() == 'probe saved\n'

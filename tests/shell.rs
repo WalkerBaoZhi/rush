@@ -637,3 +637,35 @@ fn invalid_executable_never_falls_back_to_an_interpreter() {
         assert!(!s.0.join("marker").exists());
     }
 }
+
+#[test]
+fn interactive_editor() {
+    let s = Sandbox::new();
+    let out = s.launch(
+        "/usr/bin/python3",
+        &[
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+        ],
+        b"",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    check(out, 0, b"", "");
+}
+
+#[test]
+fn noninteractive_ignores_editor_files() {
+    let s = Sandbox::new();
+    let dir = s.0.join(".config/rush");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config"), b"invalid\n").unwrap();
+    s.program("probe", "echo ok");
+    check(s.run(&["probe"], b""), 0, b"ok\n", "");
+    check(s.run(&["-c", "probe"], b""), 0, b"ok\n", "");
+    check(s.run(&[], b"probe\n"), 0, b"ok\n", "");
+    assert!(!s.0.join(".local").exists());
+}

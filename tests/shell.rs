@@ -1,0 +1,328 @@
+use std::ffi::OsStr;
+use std::fs::{self, File, Permissions};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rush-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn program(&self, name: impl AsRef<OsStr>, body: &str) {
+        let file = self.0.join(name.as_ref());
+        fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(file, Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn run(&self, args: &[&str], input: &[u8]) -> Output {
+        self.invoke(args, input)
+    }
+
+    fn invoke(&self, args: &[impl AsRef<OsStr>], input: &[u8]) -> Output {
+        self.launch(env!("CARGO_BIN_EXE_rush"), args, input)
+    }
+
+    fn launch(&self, binary: &str, args: &[impl AsRef<OsStr>], input: &[u8]) -> Output {
+        let stdin = self.0.join("input");
+        fs::write(&stdin, input).unwrap();
+        Command::new("/usr/bin/timeout")
+            .args(["-k", "1s", "5s", binary])
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("PWD", &self.0)
+            .env("PATH", &self.0)
+            .current_dir(&self.0)
+            .stdin(File::open(stdin).unwrap())
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn check(out: Output, code: i32, stdout: &[u8], error: &str) {
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    assert_eq!(out.stdout, stdout, "{out:?}");
+    if error.is_empty() {
+        assert!(out.stderr.is_empty(), "{out:?}");
+    } else {
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(error),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn sudo_only_records_arguments() {
+    let s = Sandbox::new();
+    s.program("sudo", r#"printf '%s\0' "$@" > args"#);
+    check(s.run(&["sudo", "apt", "update"], b""), 0, b"", "");
+    assert_eq!(fs::read(s.0.join("args")).unwrap(), b"apt\0update\0");
+}
+
+#[test]
+fn raw_arguments_and_streams() {
+    let s = Sandbox::new();
+    s.program(
+        "probe",
+        r#"printf '%s\0' "$@"; echo diagnostic >&2; exit 42"#,
+    );
+    let args = ["--", "probe", "a b", "", "*", "|"].map(OsStr::new);
+    let out = s.invoke(&[&args[..], &[OsStr::from_bytes(b"\xff")]].concat(), b"");
+    assert_eq!(out.stderr, b"diagnostic\n");
+    check(out, 42, b"a b\0\0*\0|\0\xff\0", "diagnostic");
+}
+
+#[test]
+fn single_program_path_is_opaque() {
+    let s = Sandbox::new();
+    for name in [
+        OsStr::new("a b"),
+        OsStr::new("中文"),
+        OsStr::from_bytes(b"x\xfe"),
+    ] {
+        s.program(name, "echo ok");
+        check(s.invoke(&[s.0.join(name)], b""), 0, b"ok\n", "");
+    }
+}
+
+#[test]
+fn launch_failures() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("blocked"), "").unwrap();
+    check(s.run(&["gti", "status"], b""), 127, b"", "gti");
+    check(s.run(&["blocked"], b""), 126, b"", "blocked");
+}
+
+#[test]
+fn reject_whole_command_before_execution() {
+    let s = Sandbox::new();
+    s.program("touch", ": > marker");
+    for syntax in [
+        "| wc -l",
+        "; echo",
+        "&& echo",
+        "> file",
+        "'a",
+        "$HOME",
+        "*",
+        "\\",
+        "\necho",
+        "~",
+        "'ok' | wc",
+        "\"$HOME\"",
+        "\"unfinished",
+        "a # comment",
+        "`pwd`",
+    ] {
+        let line = format!("touch marker {syntax}");
+        check(s.run(&["-c", &line], b""), 2, b"", "rush");
+        assert!(!s.0.join("marker").exists());
+    }
+}
+
+#[test]
+fn session_directory_and_recovery() {
+    let s = Sandbox::new();
+    let sub = s.0.join("sub");
+    fs::create_dir(&sub).unwrap();
+    s.program("whereami", "pwd");
+    let cwd = format!("{}\n", s.0.display());
+    check(s.run(&["-c", "pwd"], b""), 0, cwd.as_bytes(), "");
+    let expected = format!("{0}\n{0}\n{0}\n", sub.display());
+    check(
+        s.run(&[], b"cd sub\npwd\ncd missing\npwd\nwhereami\nexit\ngti\n"),
+        0,
+        expected.as_bytes(),
+        "missing",
+    );
+    check(s.run(&[], b"cd missing\nexit\n"), 1, b"", "missing");
+}
+
+#[test]
+fn last_status_and_eof() {
+    let s = Sandbox::new();
+    s.program("fail", "exit 42");
+    check(s.run(&[], b"fail\n\nexit\n"), 42, b"", "");
+    check(s.run(&[], b"fail"), 42, b"", "");
+    check(s.run(&[], b""), 0, b"", "");
+    check(s.run(&["-c", "exit 7"], b""), 7, b"", "");
+    check(s.run(&[], b"pwd | bad\n"), 2, b"", "rush");
+}
+
+#[test]
+fn options_and_forced_external_programs() {
+    let s = Sandbox::new();
+    for args in [
+        &["-a", "task"][..],
+        &["--"],
+        &["-c"],
+        &["-c", "pwd", "extra"],
+        &["-x"],
+    ] {
+        check(s.run(args, b""), 2, b"", "rush");
+    }
+    s.program("pwd", "echo external");
+    check(s.run(&["--", "pwd"], b""), 0, b"external\n", "");
+    let help = s.run(&["--help"], b"");
+    assert!(help.status.success() && help.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("-c"));
+}
+
+#[test]
+fn child_environment_tracks_cd() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("sub")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/printenv", s.0.join("printenv")).unwrap();
+    let expected = format!("{0}/sub\n{0}\n", s.0.display());
+    check(
+        s.run(&[], b"cd sub\nprintenv PWD\ncd\nprintenv PWD\n"),
+        0,
+        expected.as_bytes(),
+        "",
+    );
+}
+
+#[test]
+fn child_can_read_shared_stdin() {
+    let s = Sandbox::new();
+    s.program("readline", r#"read -r line; echo "$1:$line""#);
+    check(
+        s.run(&[], b"readline\t first\ndata\nexit 9\n"),
+        9,
+        b"first:data\n",
+        "",
+    );
+    check(
+        s.run(&["-c", " readline   second "], b"data\n"),
+        0,
+        b"second:data\n",
+        "",
+    );
+}
+
+#[test]
+fn builtin_usage_errors_are_recoverable() {
+    let s = Sandbox::new();
+    for line in [
+        "exit 256",
+        "exit bad",
+        "exit 1 2",
+        "pwd extra",
+        "cd one two",
+    ] {
+        check(s.run(&["-c", line], b""), 2, b"", "rush");
+    }
+    check(s.run(&[], b"exit bad\nexit 5\n"), 5, b"", "exit");
+}
+
+#[test]
+fn invalid_stdin_syntax_stops_before_following_lines() {
+    let s = Sandbox::new();
+    s.program("touch", ": > marker");
+    check(
+        s.run(&[], b"cat <<END\ntouch marker\nEND\n"),
+        2,
+        b"",
+        "rush",
+    );
+    assert!(!s.0.join("marker").exists());
+}
+
+#[test]
+fn quoting_matches_reference_shell() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '%s\0' "$@""#);
+    for line in [
+        r#"probe '' "" a''b ""'' end"#,
+        r#"pr'ob'"e" one" two "'three' 四\ 五"#,
+        r#"probe '|\$HOME*' \| \* \$HOME \# \~ "#,
+        r#"probe "a\qb" "a\\b" "a\"b" "\$HOME" "'x'" "#,
+        r#"probe 'a'\''b' "a | b" a\ b \; \" \' \\"#,
+        "probe\t'a\tb'\t\"  \"",
+    ] {
+        let expected = s.launch("/bin/sh", &["-c", line], b"");
+        assert!(
+            expected.status.success() && expected.stderr.is_empty(),
+            "{expected:?}"
+        );
+        check(s.run(&["-c", line], b""), 0, &expected.stdout, "");
+    }
+}
+
+#[test]
+fn quoted_paths_and_raw_bytes() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("a b")).unwrap();
+    s.program("my probe", r#"printf '%s\n' "$1""#);
+    let cwd = format!("{}/a b\n", s.0.display());
+    check(s.run(&[], b"cd 'a b'\np\"w\"d\n"), 0, cwd.as_bytes(), "");
+    check(s.run(&[], b"'my probe' 'a \xff'\n"), 0, b"a \xff\n", "");
+}
+
+#[test]
+fn malformed_input_never_starts_program() {
+    let s = Sandbox::new();
+    s.program("touch", ": > marker");
+    for (line, message) in [
+        ("touch 'bad", "单引号"),
+        ("touch \"bad", "双引号"),
+        ("touch bad\\", "反斜杠"),
+    ] {
+        check(s.run(&["-c", line], b""), 2, b"", message);
+        assert!(!s.0.join("marker").exists());
+    }
+    check(s.run(&[], b"touch '\0'\n"), 2, b"", "rush");
+    assert!(!s.0.join("marker").exists());
+}
+
+#[test]
+fn adjacent_fragments_preserve_word_boundaries() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '%s\0' "$@""#);
+    let fragments = [
+        "a",
+        "''",
+        "\"\"",
+        "'a b'",
+        "\"中文\"",
+        "\\ ",
+        "\\|",
+        "'*'",
+        "\"\\q\"",
+        "\\\\",
+    ];
+    let mut line = String::from("probe");
+    for left in fragments {
+        for middle in fragments {
+            for right in fragments {
+                line.push(' ');
+                line.push_str(left);
+                line.push_str(middle);
+                line.push_str(right);
+            }
+        }
+    }
+    let expected = s.launch("/bin/sh", &["-c", &line], b"");
+    assert!(expected.status.success() && expected.stderr.is_empty());
+    assert_eq!(expected.stdout.iter().filter(|&&b| b == 0).count(), 1000);
+    check(s.run(&["-c", &line], b""), 0, &expected.stdout, "");
+}

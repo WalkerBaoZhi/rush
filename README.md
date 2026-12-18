@@ -1,5 +1,7 @@
 # Rush
 
+[![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+
 Rush 是用 Rust 编写的独立 Linux Shell。它的长期目标是让 Unix 命令和多步 AI Agent 共用一个提示符。无论是否联网、是否配置模型密钥，普通命令都应能独立执行。
 
 **当前开发版本为 v0.5.0，已支持交互编辑和作业控制。** 你可以直接运行外部程序，也可以让 Rush 解析管道、重定向和逻辑运算。当前版本没有接入模型，暂不支持 `-a` 或自然语言分发。
@@ -131,3 +133,7 @@ cargo test --workspace --locked --offline
 | v0.9–v1.0 | 计划中 | 本地意图识别、共享会话、上下文管理和登录兼容性验证 |
 
 [文档索引](docs/README.md) · [项目计划](docs/project-plan-2026-12-18.md) · [进度与待办](docs/progress.md) · [开发指南](AGENTS.md)
+
+## 许可证
+
+Rush 采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识符 `GPL-3.0-only`），仅适用第 3 版。第三方依赖按各自的许可证授权。

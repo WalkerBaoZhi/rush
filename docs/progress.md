@@ -26,11 +26,13 @@
 | v0.5 实现 | 2026-12-18 [单行编辑器](../src/editor.rs)、[配置与历史](../src/history.rs)加入行内编辑、命令与路径补全、语法高亮和可选跨会话历史。默认内存模式，新增 unicode-width 0.2.3 |
 | v0.5 验收 | Debian WSL2 下 31 项集成测试通过。旧版将 Tab 和方向键当成命令文本。新增[编辑器控制终端测试](../tests/editor.py)连续通过 20 轮，验证中文编辑、含空格路径、历史、配置损坏、权限回退和作业控制。非交互入口忽略编辑器配置 |
 
+- 2026-12-18 采用 [GNU GPL 第 3 版](../LICENSE)（`GPL-3.0-only`），同步 Cargo 包元数据、项目首页和项目计划。
+
 ## 当前环境与限制
 
 - 稳定版 rustc 和 Cargo 均为 1.100.1，rustfmt 1.11.0，Clippy 0.1.100。由 rustup 管理，常用工具已链接到 `~/.local/bin`。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 均正常退出。另通过 `cargo build --offline`。集成测试使用 Python 3 控制 PTY、/bin/sh、Linux procfs 和 GNU coreutils，见[环境检查](../AGENTS.md#4-按环境选择命令)。
-- 本地 Git 分支为 `main`，`origin` 指向 [WalkerBaoZhi/rush](https://github.com/WalkerBaoZhi/rush) 私有仓库。SSH 域名解析失败，改用 HTTPS 和仓库级 GitHub CLI 凭据助手。初始化时 `git ls-remote origin` 成功，远端为空。首次提交包含工程骨架和项目文档，本地提交为 `9107447`，当时未推送。v0.1–v0.2 已在 `fc86e31` 提交并推送至 `origin/main`。v0.3 与 FIFO 修复已在 `bc0e9ba` 提交并推送。v0.4 作业控制与[项目首页](../README.md)已在 `351650a` 提交并推送。v0.5 交互编辑、测试和文档合并为一次提交，推送目标为 `origin/main`。
+- 本地 Git 分支为 `main`，`origin` 指向 [WalkerBaoZhi/rush](https://github.com/WalkerBaoZhi/rush) 私有仓库。SSH 域名解析失败，改用 HTTPS 和仓库级 GitHub CLI 凭据助手。初始化时 `git ls-remote origin` 成功，远端为空。首次提交包含工程骨架和项目文档，本地提交为 `9107447`，当时未推送。v0.1–v0.2 已在 `fc86e31` 提交并推送至 `origin/main`。v0.3 与 FIFO 修复已在 `bc0e9ba` 提交并推送。v0.4 作业控制与[项目首页](../README.md)已在 `351650a` 提交并推送。v0.5 已在 `766cf04` 提交并推送。许可证变更单独提交，推送目标为 `origin/main`。
 
 ## 待办
 

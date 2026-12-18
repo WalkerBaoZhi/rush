@@ -2,6 +2,7 @@
 name = "rush"
 version = "0.5.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["signal", "term", "process", "poll", "fs"] }

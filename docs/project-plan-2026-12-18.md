@@ -248,7 +248,7 @@ v0.5 增加 unicode-width 0.2.3（禁用默认功能），用于计算终端列�
 
 v0.4 使用 nix 0.32 的 process、signal、term、poll 和 fs 功能。标准库缺少完整的终端前台组、停止状态等待和信号接口。直接调用 libc 会扩大不安全代码范围。Cargo.lock 额外锁定 4 个间接包，首次构建需下载，升级时复跑 Linux PTY 验收。
 
-没有选定模型、许可证、MSRV（最低支持 Rust 版本）或发布渠道。先用稳定版 Rust。Rush 是工作名，同名项目已有 ashpil/rush 和 psinghal20/rush，发布前再核对包名与命令冲突。
+Rush 已采用 [GNU GPL 第 3 版](../LICENSE)（`GPL-3.0-only`）。尚未选定模型、MSRV（最低支持 Rust 版本）或发布渠道。先用稳定版 Rust。Rush 是工作名，同名项目已有 ashpil/rush 和 psinghal20/rush，发布前再核对包名与命令冲突。
 
 ### 长期实验，尚未定案
 

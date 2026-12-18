@@ -1,0 +1,137 @@
+"""Linux controlling-PTY checks. Invoked by cargo test in a temporary cwd."""
+import os
+import pty
+import select
+import signal
+import sys
+import termios
+import time
+from pathlib import Path
+
+pid, tty = pty.fork()
+if not pid:
+    os.execv(sys.argv[1], [sys.argv[1]])
+
+
+def until(test):
+    end = time.monotonic() + 3
+    while not test():
+        assert time.monotonic() < end, test
+        time.sleep(0.01)
+
+
+def send(data):
+    os.write(tty, data)
+
+
+def prompt():
+    data = b''
+    end = time.monotonic() + 3
+    while not data.endswith(b'rush> '):
+        assert select.select([tty], [], [], max(0, end - time.monotonic()))[0], data
+        data += os.read(tty, 4096)
+    assert os.tcgetpgrp(tty) == pid, data
+    return data
+
+
+def children():
+    return list(map(int, Path(f'/proc/{pid}/task/{pid}/children').read_text().split()))
+
+
+def foreground():
+    until(lambda: os.tcgetpgrp(tty) not in (0, pid))
+    return os.tcgetpgrp(tty)
+
+
+def restored():
+    data = prompt()
+    assert termios.tcgetattr(tty) == original, data
+    return data
+
+
+try:
+    prompt()
+    original = termios.tcgetattr(tty)
+    send(b'/bin/sleep 20 | /bin/cat || /bin/echo wrong >marker\n')
+    group = foreground()
+    until(lambda: len(children()) == 2)
+    assert all(os.getpgid(c) == group for c in children())
+    send(b'\x03')
+    restored()
+    assert not children() and not Path("marker").exists()
+    send(b'/bin/echo $?\n')
+    assert b'\r\n130\r\n' in restored()
+
+    assert not Path('quiet').exists()
+    Path('quiet').write_text('#!/bin/sh\n/bin/stty -echo\nexec /bin/sleep 20\n')
+    Path('quiet').chmod(0o700)
+    send(b'./quiet\n')
+    group = foreground()
+    until(lambda: not termios.tcgetattr(tty)[3] & termios.ECHO)
+    send(b'\x1a')
+    assert b'Stopped' in restored()
+    send(b'jobs\n')
+    assert b'Stopped' in restored()
+    send(b'bg %1\n')
+    assert b'Running' in restored()
+    send(b'fg\n')
+    assert foreground() == group
+    until(lambda: not termios.tcgetattr(tty)[3] & termios.ECHO)
+    send(b'\x03')
+    restored()
+    assert not children()
+
+    send(b'/bin/cat &\n')
+    assert b'[' in restored()
+    until(lambda: children() and Path(f'/proc/{children()[0]}/stat').read_text().split()[2]=='T')
+    send(b'jobs\n')
+    assert b'Stopped' in restored()
+    send(b'fg\n')
+    foreground()
+    send(b'\x03')
+    restored()
+    send(b'/bin/sleep 0.1 &\n')
+    restored()
+    until(lambda: not children())
+    send(b'jobs\n')
+    assert b'Done' in restored()
+    send(b'/bin/sleep 20 | /bin/cat\n')
+    group = foreground()
+    send(b'\x1a')
+    assert b'Stopped' in restored()
+    send(b'fg\n')
+    assert foreground() == group
+    send(b'\x03')
+    restored()
+    assert not children()
+    os.mkfifo('fifo')
+    send(b'pwd >fifo || /bin/echo wrong >marker\n')
+    time.sleep(0.05)
+    send(b'\x03')
+    restored()
+    assert not Path('marker').exists()
+    send(b'/bin/echo $?\n')
+    assert b'\r\n130\r\n' in restored()
+    send(b'pwd bad')
+    time.sleep(0.05)
+    send(b'\x03')
+    restored()
+    send(b'/bin/echo $?\n')
+    assert b'\r\n130\r\n' in restored()
+    send(b'/bin/sleep 20 &\n')
+    restored()
+    pending = children()
+    assert pending
+    send(b'exit 0\n')
+    until(lambda: os.waitpid(pid, os.WNOHANG) == (pid, 0))
+    pid = 0
+    assert all(not Path(f'/proc/{c}').exists() for c in pending)
+finally:
+    if pid:
+        for c in children() + [pid]:
+            try:
+                os.kill(c, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.waitpid(pid, 0)
+    os.close(tty)

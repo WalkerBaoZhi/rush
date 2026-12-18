@@ -1,10 +1,16 @@
 use crate::parser::Redirect;
-use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
+use nix::unistd::{dup2_stderr, dup2_stdin, dup2_stdout, execve};
+use std::env;
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, ExitStatus};
 
 fn code(status: ExitStatus) -> u8 {
     match status.signal() {
@@ -77,7 +83,14 @@ impl Streams {
         let (stderr, file) = match redirect {
             Redirect::Read(word) => {
                 let path = word.path(status);
-                self.input = File::open(&path).map_err(|e| format!("打开 {path:?}: {e}"))?;
+                // 保留 EINTR，避免 Ctrl+C 后自动重试阻塞的 FIFO 打开操作。
+                self.input = open(
+                    path.as_os_str(),
+                    OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| format!("打开 {path:?}: {e}"))?
+                .into();
                 return Ok(());
             }
             Redirect::Write {
@@ -86,14 +99,17 @@ impl Streams {
                 path,
             } => {
                 let path = path.path(status);
-                let file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .append(append)
-                    .truncate(!append)
-                    .open(&path)
+                let flags = OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_CLOEXEC
+                    | if append {
+                        OFlag::O_APPEND
+                    } else {
+                        OFlag::O_TRUNC
+                    };
+                let file = open(path.as_os_str(), flags, Mode::from_bits_truncate(0o666))
                     .map_err(|e| format!("写入 {path:?}: {e}"))?;
-                (stderr, file)
+                (stderr, file.into())
             }
             Redirect::Duplicate {
                 stderr,
@@ -118,43 +134,62 @@ impl Streams {
         Ok(())
     }
 
-    pub fn spawn(
-        self,
-        program: &OsStr,
-        args: &[OsString],
-        builtin_status: Option<u8>,
-    ) -> Result<Child, u8> {
-        let mut child = if let Some(status) = builtin_status {
-            // 管道内置命令在独立 Rush 进程执行，直接传递已展开的参数。
-            let mut child = Command::new("/proc/self/exe");
-            child
-                .arg("--rush-builtin")
-                .arg(status.to_string())
-                .arg(program)
-                .args(args);
-            child
-        } else {
-            command(program, args)
-        };
-        let stderr = self.error.try_clone().map_err(|e| {
-            eprintln!("rush: 复制标准错误: {e}");
-            1
-        })?;
-        child
-            .stdin(self.input)
-            .stdout(self.output)
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| failure(program, e, self.error))
+    pub fn detach_input(&mut self) -> io::Result<()> {
+        self.input = File::open("/dev/null")?;
+        Ok(())
+    }
+
+    pub fn exec(self, program: &OsStr, args: &[OsString]) -> u8 {
+        let error = dup2_stdin(&self.input)
+            .and_then(|_| dup2_stdout(&self.output))
+            .and_then(|_| dup2_stderr(&self.error))
+            .and_then(|_| exec_program(program, args));
+        match error {
+            Ok(never) => match never {},
+            Err(e) => failure(program, e.into(), self.error),
+        }
     }
 }
 
-pub fn wait(mut child: Child) -> u8 {
-    match child.wait() {
-        Ok(status) => code(status),
-        Err(error) => {
-            eprintln!("rush: 等待进程 {}: {error}", child.id());
-            1
+fn c_string(value: &OsStr) -> nix::Result<CString> {
+    CString::new(value.as_bytes()).map_err(|_| Errno::EINVAL)
+}
+
+// execvp 在 ENOEXEC 时可能隐式启动 /bin/sh。逐个尝试 PATH 候选，交给内核判断格式。
+fn exec_program(program: &OsStr, args: &[OsString]) -> nix::Result<std::convert::Infallible> {
+    if program.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    let argv = std::iter::once(program)
+        .chain(args.iter().map(OsString::as_os_str))
+        .map(c_string)
+        .collect::<nix::Result<Vec<_>>>()?;
+    let mut environment = Vec::new();
+    for (mut key, value) in env::vars_os() {
+        if key == "PWD" {
+            continue;
+        }
+        key.push("=");
+        key.push(value);
+        environment.push(c_string(&key)?);
+    }
+    if let Ok(path) = env::current_dir() {
+        let mut pwd = OsString::from("PWD=");
+        pwd.push(path);
+        environment.push(c_string(&pwd)?);
+    }
+    if program.as_bytes().contains(&b'/') {
+        return execve(&c_string(program)?, &argv, &environment);
+    }
+    let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    let mut error = Errno::ENOENT;
+    for dir in env::split_paths(&path) {
+        let file = c_string(dir.join(program).as_os_str())?;
+        match execve(&file, &argv, &environment) {
+            Err(Errno::ENOENT | Errno::ENOTDIR) => continue,
+            Err(Errno::EACCES) => error = Errno::EACCES,
+            result => return result,
         }
     }
+    Err(error)
 }

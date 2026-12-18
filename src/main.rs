@@ -1,8 +1,11 @@
 mod executor;
+mod jobs;
 mod parser;
 mod shell;
+mod terminal;
 mod word;
 
+use nix::poll::{PollFd, PollFlags, poll};
 use shell::{Outcome, Session};
 use std::env;
 use std::ffi::OsString;
@@ -22,7 +25,10 @@ const HELP: &str = "用法:
 支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。
 支持 <、>、>>、2>、2>>、2>&1 和 1>&2，按从左到右的顺序重定向。
 例如 pwd | /usr/bin/wc -l && pwd >path.txt
-暂不支持变量赋值、命令替换、通配符、后台执行和多行命令。
+单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
+fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
+控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
+暂不支持变量赋值、命令替换、通配符和多行命令。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 用法或语法错误返回 2，无法执行返回 126，找不到程序返回 127。";
@@ -41,12 +47,6 @@ fn main() -> ExitCode {
 fn run(args: &[OsString]) -> io::Result<u8> {
     Ok(match args {
         [] => return read_commands(),
-        [flag, previous, program, args @ ..] if flag == "--rush-builtin" => {
-            let Some(status) = previous.to_str().and_then(|s| s.parse::<u8>().ok()) else {
-                return Ok(2);
-            };
-            shell::run_builtin(program, args, status, io::stdout(), io::stderr()).0
-        }
         [flag] if flag == "-h" || flag == "--help" => {
             writeln!(io::stdout(), "{HELP}")?;
             0
@@ -76,11 +76,28 @@ fn read_commands() -> io::Result<u8> {
     let file = File::from(stdin.as_fd().try_clone_to_owned()?);
     let mut reader = BufReader::with_capacity(1, file);
     let mut session = Session::default();
+    if interactive {
+        session.jobs.tty = terminal::init()?;
+    }
     let mut line = Vec::new();
-    loop {
+    'repl: loop {
         if interactive {
             write!(io::stderr(), "rush> ")?;
             io::stderr().flush()?;
+            loop {
+                session.jobs.refresh();
+                if terminal::interrupted() {
+                    session.status = 130;
+                    eprintln!();
+                    continue 'repl;
+                }
+                let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, 100u16) {
+                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                    Ok(_) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {

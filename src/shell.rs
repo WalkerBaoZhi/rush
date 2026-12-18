@@ -1,10 +1,12 @@
-use crate::executor::{self, Streams};
-use crate::parser::{self, Condition, SimpleCommand};
+use crate::executor::Streams;
+use crate::jobs::{Job, Jobs};
+use crate::parser::{self, Condition, Redirect, SimpleCommand};
+use crate::terminal;
+use nix::unistd::{ForkResult, Pid, fork, setpgid};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::process::Child;
 
 pub enum Outcome {
     Continue,
@@ -15,10 +17,12 @@ pub enum Outcome {
 #[derive(Default)]
 pub struct Session {
     pub status: u8,
+    pub jobs: Jobs,
 }
 
 impl Session {
     pub fn execute(&mut self, line: &[u8]) -> Outcome {
+        self.jobs.refresh();
         let list = match parser::parse(line) {
             Ok(list) => list,
             Err(message) => {
@@ -33,129 +37,161 @@ impl Session {
                 Condition::Failure if self.status == 0 => continue,
                 _ => {}
             }
-            if let Outcome::Exit = self.pipeline(pipeline.commands) {
-                return Outcome::Exit;
+            self.jobs.cancelled = false;
+            match self.pipeline(pipeline.commands, pipeline.background) {
+                Ok(Outcome::Exit) => return Outcome::Exit,
+                Ok(_) if self.jobs.cancelled => break,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("rush: 启动作业: {error}");
+                    self.status = 1;
+                }
             }
         }
         Outcome::Continue
     }
 
-    fn pipeline(&mut self, commands: Vec<SimpleCommand>) -> Outcome {
+    fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
         let count = commands.len();
-        let mut children = Vec::new();
-        let mut launchers = Vec::new();
         let mut input = None;
-        let mut result = 0;
-        let mut abort = false;
-        let previous = self.status;
-
+        let mut job = Job::default();
+        let grouped = self.jobs.tty || background;
+        // 所有子进程等待读到 EOF，父进程建好进程组并交出终端后才关闭写端。
+        let (mut gate, release) = io::pipe()?;
+        // 收齐子进程的就绪通知再交出终端，避免首次 Ctrl+C 被继承的处理器吞掉。
+        let (mut ready, preparing) = io::pipe()?;
         for (index, cmd) in commands.into_iter().enumerate() {
-            let last = index + 1 == count;
-            let streams = match Streams::stage(&mut input, last) {
+            let argv: Vec<_> = cmd
+                .words
+                .into_iter()
+                .flat_map(|w| w.fields(self.status))
+                .collect();
+            let program = argv.first().map(|p| p.as_bytes());
+            let builtin = matches!(
+                program,
+                None | Some(b"cd" | b"pwd" | b"exit" | b"jobs" | b"fg" | b"bg")
+            );
+            let mut streams = match Streams::stage(&mut input, index + 1 == count) {
                 Ok(streams) => streams,
-                Err(error) => {
-                    eprintln!("rush: 创建管道或标准流: {error}");
-                    abort = true;
-                    break;
+                Err(e) => {
+                    job.terminate();
+                    return Err(e);
                 }
             };
-            // 打开 FIFO 可能等待后续段。让带重定向的前置段独立打开并启动，
-            // 不预查文件类型，避免检查与打开之间目标被替换。
-            if !last && !cmd.redirects.is_empty() {
-                match std::thread::Builder::new()
-                    .spawn(move || start(cmd, streams, previous, false))
-                {
-                    Ok(handle) => launchers.push(handle),
-                    Err(error) => {
-                        eprintln!("rush: 创建管道启动线程: {error}");
-                        abort = true;
-                        break;
+            if builtin && count == 1 && !background {
+                let (code, exit) = self.run_stage(streams, cmd.redirects, &argv, true);
+                self.status = code;
+                return Ok(if exit {
+                    Outcome::Exit
+                } else {
+                    Outcome::Continue
+                });
+            }
+            if background && !self.jobs.tty && index == 0 {
+                streams.detach_input()?;
+            }
+            if let Some(name) = argv.first() {
+                if !job.name.is_empty() {
+                    job.name.push_str(" | ");
+                }
+                job.name
+                    .push_str(&name.to_string_lossy().escape_debug().to_string());
+            }
+            // SAFETY: Rush 在此路径严格单线程，无启动线程或持有的锁。
+            // 子进程独立打开重定向（包括 FIFO），随后 exec 或 _exit，不运行父会话析构。
+            match unsafe { fork() } {
+                Ok(ForkResult::Child) => {
+                    drop(release);
+                    drop(ready);
+                    drop(input);
+                    let result = (|| -> io::Result<u8> {
+                        terminal::signals(true)?;
+                        if grouped {
+                            setpgid(Pid::from_raw(0), job.group.unwrap_or(Pid::from_raw(0)))?;
+                        }
+                        drop(preparing);
+                        if gate.read(&mut [0])? != 0 {
+                            return Err(io::Error::other("作业启动同步失败"));
+                        }
+                        drop(gate);
+                        Ok(self.run_stage(streams, cmd.redirects, &argv, false).0)
+                    })();
+                    let code = result.unwrap_or_else(|e| {
+                        eprintln!("rush: 子进程: {e}");
+                        1
+                    });
+                    // SAFETY: 仅在 fork 子进程退出，跳过继承的作业表和缓冲区清理。
+                    unsafe { nix::libc::_exit(code.into()) }
+                }
+                Ok(ForkResult::Parent { child }) => {
+                    job.add(child);
+                    if grouped {
+                        let group = *job.group.get_or_insert(child);
+                        if let Err(e) = setpgid(child, group) {
+                            job.terminate();
+                            return Err(e.into());
+                        }
                     }
                 }
-                continue;
-            }
-            match start(cmd, streams, previous, count == 1) {
-                Stage::Child(child) => children.push((child, last)),
-                Stage::Done(status) => result = status,
-                Stage::Exit(status) => {
-                    self.status = status;
-                    return Outcome::Exit;
+                Err(e) => {
+                    job.terminate();
+                    return Err(e.into());
                 }
             }
         }
-        drop(input);
-        // 先收齐启动结果，再回收子进程。线程完成次序不能覆盖末段状态。
-        for launcher in launchers {
-            match launcher.join() {
-                Ok(Stage::Child(child)) => children.push((child, false)),
-                Ok(Stage::Done(_) | Stage::Exit(_)) => {}
-                Err(_) => {
-                    eprintln!("rush: 管道启动线程异常退出");
-                    abort = true;
-                }
-            }
+        drop(gate);
+        drop(preparing);
+        if let Err(e) = io::copy(&mut ready, &mut io::sink()) {
+            job.terminate();
+            return Err(e);
         }
-        if abort {
-            for (child, _) in &mut children {
-                if let Err(e) = child.kill() {
-                    eprintln!("rush: 终止进程 {}: {e}", child.id());
-                }
-            }
-        }
-        for (child, last) in children {
-            let status = executor::wait(child);
-            if last {
-                result = status;
-            }
-        }
-        self.status = if abort { 1 } else { result };
-        Outcome::Continue
+        self.status = self.jobs.launch(job, background, release);
+        Ok(Outcome::Continue)
     }
-}
 
-enum Stage {
-    Child(Child),
-    Done(u8),
-    Exit(u8),
-}
-
-fn start(cmd: SimpleCommand, mut streams: Streams, previous: u8, standalone: bool) -> Stage {
-    for redirect in cmd.redirects {
-        if let Err(error) = streams.redirect(redirect, previous) {
-            let _ = writeln!(streams.error, "rush: {error}");
-            return Stage::Done(1);
+    fn run_stage(
+        &mut self,
+        mut streams: Streams,
+        redirects: Vec<Redirect>,
+        argv: &[OsString],
+        parent: bool,
+    ) -> (u8, bool) {
+        for redirect in redirects {
+            if let Err(error) = streams.redirect(redirect, self.status) {
+                if parent && terminal::interrupted() {
+                    self.jobs.cancelled = true;
+                    eprintln!();
+                    return (130, false);
+                }
+                let _ = writeln!(streams.error, "rush: {error}");
+                return (1, false);
+            }
         }
-    }
-    let argv: Vec<_> = cmd
-        .words
-        .into_iter()
-        .flat_map(|w| w.fields(previous))
-        .collect();
-    let Some((program, args)) = argv.split_first() else {
-        return Stage::Done(0);
-    };
-    let builtin = matches!(program.as_bytes(), b"cd" | b"pwd" | b"exit");
-    if builtin && standalone {
-        let (status, exit) = run_builtin(
-            program,
-            args,
-            previous,
-            &mut streams.output,
-            &mut streams.error,
-        );
-        return if exit {
-            Stage::Exit(status)
-        } else {
-            Stage::Done(status)
+        let Some((program, args)) = argv.split_first() else {
+            return (0, false);
         };
-    }
-    match streams.spawn(program, args, builtin.then_some(previous)) {
-        Ok(child) => Stage::Child(child),
-        Err(status) => Stage::Done(status),
+        match program.as_bytes() {
+            b"cd" | b"pwd" | b"exit" => run_builtin(
+                program,
+                args,
+                self.status,
+                &mut streams.output,
+                &mut streams.error,
+            ),
+            b"fg" | b"bg" if !parent => {
+                let _ = writeln!(streams.error, "rush: fg/bg 只能在父会话中使用");
+                (1, false)
+            }
+            name @ (b"jobs" | b"fg" | b"bg") => (
+                self.jobs
+                    .builtin(name, args, &mut streams.output, &mut streams.error),
+                false,
+            ),
+            _ => (streams.exec(program, args), false),
+        }
     }
 }
-
-pub fn run_builtin(
+fn run_builtin(
     program: &OsStr,
     args: &[OsString],
     previous: u8,

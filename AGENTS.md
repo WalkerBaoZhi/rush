@@ -29,7 +29,7 @@ Rush 的目标是用 Rust 实现独立的 Linux 登录 Shell，让 Unix 命令�
 
 - 先看已有实现和测试，围绕一个行为做最小改动。保持 rustfmt 风格，类型表达状态，错误带操作与路径等必要上下文。注释解释不明显的原因、约束和生命周期。避免无关重构与重复工具层。
 - OS 参数优先用 OsString、PathBuf，保留字节边界。用户输入、模型响应、配置、网络及系统调用失败均须可恢复；避免在这些路径使用 unwrap/expect、越界索引和静默吞错。优先安全 Rust，必要的 unsafe 收敛在小边界，写清 SAFETY 前提。
-- 管道并发启动各段，及时关闭不用的文件描述符并回收全部子进程。处理失败、取消和信号时恢复前台进程组与终端属性。禁止持有会话锁等待模型、子进程或用户批准。
+- 当前 fork 路径仅可用于单线程进程。引入线程前重新评估子进程安全。管道并发启动各段，及时关闭不用的文件描述符并回收全部子进程。处理失败、取消和信号时恢复前台进程组与终端属性。禁止持有会话锁等待模型、子进程或用户批准。
 - 新依赖说明用途、替代方案与维护成本。先检查已有依赖和标准库。无明确需求不引入 nightly、复杂插件框架或常驻守护进程。
 - 直接执行路径不重新解析 argv，禁止将全部输入转发给 `sh -c`。未支持的语法明确拒绝。为保留上下文而捕获输出时，不得破坏 TTY、密码输入和全屏程序。
 
@@ -49,7 +49,10 @@ cargo clippy --version
 # 已有 Cargo.toml，在工作区根目录先跑相关测试，再执行
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-# Linux 集成测试使用 /bin/sh、procfs 和 GNU coreutils
+# 首次构建需获取锁定依赖，缓存后可以离线运行
+cargo fetch --locked
+# Linux 集成测试使用控制 PTY、Python 3、/bin/sh、procfs 和 GNU coreutils
+test -x /usr/bin/python3 && test -x /bin/stty && test -x /bin/sleep && test -x /bin/echo
 test -x /proc/self/exe && test -r "/proc/$$/task/$$/children"
 test -x /bin/cat && test -x /usr/bin/head && test -x /usr/bin/yes && test -x /usr/bin/wc
 test -x /bin/sh
@@ -65,7 +68,7 @@ git diff --cached --check  # 有暂存变更时
 
 ## 5. 完成检查清单
 
-- [ ] 修复前先复现，补能在旧版本失败的回归测试。Shell 集成测试启动真实二进制，分别断言 argv、stdout、stderr、退出码和工作目录。伪造 sudo 只记录收到的参数。FIFO 用例在临时目录创建命名管道。测试设置超时并清理子进程，确认 §4 所列参考 Shell、procfs 和 coreutils 工具可用。
+- [ ] 修复前先复现，补能在旧版本失败的回归测试。Shell 集成测试启动真实二进制，分别断言 argv、stdout、stderr、退出码和工作目录。伪造 sudo 只记录收到的参数。FIFO 用例在临时目录创建命名管道。测试设置超时并清理子进程，确认 §4 所列 Python 3、参考 Shell、procfs 和 coreutils 工具可用。
 - [ ] 第二阶段起，用可计数假 Provider 验证普通命令零调用。用固定模型响应覆盖恶意工具参数、拒绝、网络失败和中途取消。
 - [ ] 第三阶段补充 Router 单测，覆盖中文、空格路径、未知命令、拼写错误、缺少模型、显式模式和非交互输入。
 - [ ] 分开记录 WSL、假模型、真实端点、PTY 与隔离账户登录结果。脚本与登录兼容尚未验证前，不宣称 POSIX 完整兼容。

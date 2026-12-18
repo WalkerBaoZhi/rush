@@ -540,7 +540,7 @@ fn unsupported_forms_reject_the_entire_line() {
         "mark $(mark)",
         "mark `mark`",
         "pwd \"$(mark)\"",
-        "mark &",
+        "mark && mark &",
         "mark & pwd",
     ] {
         check(s.run(&["-c", line], b""), 2, b"", "rush");
@@ -566,5 +566,74 @@ fn fifo_redirections_open_concurrently() {
             fs::remove_file(s.0.join("out")).unwrap();
         }
         assert_eq!(s.run(&["-c", line], b""), expected, "{line}");
+    }
+}
+
+#[test]
+fn controlling_terminal_and_jobs() {
+    let s = Sandbox::new();
+    let out = s.launch(
+        "/usr/bin/python3",
+        &[
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/job_control.py"),
+            env!("CARGO_BIN_EXE_rush"),
+        ],
+        b"",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    check(out, 0, b"", "");
+}
+
+#[test]
+fn background_pipeline_and_job_selection() {
+    let s = Sandbox::new();
+    s.program("later", "/bin/sleep 0.15; exit 42");
+    check(
+        s.run(&[], b"/bin/sleep 10 &\npwd | later &\njobs\nfg %2\nexit\n"),
+        42,
+        b"[1] Running /bin/sleep\n[2] Running pwd | later\n",
+        "[2] Running",
+    );
+    let cwd = format!("{}\n", s.0.display());
+    fs::create_dir(s.0.join("sub")).unwrap();
+    check(
+        s.run(&[], b"cd sub &\nexit 9 &\npwd\n"),
+        0,
+        cwd.as_bytes(),
+        "Running",
+    );
+    check(
+        s.run(&[], b"/bin/cat &\n/bin/sleep 0.1\njobs\n"),
+        0,
+        b"[1] Done /bin/cat\n",
+        "Running",
+    );
+}
+
+#[test]
+fn invalid_jobs_and_non_parent_control() {
+    let s = Sandbox::new();
+    for line in ["fg", "bg %99", "pwd | fg", "pwd | bg"] {
+        check(s.run(&["-c", line], b""), 1, b"", "rush");
+    }
+    for line in ["fg %bad", "jobs 1", "bg 1 2", "pwd & pwd", "pwd && pwd &"] {
+        check(s.run(&["-c", line], b""), 2, b"", "rush");
+    }
+    check(s.run(&["-c", "jobs"], b""), 0, b"", "");
+}
+
+#[test]
+fn invalid_executable_never_falls_back_to_an_interpreter() {
+    let s = Sandbox::new();
+    let raw = s.0.join("raw");
+    fs::write(&raw, ": > marker\n").unwrap();
+    fs::set_permissions(raw, Permissions::from_mode(0o700)).unwrap();
+    for args in [&["raw"][..], &["-c", "raw"], &["-c", "pwd | ./raw"]] {
+        check(s.run(args, b""), 126, b"", "raw");
+        assert!(!s.0.join("marker").exists());
     }
 }

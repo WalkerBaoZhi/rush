@@ -1,6 +1,6 @@
 # Rush 进度与待办
 
-更新于 2026-12-18（北京时间）。**第一阶段 · 实现 Shell。v0.3 通过首轮验收，下一步为 v0.4 作业控制。** 继续开发时从待办第一项接续。
+更新于 2026-12-18（北京时间）。**第一阶段 · 实现 Shell。v0.4 作业控制通过首轮验收，下一步为 v0.5。** 继续开发时从待办第一项接续。
 
 ## 已完成
 
@@ -20,16 +20,19 @@
 | v0.3 PTY 手动检查 | Python pty.openpty 连接 stdin，循环 60 轮正常及失败管道。每次返回提示符后查 /proc，Rush 子进程列表为空，文件描述符数保持 4。未测试终端信号与前台进程组 |
 | v0.3 限制复测 | 2026-12-18 在 Debian WSL2 验证 8 种赋值、命令替换和后台语法，均返回 2 且未创建标记文件。原实现中 FIFO 读端或写端在前均超时，dash 返回 0。已在[会话执行](../src/shell.rs)并发启动带重定向的前置段，5 组 FIFO 对照通过，集成测试共 25 项 |
 | FIFO 修复后 PTY | 普通管道和 FIFO 管道各运行 60 轮。每轮回到提示符后无残留子进程，文件描述符数保持 4，FIFO 用例检查线程数回到 1。单独测试无对端的读、写操作，Rush 与 dash 都等到外部 timeout 终止 |
+| v0.4 实现 | 2026-12-18 [进程与会话](../src/shell.rs)、[作业表](../src/jobs.rs)、[终端控制](../src/terminal.rs)支持管道进程组、末尾 &、jobs/fg/bg 和退出回收。版本 0.4.0，新增 nix 0.32 |
+| v0.4 验收 | Debian WSL2 下 29 项集成测试通过。旧版 PTY 未交出前台组，修复后[控制终端测试](../tests/job_control.py)连续通过 30 轮，覆盖 Ctrl+C、Ctrl+Z、恢复回显、后台读终端、作业切换与回收 |
+| v0.4 调试 | 复现并修复等待 FIFO 的内置命令无法中断，以及执行格式错误时意外转交解释器。分别回归验证 130 和 126。保留 v0.3 管道与 FIFO 对照测试 |
 
 ## 当前环境与限制
 
 - 稳定版 rustc 和 Cargo 均为 1.100.1，rustfmt 1.11.0，Clippy 0.1.100。由 rustup 管理，常用工具已链接到 `~/.local/bin`。
-- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 均正常退出。另通过 `cargo build --offline`。集成测试使用 /bin/sh、Linux procfs 和 GNU coreutils，见[环境检查](../AGENTS.md#4-按环境选择命令)。
-- 本地 Git 分支为 `main`，`origin` 指向 [WalkerBaoZhi/rush](https://github.com/WalkerBaoZhi/rush) 私有仓库。SSH 域名解析失败，改用 HTTPS 和仓库级 GitHub CLI 凭据助手。初始化时 `git ls-remote origin` 成功，远端为空。首次提交包含工程骨架和项目文档，本地提交为 `9107447`，当时未推送。v0.1–v0.2 已在 `fc86e31` 提交并推送至 `origin/main`。v0.3 与 FIFO 修复合并为一次提交，推送目标为 `origin/main`。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 均正常退出。另通过 `cargo build --offline`。集成测试使用 Python 3 控制 PTY、/bin/sh、Linux procfs 和 GNU coreutils，见[环境检查](../AGENTS.md#4-按环境选择命令)。
+- 本地 Git 分支为 `main`，`origin` 指向 [WalkerBaoZhi/rush](https://github.com/WalkerBaoZhi/rush) 私有仓库。SSH 域名解析失败，改用 HTTPS 和仓库级 GitHub CLI 凭据助手。初始化时 `git ls-remote origin` 成功，远端为空。首次提交包含工程骨架和项目文档，本地提交为 `9107447`，当时未推送。v0.1–v0.2 已在 `fc86e31` 提交并推送至 `origin/main`。v0.3 与 FIFO 修复已在 `bc0e9ba` 提交并推送。v0.4 作业控制与[项目首页](../README.md)合并为一次提交，推送目标为 `origin/main`。
 
 ## 待办
 
-1. v0.4 实现前台进程组、信号、后台任务和 jobs/fg/bg，保留[v0.3 验收矩阵](project-plan-2026-12-18.md#v03-验收矩阵)，用控制终端验证中断、挂起和恢复。
-2. 暂无已知开发阻塞。v0.3 仅展开环境及特殊变量，未实现赋值和命令替换。FIFO 缺少对端时仍会等待。未测试隔离账户登录、完整脚本兼容性、假模型或真实端点。
+1. v0.5 实现历史、补全、高亮和隔离配置，保留[v0.4 作业控制验收](project-plan-2026-12-18.md#v04-验收矩阵)。引入多线程前重新审查 fork 路径。
+2. 仅支持单条命令或管道末尾的 &，不支持后台逻辑链或退出后保留作业。未测试隔离账户登录、SSH、完整脚本兼容性、假模型或真实端点。
 
 [文档索引](README.md) · [开发指南](../AGENTS.md)

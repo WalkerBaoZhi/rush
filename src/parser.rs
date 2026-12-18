@@ -8,6 +8,7 @@ pub enum Condition {
 }
 
 pub struct Pipeline {
+    pub background: bool,
     pub condition: Condition,
     pub commands: Vec<SimpleCommand>,
 }
@@ -38,6 +39,7 @@ pub fn parse(line: &[u8]) -> Result<Vec<Pipeline>, &'static str> {
     let mut input = line.iter().copied().peekable();
     let mut list = Vec::new();
     let mut pipeline = Pipeline {
+        background: false,
         condition: Condition::Always,
         commands: Vec::new(),
     };
@@ -55,10 +57,20 @@ pub fn parse(line: &[u8]) -> Result<Vec<Pipeline>, &'static str> {
             Some(b'|') if input.next_if_eq(&b'|').is_some() => Condition::Failure,
             Some(b'|') => continue,
             Some(b'&') if input.next_if_eq(&b'&').is_some() => Condition::Success,
-            _ => return Err("暂不支持后台执行或该操作符"),
+            Some(b'&') => {
+                skip_spaces(&mut input);
+                if input.peek().is_some() || !list.is_empty() {
+                    return Err("仅支持在单条管道末尾使用 &");
+                }
+                pipeline.background = true;
+                list.push(pipeline);
+                return Ok(list);
+            }
+            _ => return Err("不支持的操作符"),
         };
         list.push(pipeline);
         pipeline = Pipeline {
+            background: false,
             condition,
             commands: Vec::new(),
         };

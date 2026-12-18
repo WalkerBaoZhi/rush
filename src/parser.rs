@@ -1,126 +1,136 @@
-//! v0.2 的语法树只包含一条简单命令。直接 argv 路径不经过这里。
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+//! 先解析整行，执行到相应管道时再展开变量和打开文件。
+use crate::word::{Input, Word, next_word};
 
-pub struct SimpleCommand {
-    pub program: Word,
-    pub args: Vec<Word>,
+pub enum Condition {
+    Always,
+    Success,
+    Failure,
+}
+
+pub struct Pipeline {
+    pub condition: Condition,
+    pub commands: Vec<SimpleCommand>,
 }
 
 #[derive(Default)]
-pub struct Word {
-    parts: Vec<Part>,
+pub struct SimpleCommand {
+    pub words: Vec<Word>,
+    pub redirects: Vec<Redirect>,
 }
 
-enum Part {
-    Bare(Vec<u8>),
-    Single(Vec<u8>),
-    Double(Vec<u8>),
-    Escaped(u8),
+pub enum Redirect {
+    Read(Word),
+    Write {
+        stderr: bool,
+        append: bool,
+        path: Word,
+    },
+    Duplicate {
+        stderr: bool,
+        source_stderr: bool,
+    },
 }
 
-impl Word {
-    pub fn into_os_string(self) -> OsString {
-        let mut bytes = Vec::new();
-        for part in self.parts {
-            match part {
-                Part::Bare(text) | Part::Single(text) | Part::Double(text) => bytes.extend(text),
-                Part::Escaped(byte) => bytes.push(byte),
-            }
-        }
-        OsString::from_vec(bytes)
-    }
-}
-
-pub fn parse(line: &[u8]) -> Result<Option<SimpleCommand>, &'static str> {
+pub fn parse(line: &[u8]) -> Result<Vec<Pipeline>, &'static str> {
     if line.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
         return Err("命令不能包含 NUL 或换行");
     }
-    let mut input = line.iter().copied();
-    let Some(program) = next_word(&mut input)? else {
-        return Ok(None);
+    let mut input = line.iter().copied().peekable();
+    let mut list = Vec::new();
+    let mut pipeline = Pipeline {
+        condition: Condition::Always,
+        commands: Vec::new(),
     };
-    if let Some(Part::Bare(first)) = program.parts.first() {
-        if first.contains(&b'=') {
-            return Err("暂不支持变量赋值");
+    loop {
+        skip_spaces(&mut input);
+        if input.peek().is_none() && list.is_empty() && pipeline.commands.is_empty() {
+            return Ok(list);
         }
-        if program.parts.len() == 1
-            && matches!(
-                first.as_slice(),
-                b"!" | b"if"
-                    | b"then"
-                    | b"elif"
-                    | b"else"
-                    | b"fi"
-                    | b"for"
-                    | b"while"
-                    | b"until"
-                    | b"case"
-                    | b"esac"
-                    | b"do"
-                    | b"done"
-                    | b"in"
-            )
-        {
-            return Err("暂不支持复合命令");
-        }
+        pipeline.commands.push(command(&mut input)?);
+        let condition = match input.next() {
+            None => {
+                list.push(pipeline);
+                return Ok(list);
+            }
+            Some(b'|') if input.next_if_eq(&b'|').is_some() => Condition::Failure,
+            Some(b'|') => continue,
+            Some(b'&') if input.next_if_eq(&b'&').is_some() => Condition::Success,
+            _ => return Err("暂不支持后台执行或该操作符"),
+        };
+        list.push(pipeline);
+        pipeline = Pipeline {
+            condition,
+            commands: Vec::new(),
+        };
     }
-    let mut args = Vec::new();
-    while let Some(word) = next_word(&mut input)? {
-        args.push(word);
-    }
-    Ok(Some(SimpleCommand { program, args }))
 }
 
-fn next_word(input: &mut impl Iterator<Item = u8>) -> Result<Option<Word>, &'static str> {
-    let mut word = Word::default();
-    while let Some(byte) = input.next() {
-        match byte {
-            b' ' | b'\t' if word.parts.is_empty() => continue,
-            b' ' | b'\t' => break,
-            b'#' | b'~' if word.parts.is_empty() => return Err("暂不支持注释或波浪号展开"),
-            b'\'' => {
-                let mut text = Vec::new();
-                loop {
-                    match input.next() {
-                        Some(b'\'') => break,
-                        Some(b) => text.push(b),
-                        None => return Err("单引号未闭合"),
-                    }
-                }
-                // 空引号也构成一个词，不能按字节长度判断是否已开始。
-                word.parts.push(Part::Single(text));
-            }
-            b'"' => word.parts.push(Part::Double(double_quoted(input)?)),
-            b'\\' => word
-                .parts
-                .push(Part::Escaped(input.next().ok_or("行尾反斜杠缺少转义字符")?)),
-            b if b"|&;<>$`()*?[]{}".contains(&b) => return Err("暂不支持该操作符或展开语法"),
-            b => match word.parts.last_mut() {
-                Some(Part::Bare(bytes)) => bytes.push(b),
-                _ => word.parts.push(Part::Bare(vec![b])),
-            },
-        }
-    }
-    Ok((!word.parts.is_empty()).then_some(word))
+fn skip_spaces(input: &mut Input<'_>) {
+    while input.next_if(|b| matches!(b, b' ' | b'\t')).is_some() {}
 }
 
-fn double_quoted(input: &mut impl Iterator<Item = u8>) -> Result<Vec<u8>, &'static str> {
-    let mut text = Vec::new();
-    while let Some(byte) = input.next() {
-        match byte {
-            b'"' => return Ok(text),
-            b'$' | b'`' => return Err("双引号内暂不支持展开，请转义或使用单引号"),
-            // 双引号中的反斜杠只对特定字符生效，其他情况原样保留。
-            b'\\' => {
-                let escaped = input.next().ok_or("双引号内行尾反斜杠缺少转义字符")?;
-                if !matches!(escaped, b'"' | b'\\' | b'$' | b'`') {
-                    text.push(b'\\');
+fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
+    let mut cmd = SimpleCommand::default();
+    loop {
+        skip_spaces(input);
+        let mut fd = None;
+        if let Some(word) = next_word(input)? {
+            // 只有紧贴重定向符的未引用数字才是文件描述符。
+            if matches!(input.peek(), Some(b'<' | b'>'))
+                && let Some(number) = word.bare().filter(|s| s.iter().all(u8::is_ascii_digit))
+            {
+                fd = Some(match number {
+                    b"0" => 0,
+                    b"1" => 1,
+                    b"2" => 2,
+                    _ => return Err("仅支持标准流重定向"),
+                });
+            } else {
+                if cmd.words.is_empty() {
+                    word.validate_program()?;
                 }
-                text.push(escaped);
+                cmd.words.push(word);
+                continue;
             }
-            b => text.push(b),
         }
+        if !matches!(input.peek(), Some(b'<' | b'>')) {
+            break;
+        }
+        cmd.redirects.push(redirect(input, fd)?);
     }
-    Err("双引号未闭合")
+    if cmd.words.is_empty() {
+        return Err("缺少命令");
+    }
+    Ok(cmd)
+}
+
+fn redirect(input: &mut Input<'_>, fd: Option<u8>) -> Result<Redirect, &'static str> {
+    let read = input.next() == Some(b'<');
+    if (read && fd.is_some_and(|n| n != 0)) || (!read && fd == Some(0)) {
+        return Err("不支持该重定向方向");
+    }
+    let stderr = fd == Some(2);
+    let append = !read && input.next_if_eq(&b'>').is_some();
+    let duplicate = !read && !append && input.next_if_eq(&b'&').is_some();
+    skip_spaces(input);
+    let path = next_word(input)?.ok_or("缺少重定向目标或操作符不受支持")?;
+    if duplicate {
+        let source_stderr = match path.bare() {
+            Some(b"1") => false,
+            Some(b"2") => true,
+            _ => return Err("仅支持复制标准输出或标准错误"),
+        };
+        Ok(Redirect::Duplicate {
+            stderr,
+            source_stderr,
+        })
+    } else if read {
+        Ok(Redirect::Read(path))
+    } else {
+        Ok(Redirect::Write {
+            stderr,
+            append,
+            path,
+        })
+    }
 }

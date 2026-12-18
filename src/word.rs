@@ -1,0 +1,193 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+pub type Input<'a> = std::iter::Peekable<std::iter::Copied<std::slice::Iter<'a, u8>>>;
+
+#[derive(Default)]
+pub struct Word {
+    parts: Vec<Part>,
+}
+
+enum Part {
+    Bare(Vec<u8>),
+    Literal(Vec<u8>),
+    Variable { name: Vec<u8>, quoted: bool },
+}
+
+impl Word {
+    pub fn bare(&self) -> Option<&[u8]> {
+        match self.parts.as_slice() {
+            [Part::Bare(text)] => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn validate_program(&self) -> Result<(), &'static str> {
+        if matches!(self.parts.first(), Some(Part::Bare(text)) if text.contains(&b'=')) {
+            return Err("暂不支持变量赋值");
+        }
+        if matches!(
+            self.bare(),
+            Some(
+                b"!" | b"if"
+                    | b"then"
+                    | b"elif"
+                    | b"else"
+                    | b"fi"
+                    | b"for"
+                    | b"while"
+                    | b"until"
+                    | b"case"
+                    | b"esac"
+                    | b"do"
+                    | b"done"
+                    | b"in"
+            )
+        ) {
+            return Err("暂不支持复合命令");
+        }
+        Ok(())
+    }
+
+    pub fn fields(self, status: u8) -> Vec<OsString> {
+        let mut fields = Vec::new();
+        let mut current = None::<OsString>;
+        for part in self.parts {
+            match part {
+                Part::Bare(text) | Part::Literal(text) => current
+                    .get_or_insert_default()
+                    .push(OsString::from_vec(text)),
+                Part::Variable { name, quoted } => {
+                    let value = variable(&name, status);
+                    if quoted {
+                        current.get_or_insert_default().push(value);
+                        continue;
+                    }
+                    // 只拆分未引用的展开结果，字面空参数也必须保留。
+                    for chunk in value.as_bytes().chunk_by(|a, b| space(*a) == space(*b)) {
+                        if chunk.first().is_some_and(|b| space(*b)) {
+                            if let Some(field) = current.take() {
+                                fields.push(field);
+                            }
+                        } else {
+                            current
+                                .get_or_insert_default()
+                                .push(OsStr::from_bytes(chunk));
+                        }
+                    }
+                }
+            }
+        }
+        fields.extend(current);
+        fields
+    }
+
+    pub fn path(self, status: u8) -> OsString {
+        let mut path = OsString::new();
+        for part in self.parts {
+            path.push(match part {
+                Part::Bare(text) | Part::Literal(text) => OsString::from_vec(text),
+                Part::Variable { name, .. } => variable(&name, status),
+            });
+        }
+        path
+    }
+}
+
+fn space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n')
+}
+
+fn variable(name: &[u8], status: u8) -> OsString {
+    match name {
+        b"?" => status.to_string().into(),
+        b"$" => std::process::id().to_string().into(),
+        b"PWD" => env::current_dir()
+            .map(|p| p.into_os_string())
+            .unwrap_or_default(),
+        _ => env::var_os(OsStr::from_bytes(name)).unwrap_or_default(),
+    }
+}
+
+fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> {
+    let braced = input.next_if_eq(&b'{').is_some();
+    let mut name = Vec::new();
+    match input.peek().copied() {
+        Some(b'?' | b'$') => name.extend(input.next()),
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_') => {
+            while let Some(b) = input.next_if(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+                name.push(b);
+            }
+        }
+        Some(b'0'..=b'9' | b'(' | b'@' | b'*' | b'#' | b'!' | b'-') => {
+            return Err("暂不支持该参数或命令替换");
+        }
+        Some(b'\'' | b'"') if !quoted => return Err("暂不支持美元符号引号语法"),
+        _ if !braced => return Ok(Part::Literal(vec![b'$'])),
+        _ => return Err("无效变量名"),
+    }
+    if braced && input.next_if_eq(&b'}').is_none() {
+        return Err("变量缺少右花括号或展开语法不受支持");
+    }
+    Ok(Part::Variable { name, quoted })
+}
+
+pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
+    let mut word = Word::default();
+    while let Some(byte) = input.next_if(|b| !b" \t|&<>".contains(b)) {
+        match byte {
+            b'#' | b'~' if word.parts.is_empty() => return Err("暂不支持注释或波浪号展开"),
+            b'\'' => {
+                let mut text = Vec::new();
+                loop {
+                    match input.next() {
+                        Some(b'\'') => break,
+                        Some(b) => text.push(b),
+                        None => return Err("单引号未闭合"),
+                    }
+                }
+                word.parts.push(Part::Literal(text));
+            }
+            b'"' => double_quoted(input, &mut word.parts)?,
+            b'$' => word.parts.push(parameter(input, false)?),
+            b'\\' => word.parts.push(Part::Literal(vec![
+                input.next().ok_or("行尾反斜杠缺少转义字符")?,
+            ])),
+            b if b";`()*?[]{}".contains(&b) => return Err("暂不支持该操作符或展开语法"),
+            b => match word.parts.last_mut() {
+                Some(Part::Bare(bytes)) => bytes.push(b),
+                _ => word.parts.push(Part::Bare(vec![b])),
+            },
+        }
+    }
+    Ok((!word.parts.is_empty()).then_some(word))
+}
+
+fn double_quoted(input: &mut Input<'_>, parts: &mut Vec<Part>) -> Result<(), &'static str> {
+    let mut text = Vec::new();
+    while let Some(byte) = input.next() {
+        match byte {
+            b'"' => {
+                parts.push(Part::Literal(text));
+                return Ok(());
+            }
+            b'$' => {
+                if !text.is_empty() {
+                    parts.push(Part::Literal(std::mem::take(&mut text)));
+                }
+                parts.push(parameter(input, true)?);
+            }
+            b'`' => return Err("暂不支持命令替换"),
+            b'\\' => {
+                let escaped = input.next().ok_or("双引号内行尾反斜杠缺少转义字符")?;
+                if !matches!(escaped, b'"' | b'\\' | b'$' | b'`') {
+                    text.push(b'\\');
+                }
+                text.push(escaped);
+            }
+            b => text.push(b),
+        }
+    }
+    Err("双引号未闭合")
+}

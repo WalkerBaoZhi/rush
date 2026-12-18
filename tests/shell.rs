@@ -42,6 +42,8 @@ impl Sandbox {
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
+            .env("WORDS", "  a b  ")
+            .env("LITERAL", "x|y > marker")
             .env("PWD", &self.0)
             .env("PATH", &self.0)
             .current_dir(&self.0)
@@ -117,18 +119,25 @@ fn reject_whole_command_before_execution() {
     let s = Sandbox::new();
     s.program("touch", ": > marker");
     for syntax in [
-        "| wc -l",
+        "|",
+        "||",
+        "&&",
         "; echo",
-        "&& echo",
-        "> file",
+        "&& echo |",
+        "> ",
         "'a",
-        "$HOME",
+        "$(",
         "*",
         "\\",
         "\necho",
         "~",
-        "'ok' | wc",
-        "\"$HOME\"",
+        "'ok' | | wc",
+        "${bad:-x}",
+        "2>&3",
+        "3>file",
+        ">> >file",
+        "<<<x",
+        "& bad",
         "\"unfinished",
         "a # comment",
         "`pwd`",
@@ -165,7 +174,7 @@ fn last_status_and_eof() {
     check(s.run(&[], b"fail"), 42, b"", "");
     check(s.run(&[], b""), 0, b"", "");
     check(s.run(&["-c", "exit 7"], b""), 7, b"", "");
-    check(s.run(&[], b"pwd | bad\n"), 2, b"", "rush");
+    check(s.run(&[], b"pwd | bad\n"), 127, b"", "rush");
 }
 
 #[test]
@@ -325,4 +334,237 @@ fn adjacent_fragments_preserve_word_boundaries() {
     assert!(expected.status.success() && expected.stderr.is_empty());
     assert_eq!(expected.stdout.iter().filter(|&&b| b == 0).count(), 1000);
     check(s.run(&["-c", &line], b""), 0, &expected.stdout, "");
+}
+
+#[test]
+fn expansion_and_short_circuit_match_dash() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '%s\0' "$@""#);
+    s.program("fail", "exit 42");
+    s.program("ok", "exit 0");
+    s.program("skip", ": > marker");
+    for line in [
+        r#"probe $WORDS "$WORDS" x$WORDS-y '$HOME' "\$HOME" \$HOME "$NONE" $NONE end"#,
+        r#"probe $LITERAL "$LITERAL" "$PWD" "$HOME""#,
+        "fail && skip >marker || probe $? && ok || skip",
+        "ok || skip && probe $? | /bin/cat",
+        "fail|ok && probe $? || skip",
+        "ok|fail || probe $? && fail",
+        "fail && skip || ok && fail",
+    ] {
+        let expected = s.launch("/bin/sh", &["-c", line], b"");
+        let actual = s.run(&["-c", line], b"");
+        assert_eq!(actual, expected, "{line}");
+        assert!(!s.0.join("marker").exists());
+    }
+}
+
+#[test]
+fn redirects_are_ordered_like_dash() {
+    let s = Sandbox::new();
+    s.program("both", "echo out; echo err >&2");
+    for line in [
+        "both >log 2>&1",
+        "both 2>&1 >log",
+        "both 2>log >&2",
+        "both >log 2>>log",
+        "both 2>log | /bin/cat",
+    ] {
+        let expected = s.launch("/bin/sh", &["-c", line], b"");
+        let log = fs::read(s.0.join("log")).unwrap();
+        fs::remove_file(s.0.join("log")).unwrap();
+        assert_eq!(s.run(&["-c", line], b""), expected, "{line}");
+        assert_eq!(fs::read(s.0.join("log")).unwrap(), log, "{line}");
+    }
+    check(
+        s.run(
+            &[
+                "-c",
+                "both >'a b' 2>err && /bin/cat <err >>'a b' && /bin/cat <'a b'",
+            ],
+            b"",
+        ),
+        0,
+        b"out\nerr\n",
+        "",
+    );
+}
+
+#[test]
+fn pipeline_concurrency_and_early_close() {
+    let s = Sandbox::new();
+    check(
+        s.run(
+            &[
+                "-c",
+                "/usr/bin/head -c 4194304 /dev/zero|/bin/cat|/usr/bin/wc -c",
+            ],
+            b"",
+        ),
+        0,
+        b"4194304\n",
+        "",
+    );
+    check(
+        s.run(&["-c", "/usr/bin/yes|/usr/bin/head -n 1"], b""),
+        0,
+        b"y\n",
+        "",
+    );
+    check(
+        s.run(&["-c", "/usr/bin/yes|missing|/bin/cat"], b""),
+        0,
+        b"",
+        "missing",
+    );
+    check(
+        s.run(&["-c", "/usr/bin/yes|/bin/cat <missing"], b""),
+        1,
+        b"",
+        "missing",
+    );
+}
+
+#[test]
+fn builtins_and_redirect_failures_preserve_session() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("sub")).unwrap();
+    let cwd = format!("{}\n", s.0.display());
+    check(
+        s.run(&[], b"cd sub | /bin/cat\nexit 9 | pwd\npwd | exit 7\npwd\n"),
+        0,
+        cwd.repeat(2).as_bytes(),
+        "",
+    );
+    check(
+        s.run(&[], b"cd sub >missing/file\npwd\n"),
+        0,
+        cwd.as_bytes(),
+        "missing",
+    );
+    check(
+        s.run(&["-c", "cd missing 2>log || pwd >here"], b""),
+        0,
+        b"",
+        "",
+    );
+    assert_eq!(fs::read(s.0.join("here")).unwrap(), cwd.as_bytes());
+    assert!(
+        fs::read_to_string(s.0.join("log"))
+            .unwrap()
+            .contains("missing")
+    );
+}
+
+#[test]
+fn expansions_follow_directory_and_status_without_reparsing() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("sub")).unwrap();
+    s.program("probe", r#"printf '%s\n' "$@""#);
+    let line =
+        r#"cd sub && probe "${PWD}/tmp" "$?" "${NONE}" >"${HOME}/a b" && /bin/cat <"../a b""#;
+    let expected = format!("{}/sub/tmp\n0\n\n", s.0.display());
+    check(s.run(&["-c", line], b""), 0, expected.as_bytes(), "");
+    check(
+        s.run(&["probe", "$HOME", "&&", "|", ">marker"], b""),
+        0,
+        b"$HOME\n&&\n|\n>marker\n",
+        "",
+    );
+    assert!(!s.0.join("marker").exists());
+    check(s.run(&[], b"missing 2>log\nprobe $?\n"), 0, b"127\n", "");
+    assert!(
+        fs::read_to_string(s.0.join("log"))
+            .unwrap()
+            .contains("missing")
+    );
+}
+
+#[test]
+fn pipeline_reaps_every_stage_before_next_command() {
+    let s = Sandbox::new();
+    s.program(
+        "children",
+        r#"
+        read -r children < "/proc/$PPID/task/$PPID/children"
+        test "$children" = "$$" || exit 11
+    "#,
+    );
+    check(
+        s.run(
+            &[],
+            b"/bin/cat </dev/null | /bin/cat | /bin/cat\nchildren && exit 0\nexit 11\n",
+        ),
+        0,
+        b"",
+        "",
+    );
+    check(
+        s.run(&[], b"/usr/bin/yes | missing 2>log | /bin/cat\nchildren\n"),
+        0,
+        b"",
+        "",
+    );
+    check(s.run(&["-c", "pwd | exit 17"], b""), 17, b"", "");
+    check(s.run(&["-c", "exit 3 | /bin/cat"], b""), 0, b"", "");
+}
+
+#[test]
+fn valid_pipeline_runs_but_syntax_error_has_no_side_effects() {
+    let s = Sandbox::new();
+    s.program("touch", ": > marker");
+    check(
+        s.run(&["-c", "touch marker >log && pwd |"], b""),
+        2,
+        b"",
+        "rush",
+    );
+    assert!(!s.0.join("marker").exists() && !s.0.join("log").exists());
+    check(
+        s.run(&["-c", "touch marker | /usr/bin/wc -l"], b""),
+        0,
+        b"0\n",
+        "",
+    );
+    assert!(s.0.join("marker").exists());
+}
+
+#[test]
+fn unsupported_forms_reject_the_entire_line() {
+    let s = Sandbox::new();
+    s.program("mark", ": > marker");
+    for line in [
+        "NAME=value",
+        "NAME='a b' mark",
+        "mark && NAME=value",
+        "mark $(mark)",
+        "mark `mark`",
+        "pwd \"$(mark)\"",
+        "mark &",
+        "mark & pwd",
+    ] {
+        check(s.run(&["-c", line], b""), 2, b"", "rush");
+        assert!(!s.0.join("marker").exists(), "{line}");
+    }
+}
+
+#[test]
+fn fifo_redirections_open_concurrently() {
+    let s = Sandbox::new();
+    check(s.launch("/usr/bin/mkfifo", &["fifo"], b""), 0, b"", "");
+    s.program("emit", "echo payload");
+    for line in [
+        "emit >fifo | /bin/cat <fifo",
+        "/bin/cat <fifo >out | emit >fifo && /bin/cat out",
+        "pwd >fifo | /bin/cat | /bin/cat <fifo",
+        "emit >fifo | /bin/cat <fifo | /usr/bin/wc -c",
+        "/usr/bin/head -c 4194304 /dev/zero >fifo | /usr/bin/wc -c <fifo",
+    ] {
+        let expected = s.launch("/bin/sh", &["-c", line], b"");
+        assert!(expected.status.success(), "{line}: {expected:?}");
+        if line.contains(">out") {
+            fs::remove_file(s.0.join("out")).unwrap();
+        }
+        assert_eq!(s.run(&["-c", line], b""), expected, "{line}");
+    }
 }

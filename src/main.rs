@@ -1,6 +1,7 @@
 mod executor;
 mod parser;
 mod shell;
+mod word;
 
 use shell::{Outcome, Session};
 use std::env;
@@ -14,11 +15,14 @@ use std::process::ExitCode;
 const HELP: &str = "用法:
   rush                  终端进入交互模式，否则逐行读取 stdin
   rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
-  rush -c COMMAND       执行一条简单命令
+  rush -c COMMAND       执行一行 Shell 命令
   rush -h, --help       显示帮助
 
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
-暂不支持展开、管道、重定向和多行命令。
+支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。
+支持 <、>、>>、2>、2>>、2>&1 和 1>&2，按从左到右的顺序重定向。
+例如 pwd | /usr/bin/wc -l && pwd >path.txt
+暂不支持变量赋值、命令替换、通配符、后台执行和多行命令。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 用法或语法错误返回 2，无法执行返回 126，找不到程序返回 127。";
@@ -37,6 +41,12 @@ fn main() -> ExitCode {
 fn run(args: &[OsString]) -> io::Result<u8> {
     Ok(match args {
         [] => return read_commands(),
+        [flag, previous, program, args @ ..] if flag == "--rush-builtin" => {
+            let Some(status) = previous.to_str().and_then(|s| s.parse::<u8>().ok()) else {
+                return Ok(2);
+            };
+            shell::run_builtin(program, args, status, io::stdout(), io::stderr()).0
+        }
         [flag] if flag == "-h" || flag == "--help" => {
             writeln!(io::stdout(), "{HELP}")?;
             0

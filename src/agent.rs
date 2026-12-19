@@ -1,11 +1,12 @@
 //! 仅由显式 -a 入口调用。模型事件不能回到 Shell 解析器。
+mod chat;
 mod config;
+mod output;
+mod sse;
 
 use std::io::{self, Write};
 use std::time::Instant;
 
-// A2 只有测试适配器产生事件。接入真实端点时移除此标注。
-#[cfg_attr(not(test), expect(dead_code))]
 enum Event {
     Text(String),
     ToolCall,
@@ -40,7 +41,6 @@ impl Control<'_> {
 #[derive(Debug, PartialEq)]
 enum End {
     Complete,
-    Unavailable,
     Failed,
     Incomplete,
     ToolRejected,
@@ -52,50 +52,85 @@ impl End {
     fn report(self, mut stderr: impl Write) -> io::Result<u8> {
         let (code, message) = match self {
             Self::Complete => return Ok(0),
-            Self::Unavailable => (1, "模型不可用，配置校验通过，此构建尚未接入模型"),
             Self::Failed => (1, "模型请求失败"),
             Self::Incomplete => (1, "模型响应未完整结束"),
             Self::ToolRejected => (1, "当前版本仅支持文本，已拒绝工具调用"),
             Self::Cancelled => (130, "任务已取消"),
             Self::TimedOut => (124, "任务超时"),
         };
-        writeln!(stderr, "rush: {message}")?;
+        // 诊断管道也满时保留原始退出状态，不等待第二次写入。
+        if let Err(error) = stderr.write_all(format!("rush: {message}\n").as_bytes())
+            && error.kind() != io::ErrorKind::WouldBlock
+        {
+            return Err(error);
+        }
         Ok(code)
     }
 }
 
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 pub fn start(task: &str) -> io::Result<u8> {
-    // A4 将从配置快照构造 Provider，当前仅做本地校验。
-    let _config = match config::load() {
+    let config = match config::load() {
         Ok(config) => config,
         Err(error) => {
             writeln!(io::stderr(), "rush: 模型不可用，{error}")?;
             return Ok(1);
         }
     };
-    let control = Control {
-        cancelled: &|| false,
-        now: &Instant::now,
-        deadline: None,
-    };
-    execute(task, None, &control, io::stdout())?.report(io::stderr())
+    run_task(task, config, &chat::LIMITS)
+}
+
+fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Result<u8> {
+    let deadline = Instant::now() + limits.total;
+    let runtime = runtime()?;
+    let result = (|| {
+        let Ok(mut provider) =
+            chat::Chat::new(&runtime, config, reqwest::Client::builder(), limits)
+        else {
+            return Ok(End::Failed);
+        };
+        let control = Control {
+            // 生产路径的网络和管道分别监听 SIGINT，测试还可注入事件边界取消。
+            cancelled: &|| false,
+            now: &Instant::now,
+            deadline: Some(deadline),
+        };
+        let stdout = output::stdout(&runtime, deadline)?;
+        execute(task, &mut provider, &control, stdout)
+    })();
+    // -a 是独立进程，取消后不等待阻塞线程上的系统 DNS 解析。
+    runtime.shutdown_background();
+    match result? {
+        End::Complete => Ok(0),
+        end => end.report(output::stderr()?),
+    }
 }
 
 fn execute(
     task: &str,
-    provider: Option<&mut dyn Provider>,
+    provider: &mut dyn Provider,
     control: &Control<'_>,
     mut stdout: impl Write,
 ) -> io::Result<End> {
-    let Some(provider) = provider else {
-        return Ok(End::Unavailable);
-    };
     if let Some(end) = control.stopped() {
         return Ok(end);
     }
     // 不把可能含鉴权信息的底层错误直接打印给用户。
-    let Ok(mut events) = provider.stream(task) else {
-        return Ok(control.stopped().unwrap_or(End::Failed));
+    let failure = |error: io::Error| {
+        control.stopped().unwrap_or(match error.kind() {
+            io::ErrorKind::Interrupted => End::Cancelled,
+            io::ErrorKind::TimedOut => End::TimedOut,
+            _ => End::Failed,
+        })
+    };
+    let mut events = match provider.stream(task) {
+        Ok(events) => events,
+        Err(error) => return Ok(failure(error)),
     };
     loop {
         // 协作式取消只覆盖事件边界。网络适配器还须能中断等待中的 I/O。
@@ -117,11 +152,18 @@ fn execute(
                     }
                 }
                 stdout.write_all(&text.as_bytes()[start..])?;
-                stdout.flush()?;
+                if let Err(error) = stdout.flush() {
+                    match error.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => {
+                            return Ok(failure(error));
+                        }
+                        _ => return Err(error),
+                    }
+                }
             }
             Some(Ok(Event::Done)) => return Ok(End::Complete),
             Some(Ok(Event::ToolCall)) => return Ok(End::ToolRejected),
-            Some(Err(_)) => return Ok(End::Failed),
+            Some(Err(error)) => return Ok(failure(error)),
             None => return Ok(End::Incomplete),
         }
     }

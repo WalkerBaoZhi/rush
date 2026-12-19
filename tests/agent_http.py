@@ -1,0 +1,227 @@
+"""A4: one real process per task, no credentials or external hosts."""
+from contextlib import contextmanager
+from pathlib import Path
+import fcntl
+import json
+import pty
+import termios
+import time
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+
+RUSH = os.path.abspath(sys.argv[1])
+TASK = "  测试 $HOME | touch marker  "
+HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=UTF-8\r\nConnection: close\r\n\r\n"
+
+
+def event(delta, reason=None):
+    choice = dict(index=0, delta=delta, finish_reason=reason)
+    data = json.dumps(dict(choices=[choice]), ensure_ascii=False)
+    return f"data: {data}\r\n\r\n".encode()
+
+
+FIRST = event(dict(content="首"))
+END = event({}, "stop") + b"data: [DONE]\n\n"
+
+
+@contextmanager
+def task(path="/v1/", scheme="http", command=None, merged=False):
+    config.write_text(f"provider='openai-chat'\nmodel='fixture'\n"
+                      f"base_url='{scheme}://{host}{path}'\napi_key_env='TEST_KEY'\n")
+    expected = "deadline" if command else TASK
+    proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT if merged else subprocess.PIPE)
+    try:
+        with listener.accept()[0] as conn:
+            conn.settimeout(3)
+            if scheme == "http":
+                with conn.makefile("rb") as stream:
+                    assert stream.readline() == b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    headers = {}
+                    for line in iter(stream.readline, b"\r\n"):
+                        key, val = line.split(b":", 1)
+                        headers[key.lower()] = val.strip()
+                    assert headers[b"authorization"] == b"Bearer fake-secret"
+                    assert json.loads(stream.read(int(headers[b"content-length"]))) == {
+                        "model": "fixture", "stream": True,
+                        "messages": [{"role": "user", "content": expected}]
+                    }
+            yield proc, conn
+        assert not select.select([listener], [], [], 0)[0], "unexpected replay"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=3)
+
+
+def check(proc, code, output=b""):
+    out, err = proc.communicate(timeout=3)
+    assert (proc.returncode, out) == (code, output), (proc.returncode, out, err)
+    assert b"fake-secret" not in err and b"private" not in err
+    assert not (root / "marker").exists()
+
+
+def full_pipe(mode):
+    command = None
+    if mode == "deadline":
+        command = [RUSH, "--exact", "agent::tests::full_pipe_deadline", "--nocapture"]
+        env["RUSH_TEST_PIPE_PORT"] = str(listener.getsockname()[1])
+    with task(command=command, merged=mode == "merged") as (proc, conn):
+        # 缩小管道，保留读端。等待可读字节达到容量，不以固定延时推断背压。
+        fd = proc.stdout.fileno()
+        if mode in ("deadline", "merged"):
+            # 先取走 libtest 的测试头或端点提示。此时服务端尚未发送任何响应。
+            while select.select([fd], [], [], 0)[0]:
+                assert os.read(fd, 4096)
+        capacity = fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, 4096)
+        parts = [str(i) + "中" * 4096 for i in range(6)]
+        conn.sendall(HEAD + b"".join(event(dict(content=x)) for x in parts) + END)
+        end = time.monotonic() + 3
+        while int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder) < capacity:
+            assert time.monotonic() < end and proc.poll() is None, "pipe did not fill"
+            time.sleep(0.005)
+        if mode == "resume":
+            check(proc, 0, "".join(parts).encode())
+            return
+        if mode != "deadline":
+            proc.send_signal(signal.SIGINT)
+        # communicate 会排空管道，必须先等进程自行退出。
+        assert proc.wait(timeout=3) == (124 if mode == "deadline" else 130)
+        if proc.stderr:
+            message = proc.stderr.read()
+            assert b"fake-secret" not in message
+            assert ("任务超时" if mode == "deadline" else "任务已取消").encode() in message
+
+
+def controlling_terminal():
+    config.write_text(f"provider='openai-chat'\nmodel='fixture'\nbase_url='http://{host}/v1'\n")
+    (root / "agent").symlink_to(RUSH)
+    pid, tty = pty.fork()
+    if not pid:
+        os.chdir(root)
+        os.execve(RUSH, [RUSH], env)
+
+    def read_until(suffix):
+        buf = b""
+        end = time.monotonic() + 3
+        while not buf.endswith(suffix):
+            assert select.select([tty], [], [], max(0, end - time.monotonic()))[0], buf
+            buf += os.read(tty, 4096)
+        return buf
+
+    try:
+        read_until(b"rush> ")
+        original = termios.tcgetattr(tty)
+        os.write(tty, b"./agent -a task\n")
+        with listener.accept()[0] as conn:
+            conn.settimeout(3)
+            assert conn.recv(4096).startswith(b"POST ")
+            conn.sendall(HEAD + FIRST)
+            read_until("首".encode())
+            assert os.tcgetpgrp(tty) != pid
+            os.write(tty, b"\x03")
+            read_until(b"rush> ")
+            assert os.tcgetpgrp(tty) == pid and termios.tcgetattr(tty) == original
+        os.write(tty, b"/bin/echo $? restored\n")
+        assert b"\r\n130 restored\r\n" in read_until(b"rush> ")
+        os.write(tty, b"exit\n")
+        end = time.monotonic() + 3
+        while True:
+            child, status = os.waitpid(pid, os.WNOHANG)
+            if child:
+                pid = None
+                assert status == 0
+                break
+            assert time.monotonic() < end, "shell did not exit"
+            time.sleep(0.01)
+    finally:
+        os.close(tty)
+        if pid is not None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+def exercise():
+    config.write_text(f"provider='openai-chat'\nmodel='fixture'\nbase_url='http://{host}'\n")
+    for args, data, code in [(["/bin/true"], b"", 0), (["-c", "exit 7"], b"", 7),
+                             ([], b"exit 3\n", 3), (["-a", " "], b"", 2),
+                             (["missing-rush-test"], b"", 127)]:
+        result = subprocess.run([RUSH, *args], cwd=root, env=env, input=data,
+                                capture_output=True, timeout=3)
+        assert result.returncode == code and not result.stdout
+    assert not select.select([listener], [], [], 0)[0], "ordinary command connected"
+
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        port = refused.getsockname()[1]
+        config.write_text(f"provider='openai-chat'\nmodel='fixture'\nbase_url='http://127.0.0.1:{port}'\n")
+        result = subprocess.run([RUSH, "-a", TASK], cwd=root, env=env, input=b"",
+                                capture_output=True, timeout=3)
+        assert result.returncode == 1 and not result.stdout
+        assert "模型请求失败".encode() in result.stderr
+
+    with task("/v1/chat/completions/") as (proc, conn):
+        split = FIRST.index("首".encode()) + 1
+        conn.sendall(HEAD + b": ping\r\n\r\n" + FIRST[:split])
+        conn.sendall(FIRST[split:])
+        assert select.select([proc.stdout], [], [], 3)[0]
+        assert os.read(proc.stdout.fileno(), 3) == "首".encode()
+        conn.sendall(event(dict(content="段\x1b")) + END)
+        check(proc, 0, "段\\u{1b}".encode())
+
+    for status in [307, 401, 429, 503]:
+        with task() as (proc, conn):
+            conn.sendall(f"HTTP/1.1 {status} private\r\nLocation: http://{host}/other\r\n"
+                         "Content-Length: 7\r\n\r\nprivate".encode())
+            check(proc, 1)
+
+    tool = event({"tool_calls": [{"index": 0, "function": {"arguments": "{\"cmd\":"}}]})
+    tool += event({"tool_calls": [{"index": 0, "function": {"arguments": "\"touch marker\"}"}}]})
+    with task() as (proc, conn):
+        conn.sendall(HEAD + b"\xef\xbb\xbf" + tool + END)
+        check(proc, 1)
+    for tail in [b"", b"data: private\n\n", b"data: [DONE]\n\n", tool + END,
+                 event({}, "stop"), event({}, "length") + END]:
+        with task() as (proc, conn):
+            conn.sendall(HEAD + FIRST + tail)
+            conn.shutdown(socket.SHUT_WR)
+            check(proc, 1, "首".encode())
+
+    for phase in ["tls", "headers", "body"]:
+        with task(scheme="https" if phase == "tls" else "http") as (proc, conn):
+            if phase == "tls":
+                assert conn.recv(4096)
+            if phase == "body":
+                conn.sendall(HEAD + FIRST)
+                assert select.select([proc.stdout], [], [], 3)[0]
+            assert len(list(Path("/proc", str(proc.pid), "task").iterdir())) == 1
+            proc.send_signal(signal.SIGINT)
+            check(proc, 130, "首".encode() if phase == "body" else b"")
+            assert conn.recv(1) == b""
+    subprocess.run([RUSH, "/bin/true"], cwd=root, env=env, timeout=3, check=True)
+
+
+with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+    root = Path(directory)
+    config = root / ".config/rush/config.toml"
+    config.parent.mkdir(parents=True)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(4)
+    host = "127.0.0.1:%d" % listener.getsockname()[1]
+    env = dict(HOME=directory, PATH="/bin", TEST_KEY="fake-secret",
+               HTTP_PROXY="http://127.0.0.1:1", http_proxy="http://127.0.0.1:1")
+    if len(sys.argv) == 3:
+        full_pipe(sys.argv[2])
+    else:
+        exercise()
+        controlling_terminal()
+        full_pipe("resume")
+        full_pipe("cancel")
+        full_pipe("merged")

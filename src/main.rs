@@ -26,8 +26,9 @@ const HELP: &str = "用法:
   rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
   rush -h, --help       显示帮助
 
-例如 rush -a '检查当前项目'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
-（默认 ~/.config/rush/config.toml）。当前只校验配置，不联网，合法任务返回 1。
+例如 rush -a '解释管道'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
+（默认 ~/.config/rush/config.toml）。向配置端点发送任务并流式输出文本，不执行工具。
+模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。
 运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
 支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。

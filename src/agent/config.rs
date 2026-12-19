@@ -1,0 +1,277 @@
+//! 只从用户配置目录加载。错误中不包含 TOML 原文、端点或密钥值。
+use crate::paths::location;
+use http::Uri;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
+use nix::unistd::geteuid;
+use std::env;
+use std::fs::File;
+use std::io::{self, Read};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
+
+// 与编辑器的配置读取上限一致。即使文件在读取期间增长也要限制读取量。
+const MAX_BYTES: u64 = 65536;
+
+// A4 将用这份快照构造适配器。含密钥，不派生 Debug 或序列化。
+#[cfg_attr(not(test), expect(dead_code))]
+pub(super) struct Config {
+    model: String,
+    base_url: Uri,
+    api_key: Option<String>,
+}
+
+pub(super) fn load() -> Result<Config, String> {
+    let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
+        .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
+    let text = read(&path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
+    parse(&text, |name| env::var(name).ok()).map_err(|error| format!("{path:?} 中{error}"))
+}
+
+fn read(path: &Path) -> io::Result<String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("配置路径无效"))?;
+    let user = geteuid().as_raw();
+    let mut dir = File::open("/")?;
+    let root_owner = dir.metadata()?.uid();
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    // 逐层持有目录描述符，避免检查过的路径被替换为链接。
+    let mut components = parent.components().peekable();
+    while let Some(component) = components.next() {
+        let name = match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => name,
+            _ => return Err(io::Error::other("配置目录路径不可包含 ..")),
+        };
+        dir = openat(
+            &dir,
+            name,
+            flags | OFlag::O_PATH | OFlag::O_DIRECTORY,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|e| io::Error::other(format!("请检查配置目录是否存在且不含符号链接（{e}）")))?;
+        let meta = dir.metadata()?;
+        let owner = meta.uid();
+        // 容器中根目录属主可能映射为其他 UID。允许带 sticky 位的系统临时目录。
+        let system = components.peek().is_some() && owner == root_owner;
+        if (owner != user && !system)
+            || (meta.mode() & 0o022 != 0 && !(system && meta.mode() & 0o1000 != 0))
+        {
+            return Err(io::Error::other(
+                "配置目录属主或权限不安全，请检查目录写权限",
+            ));
+        }
+    }
+    let file = openat(
+        &dir,
+        "config.toml",
+        flags | OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| io::Error::other(format!("请提供普通文件，禁止符号链接（{e}）")))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("配置必须是普通文件"));
+    }
+    if meta.uid() != user || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other(
+            "请使用当前用户拥有的配置文件并取消组和其他用户的写权限",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_BYTES {
+        return Err(io::Error::other("配置文件过大，请限制在 64 KiB 内"));
+    }
+    String::from_utf8(data).map_err(|_| io::Error::other("请使用 UTF-8 编码"))
+}
+
+fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, &'static str> {
+    let table = text
+        .parse::<toml::Table>()
+        .map_err(|_| "TOML 格式无效，请检查引号和重复字段")?;
+    if table.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "provider" | "model" | "base_url" | "api_key_env"
+        )
+    }) {
+        return Err("仅允许 provider、model、base_url、api_key_env，请勿写入明文密钥");
+    }
+    let field = |name: &str| table.get(name).and_then(toml::Value::as_str);
+    if field("provider") != Some("openai-chat") {
+        return Err("请设置 provider = \"openai-chat\"");
+    }
+    let model = field("model")
+        .filter(|v| !v.trim().is_empty() && !v.contains(char::is_control))
+        .ok_or("model 必须是非空白且不含控制字符的字符串")?;
+    let (base_url, local) = field("base_url")
+        .and_then(endpoint)
+        .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")?;
+    let api_key = match field("api_key_env") {
+        None if local && !table.contains_key("api_key_env") => None,
+        Some(name) if valid_name(name) => {
+            let key = lookup(name)
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or("请为 api_key_env 指定的环境变量设置非空密钥，仅允许可见 ASCII 字符")?;
+            Some(key)
+        }
+        _ => return Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
+    };
+    Ok(Config {
+        model: model.to_owned(),
+        base_url,
+        api_key,
+    })
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c == b'_' || c.is_ascii_alphabetic())
+        && bytes.all(|c| c == b'_' || c.is_ascii_alphanumeric())
+}
+
+fn endpoint(text: &str) -> Option<(Uri, bool)> {
+    if text.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let uri = text.parse::<Uri>().ok()?;
+    let authority = uri.authority()?;
+    if authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    let suffix = authority.as_str().strip_prefix(host)?;
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
+    }
+    // 仅按字面 IP 判断回环，不依赖 DNS、localhost 或数字缩写。
+    let local = if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')?
+            .parse::<Ipv6Addr>()
+            .ok()?
+            .is_loopback()
+    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        ip.is_loopback()
+    } else {
+        if host.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        false
+    };
+    match uri.scheme_str()? {
+        "https" => Some((uri, local)),
+        "http" if local => Some((uri, true)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(url: &str) -> String {
+        format!("provider = 'openai-chat'\nmodel = '测试'\nbase_url = '{url}'\n")
+    }
+
+    #[test]
+    fn literal_loopback_can_omit_credentials() {
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://127.1.2.3",
+            "http://[::1]:8000",
+            "https://[::1]/v1",
+        ] {
+            let cfg = parse(&input(url), |_| panic!("unexpected key lookup")).unwrap();
+            assert_eq!(cfg.model, "测试");
+            assert_eq!(cfg.base_url, url.parse::<Uri>().unwrap());
+            assert!(cfg.api_key.is_none());
+        }
+    }
+
+    #[test]
+    fn remote_requires_https_and_reads_only_the_selected_key() {
+        let url = "https://example.invalid:443/v1";
+        let mut text = input(url);
+        assert!(parse(&text, |_| None).is_err());
+        text.push_str("api_key_env = '_PROVIDER_KEY_2'");
+        let cfg = parse(&text, |key| {
+            assert_eq!(key, "_PROVIDER_KEY_2");
+            Some("fake-key".into())
+        })
+        .unwrap();
+        text.clear();
+        assert_eq!(cfg.model, "测试");
+        assert_eq!(cfg.base_url, url.parse::<Uri>().unwrap());
+        assert_eq!(cfg.api_key.as_deref(), Some("fake-key"));
+    }
+
+    #[test]
+    fn invalid_endpoints_never_read_credentials() {
+        for url in [
+            "http://localhost",
+            "http://127.1",
+            "http://2130706433",
+            "http://[::ffff:127.0.0.1]",
+            "http://127.0.0.1.example.invalid",
+            "http://192.168.1.1",
+            "ftp://127.0.0.1",
+            "https://",
+            "/v1",
+            "https://example.invalid:65536",
+            "https://127.0.0.999",
+            "https://example.invalid:0",
+            "https://example.invalid:",
+            "https://[::1]x",
+            "https://@example.invalid",
+            "https://example.invalid?token=secret",
+            "https://example.invalid/#secret",
+            "https://example.invalid\\path",
+            "https://invalid..name",
+            "https://127.0.0.1:80@other.invalid",
+        ] {
+            let text = input(url) + "api_key_env = 'KEY'";
+            assert!(
+                parse(&text, |_| panic!("unexpected lookup for {url}")).is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_bad_fields_before_key_lookup() {
+        let text = input("http://127.0.0.1");
+        for invalid in [
+            text.replace("openai-chat", "unknown"),
+            text.replace("测试", "   "),
+            text.replace("'测试'", "false"),
+            text.replace("'测试'", "\"a\\nb\""),
+            format!("{text}model='duplicate'"),
+            format!("{text}api_key_env=123"),
+            format!("{text}api_key_env='9bad'"),
+            format!("{text}api_key_env='bad-name'"),
+            format!("{text}[extra]"),
+        ] {
+            assert!(parse(&invalid, |_| panic!("unexpected key lookup")).is_err());
+        }
+        assert!(parse(&(text + "api_key_env='MISSING'"), |_| None).is_err());
+    }
+}

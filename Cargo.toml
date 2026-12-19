@@ -5,5 +5,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [dependencies]
-nix = { version = "0.32.0", default-features = false, features = ["signal", "term", "process", "poll", "fs"] }
+http = "1"
+nix = { version = "0.32.0", default-features = false, features = ["signal", "term", "process", "poll", "fs", "user"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = { version = "0.2.3", default-features = false }

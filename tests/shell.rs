@@ -180,13 +180,7 @@ fn last_status_and_eof() {
 #[test]
 fn options_and_forced_external_programs() {
     let s = Sandbox::new();
-    for args in [
-        &["-a", "task"][..],
-        &["--"],
-        &["-c"],
-        &["-c", "pwd", "extra"],
-        &["-x"],
-    ] {
+    for args in [&["--"][..], &["-c"], &["-c", "pwd", "extra"], &["-x"]] {
         check(s.run(args, b""), 2, b"", "rush");
     }
     s.program("pwd", "echo external");
@@ -194,6 +188,58 @@ fn options_and_forced_external_programs() {
     let help = s.run(&["--help"], b"");
     assert!(help.status.success() && help.stderr.is_empty());
     assert!(String::from_utf8_lossy(&help.stdout).contains("-c"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("-a TASK"));
+}
+
+#[test]
+fn agent_requires_one_nonblank_utf8_task() {
+    let s = Sandbox::new();
+    for args in [
+        &["-a"][..],
+        &["-a", ""],
+        &["-a", " \t\u{3000}"],
+        &["-a", "a", "b"],
+    ] {
+        check(s.run(args, b"ignored"), 2, b"", "rush -a TASK");
+    }
+    check(
+        s.invoke(&[OsStr::new("-a"), OsStr::from_bytes(b"\xff")], b""),
+        2,
+        b"",
+        "UTF-8",
+    );
+}
+
+#[test]
+fn agent_unavailable_is_local_and_does_not_execute_task_or_stdin() {
+    let s = Sandbox::new();
+    s.program("probe", ": > marker");
+    for task in ["检查 项目", "probe", "probe > marker", "--help"] {
+        let out = s.run(&["-a", task], b"probe\n");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(task));
+        check(out, 1, b"", "模型不可用");
+        assert!(!s.0.join("marker").exists());
+    }
+    s.program("-a", r#"pwd; printf '%s\n' "$@""#);
+    let expected = format!("{}\n检查 项目\n", s.0.display());
+    check(
+        s.run(&["--", "-a", "检查 项目"], b""),
+        0,
+        expected.as_bytes(),
+        "",
+    );
+    check(
+        s.run(&["-c", "-a '检查 项目'"], b""),
+        0,
+        expected.as_bytes(),
+        "",
+    );
+    check(
+        s.run(&[], "-a '检查 项目'\n".as_bytes()),
+        0,
+        expected.as_bytes(),
+        "",
+    );
 }
 
 #[test]

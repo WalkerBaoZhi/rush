@@ -1,3 +1,4 @@
+mod agent;
 mod editor;
 mod executor;
 mod history;
@@ -21,8 +22,11 @@ const HELP: &str = "用法:
   rush                  终端进入交互模式，否则逐行读取 stdin
   rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
   rush -c COMMAND       执行一行 Shell 命令
+  rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
   rush -h, --help       显示帮助
 
+例如 rush -a '检查当前项目'。此构建尚未接入模型，合法任务返回 1。
+运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
 支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。
 支持 <、>、>>、2>、2>>、2>&1 和 1>&2，按从左到右的顺序重定向。
@@ -39,7 +43,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    match run(&args) {
+    match run(&args, agent::start) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("rush: 标准输入输出错误: {error}");
@@ -48,7 +52,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[OsString]) -> io::Result<u8> {
+fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> io::Result<u8> {
     Ok(match args {
         [] => return read_commands(),
         [flag] if flag == "-h" || flag == "--help" => {
@@ -61,8 +65,17 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             session.status
         }
         [flag, program, rest @ ..] if flag == "--" => executor::external(program, rest),
-        [flag, ..] if flag == "-a" => {
-            eprintln!("rush: 当前版本暂不支持 -a");
+        [flag, rest @ ..] if flag == "-a" => {
+            if let [task] = rest
+                && let Some(text) = task.to_str()
+                && !text.trim().is_empty()
+            {
+                return start_agent(text);
+            }
+            writeln!(
+                io::stderr(),
+                "rush: 用法 rush -a TASK，需要一个非空白 UTF-8 参数"
+            )?;
             2
         }
         [flag, ..] if flag.as_bytes().starts_with(b"-") => {

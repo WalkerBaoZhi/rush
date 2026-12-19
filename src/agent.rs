@@ -1,4 +1,6 @@
 //! 仅由显式 -a 入口调用。模型事件不能回到 Shell 解析器。
+mod config;
+
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -50,10 +52,7 @@ impl End {
     fn report(self, mut stderr: impl Write) -> io::Result<u8> {
         let (code, message) = match self {
             Self::Complete => return Ok(0),
-            Self::Unavailable => (
-                1,
-                "模型不可用，此构建尚未接入模型。请使用支持模型的版本，普通命令可直接运行",
-            ),
+            Self::Unavailable => (1, "模型不可用，配置校验通过，此构建尚未接入模型"),
             Self::Failed => (1, "模型请求失败"),
             Self::Incomplete => (1, "模型响应未完整结束"),
             Self::ToolRejected => (1, "当前版本仅支持文本，已拒绝工具调用"),
@@ -66,7 +65,14 @@ impl End {
 }
 
 pub fn start(task: &str) -> io::Result<u8> {
-    // A3–A4 在这里按需加载配置和构造 Provider。当前不探测网络或读取密钥。
+    // A4 将从配置快照构造 Provider，当前仅做本地校验。
+    let _config = match config::load() {
+        Ok(config) => config,
+        Err(error) => {
+            writeln!(io::stderr(), "rush: 模型不可用，{error}")?;
+            return Ok(1);
+        }
+    };
     let control = Control {
         cancelled: &|| false,
         now: &Instant::now,

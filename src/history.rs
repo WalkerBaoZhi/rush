@@ -1,9 +1,10 @@
+use crate::paths::location;
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::{env, fs, io};
+use std::{fs, io};
 
 const LIMIT: usize = 500;
 const MAX_LINE: usize = 4096;
@@ -30,19 +31,6 @@ impl Default for Settings {
             completion: true,
         }
     }
-}
-
-fn location(key: &str, fallback: &str, name: &str) -> Option<PathBuf> {
-    env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(fallback))
-        })
-        .map(|p| p.join("rush").join(name))
 }
 
 fn read(path: &Path, max: u64, private: bool) -> io::Result<String> {

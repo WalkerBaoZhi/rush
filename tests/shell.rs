@@ -35,6 +35,16 @@ impl Sandbox {
     }
 
     fn launch(&self, binary: &str, args: &[impl AsRef<OsStr>], input: &[u8]) -> Output {
+        self.launch_with_env(binary, args, input, &[])
+    }
+
+    fn launch_with_env(
+        &self,
+        binary: &str,
+        args: &[impl AsRef<OsStr>],
+        input: &[u8],
+        vars: &[(&str, &OsStr)],
+    ) -> Output {
         let stdin = self.0.join("input");
         fs::write(&stdin, input).unwrap();
         Command::new("/usr/bin/timeout")
@@ -46,6 +56,7 @@ impl Sandbox {
             .env("LITERAL", "x|y > marker")
             .env("PWD", &self.0)
             .env("PATH", &self.0)
+            .envs(vars.iter().copied())
             .current_dir(&self.0)
             .stdin(File::open(stdin).unwrap())
             .output()
@@ -239,6 +250,109 @@ fn agent_unavailable_is_local_and_does_not_execute_task_or_stdin() {
         0,
         expected.as_bytes(),
         "",
+    );
+}
+
+const LOCAL: &str =
+    "provider = 'openai-chat'\nmodel = 'fixture'\nbase_url = 'http://127.0.0.1:18080/v1'\n";
+
+#[test]
+fn agent_config_is_explicit_and_uses_xdg_before_home() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("config.toml"), LOCAL).unwrap();
+    let run = |env: &[(&str, &OsStr)]| {
+        s.launch_with_env(env!("CARGO_BIN_EXE_rush"), &["-a", "task"], b"", env)
+    };
+    check(run(&[]), 1, b"", "config.toml");
+    let dir = s.0.join(".config/rush");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config"), "invalid editor config").unwrap();
+    fs::write(dir.join("config.toml"), LOCAL).unwrap();
+    check(run(&[]), 1, b"", "尚未接入模型");
+    check(
+        run(&[("XDG_CONFIG_HOME", OsStr::new("relative"))]),
+        1,
+        b"",
+        "尚未接入模型",
+    );
+    let xdg = s.0.join("xdg");
+    let vars = [("XDG_CONFIG_HOME", xdg.as_os_str())];
+    check(run(&vars), 1, b"", "config.toml");
+    fs::create_dir_all(xdg.join("rush")).unwrap();
+    fs::write(xdg.join("rush/config.toml"), "model = 'bad").unwrap();
+    check(run(&vars), 1, b"", "TOML");
+    fs::write(dir.join("config.toml"), "api_key = 'private'").unwrap();
+    check(s.run(&["-a", " "], b""), 2, b"", "rush -a TASK");
+    check(s.run(&["-c", "exit 7"], b""), 7, b"", "");
+    check(s.run(&[], b"exit 9\n"), 9, b"", "");
+    s.program("probe", "pwd");
+    let cwd = format!("{}\n", s.0.display());
+    check(s.run(&["probe"], b""), 0, cwd.as_bytes(), "");
+}
+
+#[test]
+fn agent_config_rejects_unsafe_files_without_blocking() {
+    let s = Sandbox::new();
+    let dir = s.0.join(".config/rush");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.toml");
+    let reject = |message| check(s.run(&["-a", "task"], b""), 1, b"", message);
+    check(s.launch("/usr/bin/mkfifo", &[&file], b""), 0, b"", "");
+    reject("普通文件");
+    fs::remove_file(&file).unwrap();
+    fs::write(s.0.join("other"), LOCAL).unwrap();
+    std::os::unix::fs::symlink(s.0.join("other"), &file).unwrap();
+    reject("符号链接");
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, vec![b' '; 65537]).unwrap();
+    reject("过大");
+    fs::write(&file, [0xff]).unwrap();
+    reject("UTF-8");
+    fs::write(&file, LOCAL).unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o666)).unwrap();
+    reject("权限");
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&dir, Permissions::from_mode(0o777)).unwrap();
+    reject("权限");
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&dir, s.0.join("moved")).unwrap();
+    std::os::unix::fs::symlink(s.0.join("moved"), &dir).unwrap();
+    reject("目录");
+}
+
+#[test]
+fn agent_config_checks_credentials_without_printing_them() {
+    let s = Sandbox::new();
+    let dir = s.0.join(".config/rush");
+    fs::create_dir_all(&dir).unwrap();
+    let remote = LOCAL.replace("http://127.0.0.1:18080", "https://example.invalid");
+    let run = |text: &str, vars: &[(&str, &OsStr)], message: &str| {
+        fs::write(dir.join("config.toml"), text).unwrap();
+        let out = s.launch_with_env(env!("CARGO_BIN_EXE_rush"), &["-a", "task"], b"", vars);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("SECRET"));
+        check(out, 1, b"", message);
+    };
+    run(&remote, &[], "api_key_env");
+    let with_key = format!("{remote}api_key_env = 'RUSH_TEST_KEY'\n");
+    run(&with_key, &[], "api_key_env");
+    for value in [
+        OsStr::new(""),
+        OsStr::new("SECRET\n"),
+        OsStr::from_bytes(b"\xff"),
+    ] {
+        run(&with_key, &[("RUSH_TEST_KEY", value)], "api_key_env");
+    }
+    run(
+        &with_key,
+        &[("RUSH_TEST_KEY", OsStr::new("SECRET"))],
+        "尚未接入模型",
+    );
+    run(&format!("{LOCAL}api_key = 'SECRET'"), &[], "api_key_env");
+    run("model = 'SECRET", &[], "TOML");
+    run(
+        &remote.replace("example.invalid", "user:SECRET@example.invalid"),
+        &[],
+        "base_url",
     );
 }
 

@@ -3,7 +3,7 @@ use super::{Event, Provider, config::Config, sse::Decoder};
 use reqwest::{Client, ClientBuilder, StatusCode, header};
 use std::io::{self, Write};
 use std::time::Duration;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 pub(super) struct Limits {
@@ -18,10 +18,10 @@ pub(super) const LIMITS: Limits = Limits {
     total: Duration::from_secs(180),
 };
 
-pub(super) struct Chat {
+pub(super) struct Chat<'a> {
     config: Config,
     client: Client,
-    runtime: Option<Runtime>,
+    runtime: &'a Runtime,
     interrupt: Signal,
 }
 
@@ -33,9 +33,13 @@ fn network(error: reqwest::Error) -> io::Error {
     }
 }
 
-impl Chat {
-    pub(super) fn new(config: Config, builder: ClientBuilder, limits: &Limits) -> io::Result<Self> {
-        let runtime = Builder::new_current_thread().enable_all().build()?;
+impl<'a> Chat<'a> {
+    pub(super) fn new(
+        runtime: &'a Runtime,
+        config: Config,
+        builder: ClientBuilder,
+        limits: &Limits,
+    ) -> io::Result<Self> {
         let guard = runtime.enter();
         let interrupt = signal(SignalKind::interrupt())?;
         let client = builder
@@ -51,22 +55,19 @@ impl Chat {
         Ok(Self {
             config,
             client,
-            runtime: Some(runtime),
+            runtime,
             interrupt,
         })
     }
 
     fn wait<T>(&mut self, request: impl Future<Output = reqwest::Result<T>>) -> io::Result<T> {
-        self.runtime
-            .as_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
-            .block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = self.interrupt.recv() => Err(io::ErrorKind::Interrupted.into()),
-                    result = request => result.map_err(network),
-                }
-            })
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.interrupt.recv() => Err(io::ErrorKind::Interrupted.into()),
+                result = request => result.map_err(network),
+            }
+        })
     }
 
     fn url(&self) -> io::Result<reqwest::Url> {
@@ -89,24 +90,14 @@ impl Chat {
     }
 }
 
-impl Drop for Chat {
-    fn drop(&mut self) {
-        // 系统 DNS 在阻塞线程上执行，取消后不等待解析器返回。
-        // 当前任务是此进程的唯一入口，退出后不会复用这些线程。
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-impl Provider for Chat {
+impl Provider for Chat<'_> {
     fn stream(
         &mut self,
         task: &str,
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>> {
         let url = self.url()?;
         writeln!(
-            std::io::stderr(),
+            super::output::stderr()?,
             "rush: 请求模型端点 {}",
             url.origin().ascii_serialization()
         )?;

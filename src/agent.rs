@@ -1,6 +1,7 @@
 //! 仅由显式 -a 入口调用。模型事件不能回到 Shell 解析器。
 mod chat;
 mod config;
+mod output;
 mod sse;
 
 use std::io::{self, Write};
@@ -57,9 +58,20 @@ impl End {
             Self::Cancelled => (130, "任务已取消"),
             Self::TimedOut => (124, "任务超时"),
         };
-        writeln!(stderr, "rush: {message}")?;
+        // 诊断管道也满时保留原始退出状态，不等待第二次写入。
+        if let Err(error) = stderr.write_all(format!("rush: {message}\n").as_bytes())
+            && error.kind() != io::ErrorKind::WouldBlock
+        {
+            return Err(error);
+        }
         Ok(code)
     }
+}
+
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 pub fn start(task: &str) -> io::Result<u8> {
@@ -70,16 +82,33 @@ pub fn start(task: &str) -> io::Result<u8> {
             return Ok(1);
         }
     };
-    let Ok(mut provider) = chat::Chat::new(config, reqwest::Client::builder(), &chat::LIMITS)
-    else {
-        return End::Failed.report(io::stderr());
-    };
-    let control = Control {
-        cancelled: &|| false,
-        now: &Instant::now,
-        deadline: Instant::now().checked_add(chat::LIMITS.total),
-    };
-    execute(task, &mut provider, &control, io::stdout())?.report(io::stderr())
+    run_task(task, config, &chat::LIMITS)
+}
+
+fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Result<u8> {
+    let deadline = Instant::now() + limits.total;
+    let runtime = runtime()?;
+    let result = (|| {
+        let Ok(mut provider) =
+            chat::Chat::new(&runtime, config, reqwest::Client::builder(), limits)
+        else {
+            return Ok(End::Failed);
+        };
+        let control = Control {
+            // 生产路径的网络和管道分别监听 SIGINT，测试还可注入事件边界取消。
+            cancelled: &|| false,
+            now: &Instant::now,
+            deadline: Some(deadline),
+        };
+        let stdout = output::stdout(&runtime, deadline)?;
+        execute(task, &mut provider, &control, stdout)
+    })();
+    // -a 是独立进程，取消后不等待阻塞线程上的系统 DNS 解析。
+    runtime.shutdown_background();
+    match result? {
+        End::Complete => Ok(0),
+        end => end.report(output::stderr()?),
+    }
 }
 
 fn execute(
@@ -123,7 +152,14 @@ fn execute(
                     }
                 }
                 stdout.write_all(&text.as_bytes()[start..])?;
-                stdout.flush()?;
+                if let Err(error) = stdout.flush() {
+                    match error.kind() {
+                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => {
+                            return Ok(failure(error));
+                        }
+                        _ => return Err(error),
+                    }
+                }
             }
             Some(Ok(Event::Done)) => return Ok(End::Complete),
             Some(Ok(Event::ToolCall)) => return Ok(End::ToolRejected),

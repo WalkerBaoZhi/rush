@@ -11,6 +11,7 @@ pub(super) struct Decoder {
     data: Vec<u8>,
     size: usize,
     after_cr: bool,
+    started: bool,
     stopped: bool,
     usage: bool,
 }
@@ -21,19 +22,37 @@ fn invalid() -> io::Error {
 
 impl Decoder {
     pub(super) fn push(&mut self, byte: u8) -> io::Result<Option<Event>> {
-        if std::mem::replace(&mut self.after_cr, byte == b'\r') && byte == b'\n' {
+        let lf_after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r') && byte == b'\n';
+        let newline = matches!(byte, b'\r' | b'\n');
+        // 计入每个非空行的原始换行字节。空行分隔符（含 CR 后的 LF）不占额度。
+        let separator = if lf_after_cr {
+            self.size == 0
+        } else {
+            newline && self.line.is_empty()
+        };
+        if !separator {
+            self.size += 1;
+            if self.size > MAX_EVENT {
+                return Err(invalid());
+            }
+        }
+        if lf_after_cr {
             return Ok(None);
         }
-        self.size += 1;
-        if self.size > MAX_EVENT {
-            return Err(invalid());
-        }
-        if !matches!(byte, b'\r' | b'\n') {
+        if !newline {
             self.line.push(byte);
             return Ok(None);
         }
-        if !self.line.is_empty() {
-            let line = std::str::from_utf8(&self.line).map_err(|_| invalid())?;
+        let mut line = std::str::from_utf8(&self.line).map_err(|_| invalid())?;
+        if !self.started {
+            self.started = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        // 中途的字段前缀不能悄悄遮蔽 data（尤其是工具调用）。
+        if line.starts_with('\u{feff}') {
+            return Err(invalid());
+        }
+        if !line.is_empty() {
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
             let value = value.strip_prefix(' ').unwrap_or(value);
             match field {
@@ -47,6 +66,7 @@ impl Decoder {
             self.line.clear();
             return Ok(None);
         }
+        self.line.clear();
         self.size = 0;
         if self.data.pop().is_none() {
             return Ok(None);
@@ -138,5 +158,46 @@ mod tests {
             assert!(decode(&input).is_err());
         }
         assert!(decode(&format!("{STOP}data: [DONE]\n")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bom_at_start_preserves_first_text_and_first_tool() {
+        // decode 每次只传入一个字节，BOM、中文和 CRLF 都跨越调用边界。
+        let first = STOP
+            .replace("{}", r#"{"content":"首"}"#)
+            .replace("\"stop\"", "null");
+        let second = first.replace("首", "次");
+        let input = format!("\u{feff}{first}{second}{STOP}{DONE}");
+        assert!(matches!(decode(&input).unwrap().as_slice(),
+            [Event::Text(a), Event::Text(b), Event::Done] if a == "首" && b == "次"));
+        let tool = first.replace(r#""content":"首""#, r#""tool_calls":[{"index":0}]"#);
+        assert!(matches!(
+            decode(&format!("\u{feff}{tool}")).unwrap().as_slice(),
+            [Event::ToolCall]
+        ));
+    }
+
+    #[test]
+    fn bom_is_not_a_new_prefix_in_the_middle() {
+        let text = STOP.replace("{}", r#"{"content":"a\uFEFFb"}"#);
+        assert!(matches!(decode(&text).unwrap().as_slice(), [Event::Text(s)] if s == "a\u{feff}b"));
+        for prefix in ["\u{feff}", ": ping\n\n", "\r\n"] {
+            assert!(decode(&format!("{prefix}\u{feff}{STOP}{DONE}")).is_err());
+        }
+    }
+
+    #[test]
+    fn raw_event_limit_counts_line_endings_but_excludes_empty_separator() {
+        for eol in ["\n", "\r", "\r\n"] {
+            let exact = format!(":{}{eol}", "x".repeat(MAX_EVENT - 1 - eol.len()));
+            assert_eq!(exact.len(), 65536);
+            assert!(decode(&format!("{exact}{eol}{STOP}{DONE}")).is_ok());
+            assert!(decode(&format!(":{exact}{eol}")).is_err());
+        }
+    }
+
+    #[test]
+    fn crlf_comments_cannot_bypass_event_limit() {
+        assert!(decode(&format!("{}\r\n{STOP}{DONE}", ":\r\n".repeat(22_000))).is_err());
     }
 }

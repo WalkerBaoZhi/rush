@@ -1,7 +1,11 @@
 """A4: one real process per task, no credentials or external hosts."""
 from contextlib import contextmanager
 from pathlib import Path
+import fcntl
 import json
+import pty
+import termios
+import time
 import os
 import select
 import signal
@@ -26,12 +30,13 @@ END = event({}, "stop") + b"data: [DONE]\n\n"
 
 
 @contextmanager
-def task(path="/v1/", scheme="http"):
+def task(path="/v1/", scheme="http", command=None, merged=False):
     config.write_text(f"provider='openai-chat'\nmodel='fixture'\n"
                       f"base_url='{scheme}://{host}{path}'\napi_key_env='TEST_KEY'\n")
-    proc = subprocess.Popen([RUSH, "-a", TASK], cwd=root, env=env,
+    expected = "deadline" if command else TASK
+    proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE)
+                            stderr=subprocess.STDOUT if merged else subprocess.PIPE)
     try:
         with listener.accept()[0] as conn:
             conn.settimeout(3)
@@ -45,7 +50,7 @@ def task(path="/v1/", scheme="http"):
                     assert headers[b"authorization"] == b"Bearer fake-secret"
                     assert json.loads(stream.read(int(headers[b"content-length"]))) == {
                         "model": "fixture", "stream": True,
-                        "messages": [{"role": "user", "content": TASK}]
+                        "messages": [{"role": "user", "content": expected}]
                     }
             yield proc, conn
         assert not select.select([listener], [], [], 0)[0], "unexpected replay"
@@ -60,6 +65,86 @@ def check(proc, code, output=b""):
     assert (proc.returncode, out) == (code, output), (proc.returncode, out, err)
     assert b"fake-secret" not in err and b"private" not in err
     assert not (root / "marker").exists()
+
+
+def full_pipe(mode):
+    command = None
+    if mode == "deadline":
+        command = [RUSH, "--exact", "agent::tests::full_pipe_deadline", "--nocapture"]
+        env["RUSH_TEST_PIPE_PORT"] = str(listener.getsockname()[1])
+    with task(command=command, merged=mode == "merged") as (proc, conn):
+        # 缩小管道，保留读端。等待可读字节达到容量，不以固定延时推断背压。
+        fd = proc.stdout.fileno()
+        if mode in ("deadline", "merged"):
+            # 先取走 libtest 的测试头或端点提示。此时服务端尚未发送任何响应。
+            while select.select([fd], [], [], 0)[0]:
+                assert os.read(fd, 4096)
+        capacity = fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, 4096)
+        parts = [str(i) + "中" * 4096 for i in range(6)]
+        conn.sendall(HEAD + b"".join(event(dict(content=x)) for x in parts) + END)
+        end = time.monotonic() + 3
+        while int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder) < capacity:
+            assert time.monotonic() < end and proc.poll() is None, "pipe did not fill"
+            time.sleep(0.005)
+        if mode == "resume":
+            check(proc, 0, "".join(parts).encode())
+            return
+        if mode != "deadline":
+            proc.send_signal(signal.SIGINT)
+        # communicate 会排空管道，必须先等进程自行退出。
+        assert proc.wait(timeout=3) == (124 if mode == "deadline" else 130)
+        if proc.stderr:
+            message = proc.stderr.read()
+            assert b"fake-secret" not in message
+            assert ("任务超时" if mode == "deadline" else "任务已取消").encode() in message
+
+
+def controlling_terminal():
+    config.write_text(f"provider='openai-chat'\nmodel='fixture'\nbase_url='http://{host}/v1'\n")
+    (root / "agent").symlink_to(RUSH)
+    pid, tty = pty.fork()
+    if not pid:
+        os.chdir(root)
+        os.execve(RUSH, [RUSH], env)
+
+    def read_until(suffix):
+        buf = b""
+        end = time.monotonic() + 3
+        while not buf.endswith(suffix):
+            assert select.select([tty], [], [], max(0, end - time.monotonic()))[0], buf
+            buf += os.read(tty, 4096)
+        return buf
+
+    try:
+        read_until(b"rush> ")
+        original = termios.tcgetattr(tty)
+        os.write(tty, b"./agent -a task\n")
+        with listener.accept()[0] as conn:
+            conn.settimeout(3)
+            assert conn.recv(4096).startswith(b"POST ")
+            conn.sendall(HEAD + FIRST)
+            read_until("首".encode())
+            assert os.tcgetpgrp(tty) != pid
+            os.write(tty, b"\x03")
+            read_until(b"rush> ")
+            assert os.tcgetpgrp(tty) == pid and termios.tcgetattr(tty) == original
+        os.write(tty, b"/bin/echo $? restored\n")
+        assert b"\r\n130 restored\r\n" in read_until(b"rush> ")
+        os.write(tty, b"exit\n")
+        end = time.monotonic() + 3
+        while True:
+            child, status = os.waitpid(pid, os.WNOHANG)
+            if child:
+                pid = None
+                assert status == 0
+                break
+            assert time.monotonic() < end, "shell did not exit"
+            time.sleep(0.01)
+    finally:
+        os.close(tty)
+        if pid is not None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
 
 
 def exercise():
@@ -98,6 +183,9 @@ def exercise():
 
     tool = event({"tool_calls": [{"index": 0, "function": {"arguments": "{\"cmd\":"}}]})
     tool += event({"tool_calls": [{"index": 0, "function": {"arguments": "\"touch marker\"}"}}]})
+    with task() as (proc, conn):
+        conn.sendall(HEAD + b"\xef\xbb\xbf" + tool + END)
+        check(proc, 1)
     for tail in [b"", b"data: private\n\n", b"data: [DONE]\n\n", tool + END,
                  event({}, "stop"), event({}, "length") + END]:
         with task() as (proc, conn):
@@ -129,4 +217,11 @@ with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
     host = "127.0.0.1:%d" % listener.getsockname()[1]
     env = dict(HOME=directory, PATH="/bin", TEST_KEY="fake-secret",
                HTTP_PROXY="http://127.0.0.1:1", http_proxy="http://127.0.0.1:1")
-    exercise()
+    if len(sys.argv) == 3:
+        full_pipe(sys.argv[2])
+    else:
+        exercise()
+        controlling_terminal()
+        full_pipe("resume")
+        full_pipe("cancel")
+        full_pipe("merged")

@@ -263,7 +263,8 @@ fn tls_requires_a_trusted_certificate() {
     let url = format!("https://127.0.0.1:{port}");
     let ca = reqwest::Certificate::from_pem(&std::fs::read(path).unwrap()).unwrap();
     let request = |builder| {
-        let mut chat = chat::Chat::new(loopback(&url), builder, &chat::LIMITS).unwrap();
+        let runtime = runtime().unwrap();
+        let mut chat = chat::Chat::new(&runtime, loopback(&url), builder, &chat::LIMITS).unwrap();
         let mut out = Vec::new();
         let end = execute("task", &mut chat, &control(), &mut out).unwrap();
         (end, out)
@@ -291,11 +292,40 @@ fn stalled_handshake_headers_and_total_time_are_bounded() {
             idle,
             total,
         };
-        let mut chat =
-            chat::Chat::new(loopback(&url), reqwest::Client::builder(), &limits).unwrap();
+        let runtime = runtime().unwrap();
+        let mut chat = chat::Chat::new(
+            &runtime,
+            loopback(&url),
+            reqwest::Client::builder(),
+            &limits,
+        )
+        .unwrap();
         let start = Instant::now();
         let end = execute("task", &mut chat, &control(), io::sink()).unwrap();
         assert_eq!(end.report(io::sink()).unwrap(), 124);
         assert!(start.elapsed() < long);
     }
+}
+
+#[test]
+fn full_pipe_deadline() {
+    // 测试进程独立注入短时限，生产二进制不读测试开关。
+    if let Ok(port) = std::env::var("RUSH_TEST_PIPE_PORT") {
+        let port: u16 = port.parse().unwrap();
+        let mut config = loopback(&format!("http://127.0.0.1:{port}/v1"));
+        config.api_key = Some("fake-secret".into());
+        let limits = chat::Limits {
+            total: Duration::from_secs(1),
+            ..chat::LIMITS
+        };
+        std::process::exit(run_task("deadline", config, &limits).unwrap().into());
+    }
+    let status = std::process::Command::new("/usr/bin/timeout")
+        .args(["12s", "/usr/bin/python3", "-I", "tests/agent_http.py"])
+        .arg(std::env::current_exe().unwrap())
+        .arg("deadline")
+        .env_clear()
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

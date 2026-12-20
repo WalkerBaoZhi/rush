@@ -135,8 +135,8 @@ fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> 
 
 pub const SINGLE: &str = "单引号未闭合";
 pub const DOUBLE: &str = "双引号未闭合";
-pub const ESCAPE: &str = "行尾反斜杠缺少转义字符";
-pub const DOUBLE_ESCAPE: &str = "双引号内行尾反斜杠缺少转义字符";
+const ESCAPE: &str = "行尾反斜杠缺少转义字符";
+const DOUBLE_ESCAPE: &str = "双引号内行尾反斜杠缺少转义字符";
 
 pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
     let mut word = Word::default();

@@ -34,17 +34,47 @@ pub enum Redirect {
 
 const TRAILING: &str = "操作符后缺少命令";
 
-pub fn continue_line(line: &mut Vec<u8>) -> bool {
-    use crate::word::{DOUBLE, DOUBLE_ESCAPE, ESCAPE, SINGLE};
+#[derive(PartialEq, Eq)]
+pub enum Continuation {
+    Complete,
+    Join,
+    More,
+}
+
+// 先去掉未引用的反斜杠和物理换行，变量名等词法单元可能跨行。
+fn joins_next_line(line: &[u8]) -> bool {
+    if !line.ends_with(b"\\") {
+        return false;
+    }
+    let mut quote = None;
+    let mut bytes = line.iter().copied();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if quote != Some(b'\'') => {
+                if bytes.next().is_none() {
+                    return true;
+                }
+            }
+            b'\'' | b'"' if quote == Some(byte) => quote = None,
+            b'\'' | b'"' if quote.is_none() => quote = Some(byte),
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn continue_line(line: &mut Vec<u8>) -> Continuation {
+    use crate::word::{DOUBLE, SINGLE};
+    if joins_next_line(line) {
+        line.pop();
+        return Continuation::Join;
+    }
     match parse(line, true) {
         Err(SINGLE | DOUBLE) => line.push(b'\n'),
-        Err(ESCAPE | DOUBLE_ESCAPE) => {
-            line.pop();
-        }
         Err(TRAILING) => line.push(b' '),
-        _ => return false,
+        _ => return Continuation::Complete,
     }
-    true
+    Continuation::More
 }
 
 pub fn parse(line: &[u8], interactive: bool) -> Result<Vec<Pipeline>, &'static str> {

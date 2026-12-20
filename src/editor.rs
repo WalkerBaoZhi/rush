@@ -43,6 +43,7 @@ pub struct Editor {
 pub enum Input {
     Line(Vec<u8>),
     Cancel,
+    CtrlD,
     Eof,
 }
 
@@ -122,7 +123,7 @@ impl Editor {
                 }
                 4 if line.is_empty() => {
                     writeln!(out)?;
-                    return Ok(Input::Eof);
+                    return Ok(Input::CtrlD);
                 }
                 1 => pos = 0,
                 5 => pos = line.len(),

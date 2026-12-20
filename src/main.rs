@@ -10,6 +10,7 @@ mod terminal;
 mod word;
 
 use nix::poll::{PollFd, PollFlags, poll};
+use parser::Continuation;
 use shell::{Outcome, Session};
 use std::env;
 use std::ffi::OsString;
@@ -37,7 +38,7 @@ const HELP: &str = "用法:
 单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
 fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
-交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。\n暂不支持变量赋值、命令替换和通配符。
+交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
@@ -105,12 +106,17 @@ fn read_commands() -> io::Result<u8> {
         && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty()))
     .then(editor::Editor::new);
     let mut pending = Vec::new();
-    let mut continuing = false;
+    let mut continuation = Continuation::Complete;
     'repl: loop {
-        let prompt = if continuing { "> " } else { "rush> " };
+        let prompt = if continuation == Continuation::Complete {
+            "rush> "
+        } else {
+            "> "
+        };
         let input = if let Some(editor) = &editor {
             editor.read(&mut reader, &mut session, prompt)?
         } else {
+            let mut hung_up = false;
             if interactive {
                 write!(io::stderr(), "{prompt}")?;
                 io::stderr().flush()?;
@@ -119,21 +125,30 @@ fn read_commands() -> io::Result<u8> {
                     if terminal::interrupted() {
                         session.status = 130;
                         pending.clear();
-                        continuing = false;
+                        continuation = Continuation::Complete;
                         eprintln!();
                         continue 'repl;
                     }
                     let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
                     match poll(&mut fds, 100u16) {
                         Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                        Ok(_) => break,
+                        Ok(_) => {
+                            hung_up = fds[0].revents().is_some_and(|flags| {
+                                flags.intersects(PollFlags::POLLHUP | PollFlags::POLLERR)
+                            });
+                            break;
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
             }
             let mut line = Vec::new();
             if reader.read_until(b'\n', &mut line)? == 0 {
-                editor::Input::Eof
+                if interactive && !hung_up {
+                    editor::Input::CtrlD
+                } else {
+                    editor::Input::Eof
+                }
             } else {
                 if line.last() == Some(&b'\n') {
                     line.pop();
@@ -144,25 +159,33 @@ fn read_commands() -> io::Result<u8> {
         match input {
             editor::Input::Cancel => {
                 pending.clear();
-                continuing = false;
+                continuation = Continuation::Complete;
                 session.status = 130;
                 continue;
             }
-            editor::Input::Eof if continuing => {
+            editor::Input::CtrlD if continuation == Continuation::Join => {
+                if editor.is_none() {
+                    eprintln!();
+                }
+                continue;
+            }
+            editor::Input::CtrlD if continuation == Continuation::More => {
                 if let Err(message) = parser::parse(&pending, true) {
                     eprintln!("rush: {message}");
                     session.status = 2;
                 }
                 pending.clear();
-                continuing = false;
+                continuation = Continuation::Complete;
                 continue;
             }
-            editor::Input::Eof => break,
+            editor::Input::CtrlD | editor::Input::Eof => break,
             editor::Input::Line(line) => pending.extend(line),
         }
-        continuing = interactive && parser::continue_line(&mut pending);
-        if continuing {
-            continue;
+        if interactive {
+            continuation = parser::continue_line(&mut pending);
+            if continuation != Continuation::Complete {
+                continue;
+            }
         }
         match session.execute(&pending, interactive) {
             Outcome::Exit => break,

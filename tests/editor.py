@@ -147,3 +147,27 @@ with shell(term='dumb') as run:
     run(b"probe 'pending\n", b'\r\n> ')
     run(b'\x03')
     assert b'result:130\r\n' in run(b'probe $?\n')
+
+with shell() as run:
+    run()
+    run(b"probe ${HO\\\n", b"\r\n> ")
+    assert b"result:" + os.fsencode(os.environ["HOME"]) + b"\r\n" in run(b"ME}\n")
+
+for term in ('xterm', 'dumb'):
+    with shell(term) as run:
+        run()
+        run(b'probe fir\\\n', b'\r\n> ')
+        run(b'\x04', b'\r\n> ')
+        assert b'result:first\r\n' in run(b'st\n')
+        run(b'probe next\\\n', b'\r\n> ')
+        run(b'\x04', b'\r\n> ')
+        run(b'\x03')
+        assert b'result:130\r\n' in run(b'probe $?\n')
+
+with shell() as run:
+    run()
+    run(b'probe "${HO\\\n', b'\r\n> ')
+    assert b'result:' + os.fsencode(os.environ['HOME']) + b'\r\n' in run(b'ME}"\n')
+    run(b"probe 'single\\\n", b'\r\n> ')
+    assert b'result:single\\\r\nquoted\r\n' in run(b"quoted'\n")
+    assert b'result:pair\\\r\n' in run(b'probe pair\\\\\n')

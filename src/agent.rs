@@ -49,22 +49,20 @@ enum End {
 }
 
 impl End {
-    fn report(self, mut stderr: impl Write) -> io::Result<u8> {
+    fn report(self, stderr: io::Result<impl Write>) -> u8 {
         let (code, message) = match self {
-            Self::Complete => return Ok(0),
+            Self::Complete => return 0,
             Self::Failed => (1, "模型请求失败"),
             Self::Incomplete => (1, "模型响应未完整结束"),
             Self::ToolRejected => (1, "当前版本仅支持文本，已拒绝工具调用"),
             Self::Cancelled => (130, "任务已取消"),
             Self::TimedOut => (124, "任务超时"),
         };
-        // 诊断管道也满时保留原始退出状态，不等待第二次写入。
-        if let Err(error) = stderr.write_all(format!("rush: {message}\n").as_bytes())
-            && error.kind() != io::ErrorKind::WouldBlock
-        {
-            return Err(error);
+        // 任务结果已确定。诊断目标可能已关闭或写满，不能再向同一目标报告错误。
+        if let Ok(mut writer) = stderr {
+            let _ = writer.write_all(format!("rush: {message}\n").as_bytes());
         }
-        Ok(code)
+        code
     }
 }
 
@@ -95,7 +93,7 @@ fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Re
             return Ok(End::Failed);
         };
         let control = Control {
-            // 生产路径的网络和管道分别监听 SIGINT，测试还可注入事件边界取消。
+            // 生产路径的网络和输出分别监听 SIGINT，测试还可注入事件边界取消。
             cancelled: &|| false,
             now: &Instant::now,
             deadline: Some(deadline),
@@ -107,7 +105,7 @@ fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Re
     runtime.shutdown_background();
     match result? {
         End::Complete => Ok(0),
-        end => end.report(output::stderr()?),
+        end => Ok(end.report(output::stderr())),
     }
 }
 

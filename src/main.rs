@@ -28,7 +28,7 @@ const HELP: &str = "用法:
 
 例如 rush -a '解释管道'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
 （默认 ~/.config/rush/config.toml）。向配置端点发送任务并流式输出文本，不执行工具。
-模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。等待输出管道也计入总时限。
+模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。等待管道、流式套接字或终端输出也计入总时限。
 运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
 支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。
@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     match run(&args, agent::start) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("rush: 标准输入输出错误: {error}");
+            let _ = writeln!(io::stderr(), "rush: 标准输入输出错误: {error}");
             ExitCode::FAILURE
         }
     }

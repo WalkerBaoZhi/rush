@@ -30,12 +30,12 @@ END = event({}, "stop") + b"data: [DONE]\n\n"
 
 
 @contextmanager
-def task(path="/v1/", scheme="http", command=None, merged=False):
+def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subprocess.PIPE):
     config.write_text(f"provider='openai-chat'\nmodel='fixture'\n"
                       f"base_url='{scheme}://{host}{path}'\napi_key_env='TEST_KEY'\n")
     expected = "deadline" if command else TASK
     proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, stdout=stdout,
                             stderr=subprocess.STDOUT if merged else subprocess.PIPE)
     try:
         with listener.accept()[0] as conn:
@@ -67,12 +67,16 @@ def check(proc, code, output=b""):
     assert not (root / "marker").exists()
 
 
-def full_pipe(mode):
+def test_command(mode):
     command = None
     if mode == "deadline":
         command = [RUSH, "--exact", "agent::tests::full_pipe_deadline", "--nocapture"]
         env["RUSH_TEST_PIPE_PORT"] = str(listener.getsockname()[1])
-    with task(command=command, merged=mode == "merged") as (proc, conn):
+    return command
+
+
+def full_pipe(mode):
+    with task(command=test_command(mode), merged=mode == "merged") as (proc, conn):
         # 缩小管道，保留读端。等待可读字节达到容量，不以固定延时推断背压。
         fd = proc.stdout.fileno()
         if mode in ("deadline", "merged"):
@@ -97,6 +101,77 @@ def full_pipe(mode):
             message = proc.stderr.read()
             assert b"fake-secret" not in message
             assert ("任务超时" if mode == "deadline" else "任务已取消").encode() in message
+
+
+@contextmanager
+def output_pair(kind):
+    if kind == "socket":
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            yield reader.fileno(), writer.fileno()
+    else:
+        master, slave = pty.openpty()
+        try:
+            yield master, slave
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
+def stalled_output(kind, mode):
+    with output_pair(kind) as (reader, writer):
+        def state():
+            flags = fcntl.fcntl(writer, fcntl.F_GETFL)
+            return flags, termios.tcgetattr(writer) if kind == "pty" else None
+
+        original = state()
+        with task(command=test_command(mode), stdout=writer) as (proc, conn):
+            if mode == "deadline":
+                # 子进程测试框架的标题在收到请求时已经写出。
+                while select.select([reader], [], [], 0)[0]:
+                    assert os.read(reader, 4096)
+            parts = [str(i) + "中" * 4096 for i in range(6)]
+            conn.sendall(HEAD + b"".join(event(dict(content=x)) for x in parts) + END)
+            # PTY 的可写通知不可靠。检查接收队列已有部分数据并停止增长；
+            # 未排空前进程必须仍在等待，不能靠提前退出通过取消测试。
+            def queued():
+                return int.from_bytes(fcntl.ioctl(reader, termios.FIONREAD, bytes(4)), sys.byteorder)
+
+            assert select.select([reader], [], [], 3)[0]
+            end = time.monotonic() + 2
+            expected = "".join(parts).encode()
+            while True:
+                count = queued()
+                time.sleep(0.05)
+                assert proc.poll() is None and time.monotonic() < end, "not blocked"
+                if 0 < count < len(expected) and queued() == count:
+                    break
+            assert state() == original
+            if mode == "resume":
+                data = bytearray()
+                while len(data) < len(expected):
+                    assert select.select([reader], [], [], 3)[0]
+                    data.extend(os.read(reader, 8192))
+                assert proc.wait(timeout=3) == 0 and data == expected
+                assert not select.select([reader], [], [], 0)[0]
+            else:
+                if mode == "cancel":
+                    proc.send_signal(signal.SIGINT)
+                assert proc.wait(timeout=3) == (130 if mode == "cancel" else 124)
+            assert state() == original
+            assert b"fake-secret" not in proc.stderr.read()
+
+
+def closed_stderr(mode):
+    with task(command=test_command(mode)) as (proc, conn):
+        # 已收到完整 POST，初始端点提示已写出。在任务结束前关闭唯一读端。
+        proc.stderr.close()
+        if mode == "cancel":
+            proc.send_signal(signal.SIGINT)
+        status = proc.wait(timeout=3)
+        assert status == (130 if mode == "cancel" else 124), status
+        assert conn.recv(1) == b""
 
 
 def controlling_terminal():
@@ -217,11 +292,23 @@ with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
     host = "127.0.0.1:%d" % listener.getsockname()[1]
     env = dict(HOME=directory, PATH="/bin", TEST_KEY="fake-secret",
                HTTP_PROXY="http://127.0.0.1:1", http_proxy="http://127.0.0.1:1")
-    if len(sys.argv) == 3:
+    if len(sys.argv) == 4:
+        if sys.argv[2] == "stderr":
+            closed_stderr(sys.argv[3])
+        else:
+            stalled_output(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3:
         full_pipe(sys.argv[2])
+        for kind in ("socket", "pty"):
+            stalled_output(kind, "deadline")
+        closed_stderr("deadline")
     else:
         exercise()
         controlling_terminal()
         full_pipe("resume")
         full_pipe("cancel")
         full_pipe("merged")
+        for kind in ("socket", "pty"):
+            stalled_output(kind, "resume")
+            stalled_output(kind, "cancel")
+        closed_stderr("cancel")

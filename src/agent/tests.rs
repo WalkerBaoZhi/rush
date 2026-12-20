@@ -81,7 +81,7 @@ fn only_explicit_valid_tasks_open_a_stream() {
         let argv: Vec<_> = args.iter().map(OsString::from).collect();
         let result = crate::run(&argv, |text| {
             starts += 1;
-            execute(text, &mut fake, &control(), &mut output)?.report(&mut errors)
+            Ok(execute(text, &mut fake, &control(), &mut output)?.report(Ok(&mut errors)))
         });
         assert_eq!(result.unwrap(), status);
         assert_eq!(starts, calls);
@@ -125,7 +125,7 @@ fn cancellation_after_flush_stops_before_the_next_event() {
     };
     let end = execute("task", &mut fake, &control, &mut output).unwrap();
     assert_eq!(end, End::Cancelled);
-    assert_eq!(end.report(io::sink()).unwrap(), 130);
+    assert_eq!(end.report(Ok(io::sink())), 130);
     assert_eq!(output.bytes, b"a");
     assert_eq!(fake.pulled, 1);
     assert_eq!(fake.requests.len(), 1);
@@ -142,7 +142,7 @@ fn timeout_or_prior_cancellation_never_opens_a_stream() {
     };
     let end = execute("task", &mut fake, &control, io::sink()).unwrap();
     assert_eq!(end, End::TimedOut);
-    assert_eq!(end.report(io::sink()).unwrap(), 124);
+    assert_eq!(end.report(Ok(io::sink())), 124);
     control.cancelled = &|| true;
     assert_eq!(
         execute("task", &mut fake, &control, io::sink()).unwrap(),
@@ -203,7 +203,7 @@ fn stream_failures_and_tools_cannot_turn_into_success() {
         assert_eq!(output, b"partial");
         assert!(fake.pulled <= 2);
         let mut errors = Vec::new();
-        assert_eq!(end.report(&mut errors).unwrap(), 1);
+        assert_eq!(end.report(Ok(&mut errors)), 1);
         assert!(!errors.is_empty());
         assert!(!String::from_utf8_lossy(&errors).contains("private"));
     }
@@ -218,7 +218,7 @@ fn opening_failure_does_not_echo_provider_diagnostics_or_retry() {
     let end = execute("task", &mut fake, &control(), io::sink()).unwrap();
     assert_eq!(end, End::Failed);
     let mut errors = Vec::new();
-    assert_eq!(end.report(&mut errors).unwrap(), 1);
+    assert_eq!(end.report(Ok(&mut errors)), 1);
     assert!(!String::from_utf8_lossy(&errors).contains("private"));
     assert_eq!(fake.requests.len(), 1);
 }
@@ -302,7 +302,7 @@ fn stalled_handshake_headers_and_total_time_are_bounded() {
         .unwrap();
         let start = Instant::now();
         let end = execute("task", &mut chat, &control(), io::sink()).unwrap();
-        assert_eq!(end.report(io::sink()).unwrap(), 124);
+        assert_eq!(end.report(Ok(io::sink())), 124);
         assert!(start.elapsed() < long);
     }
 }
@@ -328,4 +328,17 @@ fn full_pipe_deadline() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn closed_diagnostic_writer_keeps_task_status() {
+    for (end, code) in [
+        (End::Cancelled, 130),
+        (End::TimedOut, 124),
+        (End::Failed, 1),
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(end.report(Ok(writer)), code);
+    }
 }

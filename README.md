@@ -83,7 +83,8 @@ base_url = "http://127.0.0.1:18080/v1"
 ```
 
 - 请求路径在 `base_url` 末尾补齐一次 `/chat/completions`。只接受单候选 SSE 文本流，要求 `stop` 和 `[DONE]`。不跟随重定向，不自动重试，不使用环境代理。HTTPS 使用内置 WebPKI 根证书。
-- 暂定连接时限 10 秒、空闲读取 30 秒、总时限 180 秒。等待下游读取 stdout 管道也计入总时限，仍可用 Ctrl+C 取消。若 stderr 同样写满，例如使用 `2>&1`，最后的诊断可能无法显示，请检查退出码。
+- 暂定连接时限 10 秒、空闲读取 30 秒、总时限 180 秒。等待 stdout 管道、流式套接字或终端输出也计入总时限，仍可用 Ctrl+C 取消。任务结束后，若 stderr 已满或读端关闭，诊断可能无法显示，退出码保留。
+- 在 Linux 上通过 procfs 判断输出类型，管道和终端需要重新打开描述符的权限。PTY 作为输出时请连接从端。直接向 PTY 主端输出不受支持。
 - SSE 只忽略流首的一个 UTF-8 BOM。单个事件的非空行连同行尾最多 64 KiB，CRLF 按两个字节计，分隔事件的空行不计。
 - 目前只接受上述四个字段和 `openai-chat`。模型名必须非空白且不含控制字符。
 - 只有显式回环 IP（如 `127.0.0.1` 或 `[::1]`）允许 HTTP 和省略密钥。其他地址要求 HTTPS 和 `api_key_env`。地址不能包含凭据、查询或片段。
@@ -143,7 +144,7 @@ highlight=true
 
 ## 构建与验证
 
-依赖缓存后可离线构建。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
+构建需要 C 编译器和归档工具（TLS 依赖 `ring` 需要编译原生代码，Debian 可安装 `build-essential`）。依赖缓存后可离线构建。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
 
 ```sh
 cargo build --locked --offline

@@ -46,7 +46,7 @@ cargo --version
 cargo fmt --version
 cargo clippy --version
 
-# 已有 Cargo.toml，在工作区根目录先跑相关测试，再执行
+command -v "${CC:-cc}" && command -v "${AR:-ar}"  # ring 需要 C 编译器和归档工具
 python3 scripts/test_review.py  # 离线验证 PR 审查脚本
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -57,6 +57,7 @@ test -x /usr/bin/python3 && test -x /bin/stty && test -x /bin/sleep && test -x /
 test -x /proc/self/exe && test -r "/proc/$$/task/$$/children"
 test -x /bin/cat && test -x /usr/bin/head && test -x /usr/bin/yes && test -x /usr/bin/wc
 test -x /bin/sh && test -x /usr/bin/openssl  # 回环 TLS 测试临时签发证书
+/usr/bin/python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); s.close()'
 test -x /usr/bin/timeout && test -x /usr/bin/printenv && test -x /usr/bin/mkfifo
 cargo test --workspace
 

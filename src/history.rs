@@ -104,7 +104,7 @@ fn keep(line: &str) -> bool {
     if line.is_empty()
         || line.len() > MAX_LINE
         || line.starts_with(char::is_whitespace)
-        || line.chars().any(char::is_control)
+        || line.chars().any(|c| c.is_control() && c != '\n')
         || matches!(line, "exit" | "jobs")
         || line.starts_with("exit ")
     {
@@ -134,9 +134,10 @@ fn load_lines(path: &Path) -> io::Result<Vec<String>> {
     let mut lines: Vec<_> = text
         .lines()
         .rev()
+        // 旧格式不接受控制字符，使用 RS 在单条记录中编码引用内的换行。
+        .map(|s| s.replace('\x1e', "\n"))
         .filter(|s| keep(s))
         .take(LIMIT)
-        .map(String::from)
         .collect();
     lines.reverse();
     Ok(lines)
@@ -209,7 +210,7 @@ fn save(path: &Path, line: &str) -> io::Result<()> {
         .open(&temp)?;
     let result = (|| {
         for entry in lines {
-            writeln!(file, "{entry}")?;
+            writeln!(file, "{}", entry.replace('\n', "\x1e"))?;
         }
         fs::rename(&temp, path)
     })();

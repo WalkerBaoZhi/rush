@@ -21,9 +21,9 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn execute(&mut self, line: &[u8]) -> Outcome {
+    pub fn execute(&mut self, line: &[u8], interactive: bool) -> Outcome {
         self.jobs.refresh();
-        let list = match parser::parse(line) {
+        let list = match parser::parse(line, interactive) {
             Ok(list) => list,
             Err(message) => {
                 eprintln!("rush: {message}");

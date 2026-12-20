@@ -43,6 +43,7 @@ pub struct Editor {
 pub enum Input {
     Line(Vec<u8>),
     Cancel,
+    CtrlD,
     Eof,
 }
 
@@ -54,10 +55,15 @@ impl Editor {
         Self { settings, history }
     }
 
-    pub fn read(&self, reader: &mut impl Read, session: &mut Session) -> io::Result<Input> {
+    pub fn read(
+        &self,
+        reader: &mut impl Read,
+        session: &mut Session,
+        prompt: &str,
+    ) -> io::Result<Input> {
         let _mode = Editing::begin()?;
         let mut out = io::stderr().lock();
-        write!(out, "rush> ")?;
+        write!(out, "{prompt}")?;
         let lines = &self.history.lines;
         let mut index = lines.len();
         let mut draft = Vec::new();
@@ -117,7 +123,7 @@ impl Editor {
                 }
                 4 if line.is_empty() => {
                     writeln!(out)?;
-                    return Ok(Input::Eof);
+                    return Ok(Input::CtrlD);
                 }
                 1 => pos = 0,
                 5 => pos = line.len(),
@@ -174,7 +180,13 @@ impl Editor {
             } else {
                 String::from_utf8_lossy(&line[..pos]).len()
             };
-            redraw(&mut out, &text, display_pos, self.settings.highlight)?;
+            redraw(
+                &mut out,
+                &text,
+                display_pos,
+                self.settings.highlight,
+                prompt,
+            )?;
         }
     }
 }
@@ -209,7 +221,13 @@ fn columns() -> usize {
     }
 }
 
-fn redraw(out: &mut impl Write, text: &str, pos: usize, color: bool) -> io::Result<()> {
+fn redraw(
+    out: &mut impl Write,
+    text: &str,
+    pos: usize,
+    color: bool,
+    prompt: &str,
+) -> io::Result<()> {
     let width = columns() - 8;
     let mut start = pos;
     let mut cursor = 0;
@@ -221,7 +239,7 @@ fn redraw(out: &mut impl Write, text: &str, pos: usize, color: bool) -> io::Resu
         start = i;
         cursor += w;
     }
-    let mut render = String::from("\r\x1b[2Krush> ");
+    let mut render = format!("\r\x1b[2K{prompt}");
     let mut quote = None;
     let mut escaped = false;
     let mut command = true;
@@ -271,12 +289,18 @@ fn redraw(out: &mut impl Write, text: &str, pos: usize, color: bool) -> io::Resu
             render.push_str(&format!("\x1b[{next}m"));
         }
         style = next;
-        render.push(if c.is_control() { '�' } else { c });
+        render.push(if c == '\n' {
+            '↵'
+        } else if c.is_control() {
+            '�'
+        } else {
+            c
+        });
     }
     if color && style != 0 {
         render.push_str("\x1b[0m");
     }
-    write!(out, "{render}\r\x1b[{}C", 6 + cursor)
+    write!(out, "{render}\r\x1b[{}C", prompt.len() + cursor)
 }
 
 fn candidates(text: &str) -> Vec<String> {

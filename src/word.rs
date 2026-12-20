@@ -133,10 +133,16 @@ fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> 
     Ok(Part::Variable { name, quoted })
 }
 
+pub const SINGLE: &str = "单引号未闭合";
+pub const DOUBLE: &str = "双引号未闭合";
+const ESCAPE: &str = "行尾反斜杠缺少转义字符";
+const DOUBLE_ESCAPE: &str = "双引号内行尾反斜杠缺少转义字符";
+
 pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
     let mut word = Word::default();
     while let Some(byte) = input.next_if(|b| !b" \t|&<>".contains(b)) {
         match byte {
+            b'\n' => return Err("引号外不支持换行"),
             b'#' | b'~' if word.parts.is_empty() => return Err("暂不支持注释或波浪号展开"),
             b'\'' => {
                 let mut text = Vec::new();
@@ -144,16 +150,16 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
                     match input.next() {
                         Some(b'\'') => break,
                         Some(b) => text.push(b),
-                        None => return Err("单引号未闭合"),
+                        None => return Err(SINGLE),
                     }
                 }
                 word.parts.push(Part::Literal(text));
             }
             b'"' => double_quoted(input, &mut word.parts)?,
             b'$' => word.parts.push(parameter(input, false)?),
-            b'\\' => word.parts.push(Part::Literal(vec![
-                input.next().ok_or("行尾反斜杠缺少转义字符")?,
-            ])),
+            b'\\' => word
+                .parts
+                .push(Part::Literal(vec![input.next().ok_or(ESCAPE)?])),
             b if b";`()*?[]{}".contains(&b) => return Err("暂不支持该操作符或展开语法"),
             b => match word.parts.last_mut() {
                 Some(Part::Bare(bytes)) => bytes.push(b),
@@ -180,7 +186,7 @@ fn double_quoted(input: &mut Input<'_>, parts: &mut Vec<Part>) -> Result<(), &'s
             }
             b'`' => return Err("暂不支持命令替换"),
             b'\\' => {
-                let escaped = input.next().ok_or("双引号内行尾反斜杠缺少转义字符")?;
+                let escaped = input.next().ok_or(DOUBLE_ESCAPE)?;
                 if !matches!(escaped, b'"' | b'\\' | b'$' | b'`') {
                     text.push(b'\\');
                 }
@@ -189,5 +195,5 @@ fn double_quoted(input: &mut Input<'_>, parts: &mut Vec<Part>) -> Result<(), &'s
             b => text.push(b),
         }
     }
-    Err("双引号未闭合")
+    Err(DOUBLE)
 }

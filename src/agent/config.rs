@@ -116,7 +116,7 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
         Some(name) if valid_name(name) => {
             let key = lookup(name)
                 .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
-                .ok_or("请为 api_key_env 指定的环境变量设置非空密钥，仅允许可见 ASCII 字符")?;
+                .ok_or("api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符")?;
             Some(key)
         }
         _ => return Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
@@ -271,6 +271,8 @@ mod tests {
         ] {
             assert!(parse(&invalid, |_| panic!("unexpected key lookup")).is_err());
         }
-        assert!(parse(&(text + "api_key_env='MISSING'"), |_| None).is_err());
+        assert!(
+            matches!(parse(&(text + "api_key_env='MISSING'"), |_| None), Err(msg) if msg.contains("环境变量名") && !msg.contains("MISSING"))
+        );
     }
 }

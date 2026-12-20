@@ -20,19 +20,19 @@ probe.chmod(0o700)
 
 
 @contextmanager
-def shell():
+def shell(term='xterm'):
     pid, fd = pty.fork()
     if not pid:
-        os.environ.update(TERM='xterm', XDG_CONFIG_HOME=str(home / 'config'),
+        os.environ.update(TERM=term, XDG_CONFIG_HOME=str(home / 'config'),
                           XDG_STATE_HOME=str(home / 'state'))
         os.execv(sys.argv[1], [sys.argv[1]])
 
-    def run(keys=b''):
+    def run(keys=b'', prompt=b'rush> '):
         if keys:
             os.write(fd, keys)
         data = b''
         end = time.monotonic() + 1
-        while not data.endswith(b'rush> '):
+        while not data.endswith(prompt):
             assert select.select([fd], [], [], max(0, end-time.monotonic()))[0], data
             data += os.read(fd, 4096)
         return data
@@ -60,6 +60,17 @@ with shell() as run:
     assert b'result:abc\r\n' in data and b'\x1b[3' in data, data
     assert b'result:abc\r\n' in run(b'\x1b[A\n')
     assert b'file contents\r\n' in run('/bin/cat 中\t\n'.encode())
+    assert b'result:' not in run(b"probe 'aaa;\n", b'\r\n> ')
+    assert b'result:aaa;\r\nbbb\r\n' in run(b"bbb'\n")
+    assert b'result:aaa;\r\nbbb\r\n' in run(b'\x1b[A\n')
+    run(b'probe "unfinished\n', b'\r\n> ')
+    run(b'\x03')
+    assert b'result:130' in run(b'probe $?\n')
+    assert b'result:joined' in run(b'probe joi\\\nned\n')
+    assert b'result:pipe' in run(b'probe pipe |\n/bin/cat\n')
+    run(b"probe 'unfinished\n", b'\r\n> ')
+    assert '单引号未闭合'.encode() in run(b'\x04')
+    assert b'result:2' in run(b'probe $?\n')
     assert b'result:ok\r\n' in run(b'probe ok\n')
     assert 'result:你好'.encode() in run('probe 你错\x7f好\n'.encode())
     assert b'result:draft' in run(b'probe draft\x1b[A\x1b[B\n')
@@ -115,3 +126,48 @@ with shell() as run:
     assert b'history' in run()
     assert b'result:ok' in run(b'probe ok\n')
 assert history.read_text() == 'probe saved\n'
+
+history.chmod(0o600)
+with shell() as run:
+    run()
+    assert b'result:one\r\ntwo' in run(b'probe "one\ntwo"\n')
+    assert b'rush: ' in run(b'probe bad ;\n')
+    assert b'rush: ' in run(b'\x1b[A\n')
+    run(b'probe "api_key\nhidden"\n')
+assert history.read_bytes() == b'probe saved\nprobe "one\x1etwo"\nprobe bad ;\n'
+with shell() as run:
+    run()
+    assert b'result:one\r\ntwo' in run(b'\x1b[A\x1b[A\n')
+    assert b'result:bad\r\n' in run(b'\x1b[A\x1b[A\x7f\n')
+
+with shell(term='dumb') as run:
+    run()
+    run(b'/bin/sleep 5 &\n')
+    assert b'Running' in run(b'jobs\n')
+    run(b"probe 'pending\n", b'\r\n> ')
+    run(b'\x03')
+    assert b'result:130\r\n' in run(b'probe $?\n')
+
+with shell() as run:
+    run()
+    run(b"probe ${HO\\\n", b"\r\n> ")
+    assert b"result:" + os.fsencode(os.environ["HOME"]) + b"\r\n" in run(b"ME}\n")
+
+for term in ('xterm', 'dumb'):
+    with shell(term) as run:
+        run()
+        run(b'probe fir\\\n', b'\r\n> ')
+        run(b'\x04', b'\r\n> ')
+        assert b'result:first\r\n' in run(b'st\n')
+        run(b'probe next\\\n', b'\r\n> ')
+        run(b'\x04', b'\r\n> ')
+        run(b'\x03')
+        assert b'result:130\r\n' in run(b'probe $?\n')
+
+with shell() as run:
+    run()
+    run(b'probe "${HO\\\n', b'\r\n> ')
+    assert b'result:' + os.fsencode(os.environ['HOME']) + b'\r\n' in run(b'ME}"\n')
+    run(b"probe 'single\\\n", b'\r\n> ')
+    assert b'result:single\\\r\nquoted\r\n' in run(b"quoted'\n")
+    assert b'result:pair\\\r\n' in run(b'probe pair\\\\\n')

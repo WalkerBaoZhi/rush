@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Prepare Rush PR packets and publish only matching CodeArts results."""
+"""Prepare Rush PR packets for development review. Publishing is optional."""
 import argparse
 import hashlib
 import json
@@ -98,7 +98,8 @@ def main():
     parser.add_argument("--staged", action="store_true")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--send", nargs="+", metavar="SHA256")
-    group.add_argument("--publish", type=int, metavar="PR")
+    group.add_argument("--publish", type=int, metavar="PR",
+                       help="可选，核验通过后发布参考状态，合并无需此状态")
     args = parser.parse_args()
     check(re.fullmatch("[a-zA-Z0-9_-]{1,40}", args.task), "任务名无效")
     check(not args.staged or args.publish is None, "暂存区不能发布状态")

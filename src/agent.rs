@@ -172,4 +172,6 @@ mod tests;
 
 // B1 只注入假模型和假工具，生产入口仍在首个工具事件停止。
 #[cfg(test)]
+mod approval;
+#[cfg(test)]
 mod turns;

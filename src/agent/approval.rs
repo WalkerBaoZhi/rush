@@ -1,0 +1,237 @@
+//! B2 只在模拟任务中启用。动作由本地构造，模型不能指定策略或审批号。
+use super::{Control, End};
+use nix::fcntl::OFlag;
+use nix::sys::termios::{LocalFlags, tcgetattr};
+use nix::unistd::{getpgrp, tcgetpgrp};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub(super) enum Action<'a> {
+    LocalSummary,
+    Echo(&'a str),
+    // 只接收本地已筛选的模拟数据。敏感或未知动作一律构造为 Blocked。
+    Send {
+        endpoint: &'a str,
+        source: &'a str,
+        delta: &'a str,
+        resend: &'a str,
+    },
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Policy {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Action<'_> {
+    fn policy(self) -> Policy {
+        match self {
+            Self::LocalSummary => Policy::Allow,
+            Self::Echo(_) | Self::Send { .. } => Policy::Ask,
+            Self::Blocked => Policy::Deny,
+        }
+    }
+
+    fn preview(self) -> String {
+        let quote = |s: &str| format!("\"{}\"", s.escape_default());
+        match self {
+            Self::Echo(text) => format!("echo {}", quote(text)),
+            Self::Send {
+                endpoint,
+                source,
+                delta,
+                resend,
+            } => format!(
+                "外发 目标={} 来源={} 新增={} 重发={}",
+                quote(endpoint),
+                quote(source),
+                quote(delta),
+                quote(resend)
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Gate {
+    // 只保留本地编号（位置从 1 开始）、策略和授权结果，不留参数或正文。
+    log: Vec<(Policy, bool)>,
+}
+
+impl Gate {
+    pub(super) fn perform<'a, T>(
+        &mut self,
+        control: &Control<'_>,
+        action: Action<'a>,
+        ask: impl FnOnce(usize, &str) -> bool,
+        execute: impl FnOnce(Action<'a>) -> Result<T, End>,
+    ) -> Result<T, End> {
+        let policy = action.policy();
+        let number = self.log.len() + 1;
+        self.log.push((policy, false));
+        if let Some(end) = control.stopped() {
+            return Err(end);
+        }
+        let allowed = match policy {
+            Policy::Allow => true,
+            Policy::Deny => false,
+            Policy::Ask => ask(number, &action.preview()),
+        };
+        if let Some(end) = control.stopped() {
+            return Err(end);
+        }
+        if !allowed {
+            return Err(End::ToolRejected);
+        }
+        self.log[number - 1].1 = true;
+        // 不返回可缓存的许可，直接消费本次预览对应的不可变动作。
+        execute(action)
+    }
+}
+
+fn foreground(tty: &File) -> bool {
+    tcgetpgrp(tty) == Ok(getpgrp())
+        && tcgetattr(tty).is_ok_and(|t| t.local_flags.contains(LocalFlags::ICANON))
+}
+
+// 只读取控制终端。随机挑战防止预输入、跨任务重播和模型猜测下一动作号。
+fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
+    if preview.len() > 2048 || control.deadline.is_none() {
+        return None;
+    }
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags((OFlag::O_NOCTTY | OFlag::O_NONBLOCK).bits())
+        .open("/dev/tty")
+        .ok()?;
+    let mut random = [0; 4];
+    File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut random)
+        .ok()?;
+    let answer = format!("yes {number} {:08x}\n", u32::from_ne_bytes(random));
+    if !foreground(&tty) || control.stopped().is_some() {
+        return None;
+    }
+    write!(
+        tty,
+        "\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}"
+    )
+    .ok()?;
+    let mut line = [0; 128];
+    loop {
+        if control.stopped().is_some() || !foreground(&tty) {
+            return None;
+        }
+        match tty.read(&mut line) {
+            Ok(n) => {
+                return Some(
+                    foreground(&tty)
+                        && control.stopped().is_none()
+                        && line.get(..n) == Some(answer.as_bytes()),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[test]
+fn policy_and_one_shot_preview() {
+    let control = Control {
+        now: &std::time::Instant::now,
+        cancelled: &|| false,
+        deadline: None,
+    };
+    let mut gate = Gate::default();
+    let action = Action::Send {
+        endpoint: "fixture",
+        source: "test",
+        delta: "\n\x1b[2J\u{202e}yes 1",
+        resend: "old",
+    };
+    assert_eq!(
+        gate.perform(&control, Action::Blocked, |_, _| panic!(), |_| panic!()),
+        Err::<(), _>(End::ToolRejected)
+    );
+    gate.perform(&control, Action::LocalSummary, |_, _| panic!(), |_| Ok(()))
+        .unwrap();
+    gate.perform(
+        &control,
+        action,
+        |id, preview| {
+            assert_eq!(id, 3);
+            assert_eq!(
+                preview,
+                r#"外发 目标="fixture" 来源="test" 新增="\n\u{1b}[2J\u{202e}yes 1" 重发="old""#
+            );
+            true
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        gate.perform(&control, action, |id, _| id == 3, |_| panic!()),
+        Err::<(), _>(End::ToolRejected)
+    );
+    assert_eq!(
+        gate.log,
+        [
+            (Policy::Deny, false),
+            (Policy::Allow, true),
+            (Policy::Ask, true),
+            (Policy::Ask, false)
+        ]
+    );
+}
+
+#[test]
+fn controlling_terminal() {
+    use std::{process::Command, time::Instant};
+    if let Ok(case) = std::env::var("RUSH_B2_CHILD") {
+        let start = Instant::now();
+        let control = Control {
+            now: &Instant::now,
+            cancelled: &|| case == "cancel" && start.elapsed() >= Duration::from_millis(300),
+            deadline: Some(
+                start + Duration::from_millis(if case == "timeout" { 300 } else { 2000 }),
+            ),
+        };
+        let mut gate = Gate::default();
+        let result = gate.perform(
+            &control,
+            Action::Echo("fake\nyes 1"),
+            |id, p| confirm(&control, id, p) == Some(true),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            result,
+            match case.as_str() {
+                "accept" => Ok(()),
+                "cancel" => Err(End::Cancelled),
+                "timeout" => Err(End::TimedOut),
+                _ => Err(End::ToolRejected),
+            }
+        );
+        return;
+    }
+    assert!(
+        Command::new("/usr/bin/python3")
+            .args(["-I", "-c", include_str!("../../tests/approval.py")])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+}

@@ -47,6 +47,7 @@ cargo fmt --version
 cargo clippy --version
 
 # 已有 Cargo.toml，在工作区根目录先跑相关测试，再执行
+python3 scripts/test_review.py  # 离线验证 PR 审查脚本
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 # 首次构建需获取锁定依赖，缓存后可以离线运行
@@ -90,6 +91,8 @@ git diff --cached --check  # 有暂存变更时
 
 ## Review guidelines
 
+- 所有 PR 强制执行 [CodeArts 独立审查与返修](REVIEW.md)。提交前审暂存区，推送后用同一任务核验最新提交并发布对应检查。CodeArts 只读，Codex 复现、修复、复测并复审。未授权外发、审查缺失、异常或不完整均阻塞合并。
+
 - 用简体中文报告本次差异引入的可复现缺陷，标明位置、触发条件、影响和回归测试建议。
 - 重点检查 argv 字节边界、退出码、管道描述符泄漏、僵尸进程、信号与终端恢复。普通命令意外外发或绕过授权按高优先级处理。
 - 开发任务遵循 [贡献指南](CONTRIBUTING.md)。按 §10 提交后跟踪最新提交的 CI 与审查，在原分支最多返修三轮。结果不明、需求冲突或超限时报告，保留人工合并。
@@ -112,5 +115,5 @@ git diff --cached --check  # 有暂存变更时
 - 用户另有要求时按其指示执行。按[分支规则](CONTRIBUTING.md#分支规则)从最新 `dev` 创建短期分支，每完成一个独立的代码或文档任务，验证通过后提交并推送该分支，向 `dev` 新建或更新 PR。
 - 按[提交规范](CONTRIBUTING.md#提交规范)拆分改动。提交和 PR 标题采用 Conventional Commits，描述使用简体中文。
 - 提交前按 §4–6 验证并审查暂存差异，只提交本次任务相关内容，保留用户其他修改。
-- 开发 PR 用 Squash merge 合入 `dev`。只有发布 PR 从本仓库 `dev` 用 Merge commit 合入 `main`。禁止直推 `main` 或强推两个长期分支。短期分支未经授权不得强推或改写历史。推送失败时保留本地提交并说明原因。
+- 开发 PR 用 Squash merge 合入 `dev`。发布后的纯历史同步按贡献指南执行。发布 PR 从本仓库 `dev` 用 Merge commit 合入 `main`。禁止直推 `main` 或强推两个长期分支。短期分支未经授权不得强推或改写历史。推送失败时保留本地提交并说明原因。
 - 交付时报告提交哈希、推送结果、PR 及检查状态。

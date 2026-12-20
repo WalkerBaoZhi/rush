@@ -37,7 +37,7 @@ const HELP: &str = "用法:
 单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
 fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
-暂不支持变量赋值、命令替换、通配符和多行命令。
+交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
@@ -64,7 +64,7 @@ fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> i
         }
         [flag, line] if flag == "-c" => {
             let mut session = Session::default();
-            let _ = session.execute(line.as_bytes());
+            let _ = session.execute(line.as_bytes(), false);
             session.status
         }
         [flag, program, rest @ ..] if flag == "--" => executor::external(program, rest),
@@ -99,61 +99,83 @@ fn read_commands() -> io::Result<u8> {
     if interactive {
         session.jobs.tty = terminal::init()?;
     }
-    if interactive
+    let mut editor = (interactive
         && session.jobs.tty
         && io::stderr().is_terminal()
-        && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty())
-    {
-        let mut editor = editor::Editor::new();
-        loop {
-            match editor.read(&mut reader, &mut session)? {
-                editor::Input::Cancel => session.status = 130,
-                editor::Input::Eof => break,
-                editor::Input::Line(line) => {
-                    let outcome = session.execute(&line);
-                    if matches!(outcome, Outcome::Exit) {
-                        break;
-                    }
-                    if matches!(outcome, Outcome::Continue)
-                        && let Ok(text) = std::str::from_utf8(&line)
-                    {
-                        editor.history.record(text);
-                    }
-                }
-            }
-        }
-        return Ok(session.status);
-    }
-    let mut line = Vec::new();
+        && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty()))
+    .then(editor::Editor::new);
+    let mut pending = Vec::new();
+    let mut continuing = false;
     'repl: loop {
-        if interactive {
-            write!(io::stderr(), "rush> ")?;
-            io::stderr().flush()?;
-            loop {
-                session.jobs.refresh();
-                if terminal::interrupted() {
-                    session.status = 130;
-                    eprintln!();
-                    continue 'repl;
-                }
-                let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-                match poll(&mut fds, 100u16) {
-                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                    Ok(_) => break,
-                    Err(e) => return Err(e.into()),
+        let prompt = if continuing { "> " } else { "rush> " };
+        let input = if let Some(editor) = &editor {
+            editor.read(&mut reader, &mut session, prompt)?
+        } else {
+            if interactive {
+                write!(io::stderr(), "{prompt}")?;
+                io::stderr().flush()?;
+                loop {
+                    session.jobs.refresh();
+                    if terminal::interrupted() {
+                        session.status = 130;
+                        pending.clear();
+                        continuing = false;
+                        eprintln!();
+                        continue 'repl;
+                    }
+                    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+                    match poll(&mut fds, 100u16) {
+                        Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                        Ok(_) => break,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                editor::Input::Eof
+            } else {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                editor::Input::Line(line)
+            }
+        };
+        match input {
+            editor::Input::Cancel => {
+                pending.clear();
+                continuing = false;
+                session.status = 130;
+                continue;
+            }
+            editor::Input::Eof if continuing => {
+                if let Err(message) = parser::parse(&pending, true) {
+                    eprintln!("rush: {message}");
+                    session.status = 2;
+                }
+                pending.clear();
+                continuing = false;
+                continue;
+            }
+            editor::Input::Eof => break,
+            editor::Input::Line(line) => pending.extend(line),
         }
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
+        continuing = interactive && parser::continue_line(&mut pending);
+        if continuing {
+            continue;
         }
-        let line = line.strip_suffix(b"\n").unwrap_or(&line);
-        match session.execute(line) {
+        match session.execute(&pending, interactive) {
             Outcome::Exit => break,
             Outcome::SyntaxError if !interactive => break,
-            Outcome::SyntaxError | Outcome::Continue => {}
+            Outcome::SyntaxError | Outcome::Continue => {
+                if let Some(editor) = &mut editor
+                    && let Ok(text) = std::str::from_utf8(&pending)
+                {
+                    editor.history.record(text);
+                }
+            }
         }
+        pending.clear();
     }
     Ok(session.status)
 }

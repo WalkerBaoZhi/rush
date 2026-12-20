@@ -32,8 +32,26 @@ pub enum Redirect {
     },
 }
 
-pub fn parse(line: &[u8]) -> Result<Vec<Pipeline>, &'static str> {
-    if line.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+const TRAILING: &str = "操作符后缺少命令";
+
+pub fn continue_line(line: &mut Vec<u8>) -> bool {
+    use crate::word::{DOUBLE, DOUBLE_ESCAPE, ESCAPE, SINGLE};
+    match parse(line, true) {
+        Err(SINGLE | DOUBLE) => line.push(b'\n'),
+        Err(ESCAPE | DOUBLE_ESCAPE) => {
+            line.pop();
+        }
+        Err(TRAILING) => line.push(b' '),
+        _ => return false,
+    }
+    true
+}
+
+pub fn parse(line: &[u8], interactive: bool) -> Result<Vec<Pipeline>, &'static str> {
+    if line
+        .iter()
+        .any(|b| matches!(b, 0 | b'\r') || (!interactive && *b == b'\n'))
+    {
         return Err("命令不能包含 NUL 或换行");
     }
     let mut input = line.iter().copied().peekable();
@@ -47,6 +65,9 @@ pub fn parse(line: &[u8]) -> Result<Vec<Pipeline>, &'static str> {
         skip_spaces(&mut input);
         if input.peek().is_none() && list.is_empty() && pipeline.commands.is_empty() {
             return Ok(list);
+        }
+        if input.peek().is_none() && interactive {
+            return Err(TRAILING);
         }
         pipeline.commands.push(command(&mut input)?);
         let condition = match input.next() {

@@ -267,13 +267,17 @@ fn agent_config_is_explicit_and_uses_xdg_before_home() {
     let dir = s.0.join(".config/rush");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("config"), "invalid editor config").unwrap();
-    fs::write(dir.join("config.toml"), LOCAL).unwrap();
-    check(run(&[]), 1, b"", "尚未接入模型");
+    fs::write(
+        dir.join("config.toml"),
+        format!("{LOCAL}api_key_env='MISSING'\n"),
+    )
+    .unwrap();
+    check(run(&[]), 1, b"", "api_key_env");
     check(
         run(&[("XDG_CONFIG_HOME", OsStr::new("relative"))]),
         1,
         b"",
-        "尚未接入模型",
+        "api_key_env",
     );
     let xdg = s.0.join("xdg");
     let vars = [("XDG_CONFIG_HOME", xdg.as_os_str())];
@@ -342,11 +346,7 @@ fn agent_config_checks_credentials_without_printing_them() {
     ] {
         run(&with_key, &[("RUSH_TEST_KEY", value)], "api_key_env");
     }
-    run(
-        &with_key,
-        &[("RUSH_TEST_KEY", OsStr::new("SECRET"))],
-        "尚未接入模型",
-    );
+
     run(&format!("{LOCAL}api_key = 'SECRET'"), &[], "api_key_env");
     run("model = 'SECRET", &[], "TOML");
     run(
@@ -828,4 +828,22 @@ fn noninteractive_ignores_editor_files() {
     check(s.run(&["-c", "probe"], b""), 0, b"ok\n", "");
     check(s.run(&[], b"probe\n"), 0, b"ok\n", "");
     assert!(!s.0.join(".local").exists());
+}
+
+#[test]
+fn agent_loopback() {
+    let out = Command::new("/usr/bin/timeout")
+        .args([
+            "-k",
+            "2s",
+            "40s",
+            "/usr/bin/python3",
+            "-I",
+            "tests/agent_http.py",
+            env!("CARGO_BIN_EXE_rush"),
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    check(out, 0, b"", "");
 }

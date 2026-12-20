@@ -46,7 +46,7 @@ cargo --version
 cargo fmt --version
 cargo clippy --version
 
-# 已有 Cargo.toml，在工作区根目录先跑相关测试，再执行
+command -v "${CC:-cc}" && command -v "${AR:-ar}"  # ring 需要 C 编译器和归档工具
 python3 scripts/test_review.py  # 离线验证 PR 审查脚本
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -56,7 +56,8 @@ cargo fetch --locked
 test -x /usr/bin/python3 && test -x /bin/stty && test -x /bin/sleep && test -x /bin/echo
 test -x /proc/self/exe && test -r "/proc/$$/task/$$/children"
 test -x /bin/cat && test -x /usr/bin/head && test -x /usr/bin/yes && test -x /usr/bin/wc
-test -x /bin/sh
+test -x /bin/sh && test -x /usr/bin/openssl  # 回环 TLS 测试临时签发证书
+/usr/bin/python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); s.close()'
 test -x /usr/bin/timeout && test -x /usr/bin/printenv && test -x /usr/bin/mkfifo
 cargo test --workspace
 
@@ -69,7 +70,7 @@ git diff --cached --check  # 有暂存变更时
 
 ## 5. 完成检查清单
 
-- [ ] 修复前先复现，补能在旧版本失败的回归测试。Shell 集成测试启动真实二进制，分别断言 argv、stdout、stderr、退出码和工作目录。伪造 sudo 只记录收到的参数。FIFO 用例在临时目录创建命名管道。测试设置超时并清理子进程，确认 §4 所列 Python 3、参考 Shell、procfs 和 coreutils 工具可用。
+- [ ] 修复前先复现，补能在旧版本失败的回归测试。Shell 集成测试启动真实二进制，分别断言 argv、stdout、stderr、退出码和工作目录。伪造 sudo 只记录收到的参数。FIFO 用例在临时目录创建命名管道。测试设置超时并清理子进程，确认 §4 所列 Python 3、参考 Shell、procfs、OpenSSL、回环随机端口和 coreutils 工具可用。
 - [ ] 第二阶段起，用可计数假 Provider 验证普通命令零调用。用固定模型响应覆盖恶意工具参数、拒绝、网络失败和中途取消。
 - [ ] 第三阶段补充 Router 单测，覆盖中文、空格路径、未知命令、拼写错误、缺少模型、显式模式和非交互输入。
 - [ ] 分开记录 WSL、假模型、真实端点、PTY 与隔离账户登录结果。脚本与登录兼容尚未验证前，不宣称 POSIX 完整兼容。

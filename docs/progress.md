@@ -1,6 +1,6 @@
 # Rush 进度与待办
 
-更新于 2026-12-20（北京时间）。**第一阶段通过首轮验收，v0.6 A1–A3 已完成。下一步为 A4 兼容端点实验。**
+更新于 2026-12-20（北京时间）。**第一阶段通过首轮验收，v0.6 A4 已通过回环测试。已补测控制终端中断与恢复，真实服务兼容性待验证。**
 
 ## 已完成
 
@@ -44,6 +44,21 @@
 - 提交前从 Git 索引导出到临时目录，离线复跑 48 项测试和 README 示例，核对 70 处本地链接。另在工作区通过锁定依赖的 release 构建。
 - A3 代码提交 `976c6af` 直推 main 时被 GitHub GH013 拒绝，要求 PR 和 `Rush Linux` 检查。已推送至 `origin/codex/agent-a3-config` 并核对远端哈希。记录时 `origin/main` 仍为 `c0baf2e`，未合并，远端 CI 尚未验证。
 
+## v0.6 A4 · 2026-12-19
+
+- 在 `dev` 的 `44ce614` 基线上接入显式任务的单次 Chat Completions 文本流。[回环实验](a4-loopback-2026-12-19.md)覆盖流式输出、错误与拒绝、TLS、超时、取消和普通命令零请求。Debian WSL 下 16 项单元测试和 37 项集成测试通过。
+- 仅使用合成任务和临时证书。初测未覆盖真实端点、真实 DNS 等待取消及 Agent 的控制终端中断。当前不执行工具。
+
+### PR #6 首轮返修 · 2026-12-19
+
+- `addebb3` 已推送至 `feat/agent-provider`，目标为 `dev`。先在该提交复现满管道阻塞、首段 BOM 丢失和 CRLF 漏计，再修复。见[回归证据](a4-loopback-2026-12-19.md#审查回归)。
+- Debian WSL 下 21 项单元测试、37 项集成测试和 10 轮发布版回环测试通过，包含控制 PTY 的 Ctrl+C、前台进程组、终端属性和后续命令。仅验证合成响应。返修在原分支交付，等待复审与人工合并。
+
+### PR #6 第二轮返修 · 2026-12-19
+
+- 首轮修复 `2a28343` 已推送至 `feat/agent-provider`，CI 通过。第二轮先复现套接字与 PTY 输出阻塞、stderr 读端关闭导致退出码 101，再修复两项问题，见[回归记录](a4-loopback-2026-12-19.md#第二轮审查回归)。
+- Debian WSL 回环验证通过 22 项单元测试、37 项集成测试，保留首轮全部用例。诊断失败不覆盖退出码，恢复读取无丢失或重复。真实服务和非终端阻塞设备未测。2026-12-20 同步 dev 并解决进度文档冲突，记录时修复待提交推送及最新提交复审。
+
 ## 独立审查 · 2026-12-20
 
 - 为 dev 和 main 启用独立的必需 CodeArts 状态，保留 Linux CI 和人工合并。见[审查规范](../REVIEW.md)。本地通过 `python3 scripts/test_review.py`，覆盖报告匹配、分片和发布校验。
@@ -59,11 +74,11 @@
 
 - 稳定版 rustc 和 Cargo 均为 1.100.1，rustfmt 1.11.0，Clippy 0.1.100。由 rustup 管理，常用工具已链接到 `~/.local/bin`。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 均正常退出。另通过 `cargo build --offline`。集成测试使用 Python 3 控制 PTY、/bin/sh、Linux procfs 和 GNU coreutils，见[环境检查](../AGENTS.md#4-按环境选择命令)。
-- 本地 Git 分支为 `main`，`origin` 指向 [WalkerBaoZhi/rush](https://github.com/WalkerBaoZhi/rush) 私有仓库。SSH 域名解析失败，改用 HTTPS 和仓库级 GitHub CLI 凭据助手。初始化时 `git ls-remote origin` 成功，远端为空。首次提交包含工程骨架和项目文档，本地提交为 `9107447`，当时未推送。v0.1–v0.2 已在 `fc86e31` 提交并推送至 `origin/main`。v0.3 与 FIFO 修复已在 `bc0e9ba` 提交并推送。v0.4 作业控制与[项目首页](../README.md)已在 `351650a` 提交并推送。v0.5 已在 `766cf04` 提交并推送。许可证变更单独提交，推送目标为 `origin/main`。
+- 开发以 `dev` 为基线，发布走 `dev` 到 `main` 的 PR，见[分支规则](../CONTRIBUTING.md#分支规则)。初始化时分支为 `main`，`origin` 指向 [WalkerBaoZhi/rush](https://github.com/WalkerBaoZhi/rush) 私有仓库。SSH 域名解析失败，改用 HTTPS 和仓库级 GitHub CLI 凭据助手。初始化时 `git ls-remote origin` 成功，远端为空。首次提交包含工程骨架和项目文档，本地提交为 `9107447`，当时未推送。v0.1–v0.2 已在 `fc86e31` 提交并推送至 `origin/main`。v0.3 与 FIFO 修复已在 `bc0e9ba` 提交并推送。v0.4 作业控制与[项目首页](../README.md)已在 `351650a` 提交并推送。v0.5 已在 `766cf04` 提交并推送。许可证变更单独提交，推送目标为 `origin/main`。
 
 ## 待办
 
-1. 继续[第二阶段](project-plan-2026-12-18.md#第二阶段-实现-agent)的 A4，使用回环计数服务验证候选协议、流式分片、TLS、取消和普通命令零请求。接入网络依赖前复核单线程 fork 边界，保留[交互编辑验收](project-plan-2026-12-18.md#v05-验收矩阵)。
+1. 继续[第二阶段](project-plan-2026-12-18.md#第二阶段-实现-agent)的 A5，复核真实服务的协议兼容性，真实端点仅在获准后验证。保留[交互编辑验收](project-plan-2026-12-18.md#v05-验收矩阵)。
 2. 当前支持简单未引用前缀的行尾补全。历史过滤无法识别全部敏感内容，文件持久化默认关闭。未验证隔离账户登录、SSH、完整脚本兼容性、真实端点或通用命令隔离。
 
 [文档索引](README.md) · [开发指南](../AGENTS.md)

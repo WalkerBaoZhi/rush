@@ -53,7 +53,7 @@ docs: 统一提交和 PR 标题格式
 
 ## 本地验证
 
-使用 Linux 和稳定版 Rust。集成测试依赖 PTY、procfs、Python 3、/bin/sh 和 GNU coreutils，详见 [环境检查](AGENTS.md#4-按环境选择命令)。先复现缺陷，再补回归测试。
+使用 Linux、稳定版 Rust、C 编译器和归档工具（Debian 可安装 `build-essential`）。集成测试依赖 PTY、procfs、Python 3、OpenSSL、回环随机端口、/bin/sh 和 GNU coreutils，详见 [环境检查](AGENTS.md#4-按环境选择命令)。先复现缺陷，再补回归测试。
 
 ```sh
 cargo fmt --all -- --check

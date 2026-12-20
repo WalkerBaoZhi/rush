@@ -14,12 +14,11 @@ use std::path::{Component, Path};
 // 与编辑器的配置读取上限一致。即使文件在读取期间增长也要限制读取量。
 const MAX_BYTES: u64 = 65536;
 
-// A4 将用这份快照构造适配器。含密钥，不派生 Debug 或序列化。
-#[cfg_attr(not(test), expect(dead_code))]
+// 快照含密钥，不派生 Debug 或序列化。
 pub(super) struct Config {
-    model: String,
-    base_url: Uri,
-    api_key: Option<String>,
+    pub(super) model: String,
+    pub(super) base_url: Uri,
+    pub(super) api_key: Option<String>,
 }
 
 pub(super) fn load() -> Result<Config, String> {

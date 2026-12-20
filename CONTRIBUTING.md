@@ -9,7 +9,7 @@
 | `dev` | 集成开发改动，保持 CI 通过 | 短期分支提 PR，使用 Squash merge，一个 PR 一个提交 |
 | `main` | 保存发布节点 | 仅接受本仓库 `dev` 的发布 PR，使用 Merge commit |
 
-- 从最新 `dev` 创建 `feat/<slug>`、`fix/<slug>`、`docs/<slug>` 或 `chore/<slug>`，例如 `fix/restore-terminal`。一个 PR 解决一个问题。短期分支目标在三天内合并，超期每天同步 `dev`，合并后删除短期分支。
+- 从最新 `dev` 创建 `feat/<slug>`、`fix`、`docs/<slug>` 或 `chore/<slug>`，所有 DEBUG 修复统一在新建的 `fix` 分支进行。一个 PR 解决一个问题。短期分支目标在三天内合并，超期每天同步 `dev`，合并后删除短期分支。
 - 协作者在自己的 fork 开发，向主库 `dev` 提 PR。维护者可在主库开分支。禁止直推两个长期分支，禁止删除或强推 `dev` 和 `main`。
 - 发布后通过受审查的同步 PR 将 `main` 的合并历史带回 `dev`，仅此同步采用 Merge commit 保留祖先关系。禁止用强推同步。
 
@@ -17,9 +17,9 @@
 
 ```sh
 git fetch origin dev
-git switch --no-track -c fix/restore-terminal origin/dev
+git switch --no-track -c fix origin/dev
 # 修改、验证、提交后
-git push -u origin fix/restore-terminal
+git push -u origin fix
 ```
 
 ## 提交规范

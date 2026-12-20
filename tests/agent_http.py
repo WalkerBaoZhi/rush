@@ -1,4 +1,4 @@
-"""A4: one real process per task, no credentials or external hosts."""
+"""A4/A5: one real process per task, no credentials or external hosts."""
 from contextlib import contextmanager
 from pathlib import Path
 import fcntl
@@ -29,6 +29,16 @@ FIRST = event(dict(content="首"))
 END = event({}, "stop") + b"data: [DONE]\n\n"
 
 
+def read_request(conn):
+    with conn.makefile("rb") as stream:
+        assert stream.readline() == b"POST /v1/chat/completions HTTP/1.1\r\n"
+        headers = {}
+        for line in iter(stream.readline, b"\r\n"):
+            key, val = line.split(b":", 1)
+            headers[key.lower()] = val.strip()
+        return headers, json.loads(stream.read(int(headers[b"content-length"])))
+
+
 @contextmanager
 def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subprocess.PIPE):
     config.write_text(f"provider='openai-chat'\nmodel='fixture'\n"
@@ -41,17 +51,12 @@ def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subproce
         with listener.accept()[0] as conn:
             conn.settimeout(3)
             if scheme == "http":
-                with conn.makefile("rb") as stream:
-                    assert stream.readline() == b"POST /v1/chat/completions HTTP/1.1\r\n"
-                    headers = {}
-                    for line in iter(stream.readline, b"\r\n"):
-                        key, val = line.split(b":", 1)
-                        headers[key.lower()] = val.strip()
-                    assert headers[b"authorization"] == b"Bearer fake-secret"
-                    assert json.loads(stream.read(int(headers[b"content-length"]))) == {
-                        "model": "fixture", "stream": True,
-                        "messages": [{"role": "user", "content": expected}]
-                    }
+                headers, body = read_request(conn)
+                assert headers[b"authorization"] == b"Bearer fake-secret"
+                assert body == {
+                    "model": "fixture", "stream": True,
+                    "messages": [{"role": "user", "content": expected}]
+                }
             yield proc, conn
         assert not select.select([listener], [], [], 0)[0], "unexpected replay"
     finally:
@@ -196,13 +201,16 @@ def controlling_terminal():
         os.write(tty, b"./agent -a task\n")
         with listener.accept()[0] as conn:
             conn.settimeout(3)
-            assert conn.recv(4096).startswith(b"POST ")
+            read_request(conn)
             conn.sendall(HEAD + FIRST)
             read_until("首".encode())
             assert os.tcgetpgrp(tty) != pid
+            assert os.listdir(f"/proc/{pid}/task") == [str(pid)]
             os.write(tty, b"\x03")
             read_until(b"rush> ")
+            assert conn.recv(1) == b"", "agent connection still open after Ctrl+C"
             assert os.tcgetpgrp(tty) == pid and termios.tcgetattr(tty) == original
+        assert os.listdir(f"/proc/{pid}/task") == [str(pid)]
         os.write(tty, b"/bin/echo $? restored\n")
         assert b"\r\n130 restored\r\n" in read_until(b"rush> ")
         os.write(tty, b"exit\n")

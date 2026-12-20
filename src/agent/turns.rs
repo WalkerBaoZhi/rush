@@ -1,5 +1,8 @@
 //! B1 的模型无关协议实验。输入是有界的规范化事件，不接收 HTTP 原始帧。
-use super::{Control, End};
+use super::{
+    Control, End,
+    approval::{Action, Gate},
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
@@ -95,9 +98,10 @@ fn run<'a, I: Iterator<Item = Delta<'a>>>(
     requests: usize,
     mut tools: usize,
     mut request: impl FnMut(&[Vec<Exchange>]) -> I,
-    mut approve: impl FnMut(&str, &Echo) -> bool,
+    mut approve: impl FnMut(usize, &str) -> bool,
     mut execute: impl FnMut(&Echo) -> Result<String, End>,
 ) -> Result<String, End> {
+    let mut gate = Gate::default();
     let mut history = Vec::new();
     let mut seen = HashSet::new();
     for round in 0..requests {
@@ -114,13 +118,11 @@ fn run<'a, I: Iterator<Item = Delta<'a>>>(
                 let mut results = Vec::new();
                 for (id, arguments) in batch {
                     check(control)?;
-                    let allowed = approve(&id, &arguments);
-                    check(control)?;
-                    if !allowed {
-                        return Err(End::ToolRejected);
-                    }
-                    tools -= 1;
-                    let result = execute(&arguments)?;
+                    let result =
+                        gate.perform(control, Action::Echo(&arguments.text), &mut approve, |_| {
+                            tools -= 1;
+                            execute(&arguments)
+                        })?;
                     results.push(Exchange {
                         id,
                         arguments,
@@ -224,14 +226,17 @@ fn pairs_results_by_index_and_only_returns_final_text() {
             }
             .into_iter()
         },
-        |id, _| {
-            approvals.push(id.to_owned());
+        |number, preview| {
+            approvals.push((number, preview.to_owned()));
             true
         },
         |args| Ok(args.text.clone()),
     );
     assert_eq!(answer, Ok("final".into()));
-    assert_eq!(approvals, ["a", "b"]);
+    assert_eq!(
+        approvals,
+        [(1, r#"echo "x""#.into()), (2, r#"echo "y""#.into())]
+    );
 }
 
 #[test]

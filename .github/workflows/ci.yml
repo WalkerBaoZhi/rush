@@ -35,6 +35,8 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup override set stable
           rustc -Vv
+      - name: Test review guard without credentials
+        run: python3 scripts/test_review.py
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Clippy

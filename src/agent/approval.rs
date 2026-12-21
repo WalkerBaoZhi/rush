@@ -11,6 +11,7 @@ use std::time::Duration;
 #[derive(Clone, Copy)]
 pub(super) enum Action<'a> {
     LocalSummary,
+    LocalRead,
     Echo(&'a str),
     // 只接收本地已筛选的模拟数据。敏感或未知动作一律构造为 Blocked。
     Send {
@@ -32,7 +33,7 @@ enum Policy {
 impl Action<'_> {
     fn policy(self) -> Policy {
         match self {
-            Self::LocalSummary => Policy::Allow,
+            Self::LocalSummary | Self::LocalRead => Policy::Allow,
             Self::Echo(_) | Self::Send { .. } => Policy::Ask,
             Self::Blocked => Policy::Deny,
         }

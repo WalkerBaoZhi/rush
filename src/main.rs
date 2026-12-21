@@ -25,12 +25,13 @@ const HELP: &str = "用法:
   rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
   rush -c COMMAND       执行一行 Shell 命令
   rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
+  rush --permissions ask|auto|full -a TASK  单次选择待我审批、自动审批或完全权限
   rush -h, --help       显示帮助
 
 例如 rush -a '解释管道'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
 （默认 ~/.config/rush/config.toml）。任务会发送给配置端点，勿填写密钥。
 例如 rush -a '阅读 ./test.in'。在可信工作目录中点名文件，可读取、搜索、替换和用 /usr/bin/wc -c 统计。
-修改、执行和每项结果外发须在前台终端逐次确认，按回车拒绝。工具失败或拒绝返回 1。
+默认 ask 逐次确认，auto 依用户配置，full 允许跨目录、任意程序和联网，谨慎启用。工具失败或拒绝返回 1。
 模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。等待管道、流式套接字或终端输出也计入总时限。
 运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
@@ -58,7 +59,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> io::Result<u8> {
+fn run(
+    args: &[OsString],
+    start_agent: impl FnOnce(&str, Option<agent::Mode>) -> io::Result<u8>,
+) -> io::Result<u8> {
     Ok(match args {
         [] => return read_commands(),
         [flag] if flag == "-h" || flag == "--help" => {
@@ -71,12 +75,21 @@ fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> i
             session.status
         }
         [flag, program, rest @ ..] if flag == "--" => executor::external(program, rest),
+        [opt, mode, flag, task] if opt == "--permissions" && flag == "-a" => {
+            if let Some(mode) = mode.to_str().and_then(agent::Mode::parse)
+                && let Some(text) = task.to_str().filter(|s| !s.trim().is_empty())
+            {
+                return start_agent(text, Some(mode));
+            }
+            eprintln!("rush: 用法 rush --permissions ask|auto|full -a TASK");
+            2
+        }
         [flag, rest @ ..] if flag == "-a" => {
             if let [task] = rest
                 && let Some(text) = task.to_str()
                 && !text.trim().is_empty()
             {
-                return start_agent(text);
+                return start_agent(text, None);
             }
             writeln!(
                 io::stderr(),

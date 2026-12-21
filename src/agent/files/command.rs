@@ -96,16 +96,21 @@ pub(super) fn run_command(
         args,
         stdin_file,
     } = request;
-    if program != "/usr/bin/wc" || args != ["-c"] {
+    let full = gate.full();
+    if !std::path::Path::new(program).is_absolute()
+        || (!full && !crate::agent::permissions::supported(program, args))
+    {
         return Err(Failure::Denied);
     }
     if let Some(end) = control.stopped() {
         return Err(Failure::Stopped(end));
     }
-    let cwd = format!("/proc/self/fd/{}", ws.root.as_raw_fd());
+    let directory = File::open(".").map_err(|_| Failure::Denied)?;
+    let command_root = if full { &directory } else { &ws.root };
+    let cwd = format!("/proc/self/fd/{}", command_root.as_raw_fd());
     let root = fs::read_link(&cwd).map_err(|_| Failure::Denied)?;
     let input = match stdin_file {
-        Some(path) if permitted(path) && ws.readable.contains(&path) => Some((
+        Some(path) if permitted(path) && (ws.full || ws.readable.contains(&path)) => Some((
             path,
             Snapshot::capture(ws, path).map_err(|_| Failure::Denied)?,
         )),
@@ -132,7 +137,7 @@ pub(super) fn run_command(
         execute(
             program,
             args,
-            &ws.root,
+            command_root,
             stdin,
             control,
             Duration::from_secs(3),
@@ -263,6 +268,24 @@ fn monitor(
 }
 
 impl Report {
+    pub(super) fn result(self) -> Result<(bool, String), End> {
+        if let Some(end) = self.stopped {
+            return Err(end);
+        }
+        if !self.stdout.eof
+            || !self.stderr.eof
+            || self.stdout.omitted != 0
+            || self.stderr.omitted != 0
+        {
+            return Err(End::Unverified);
+        }
+        let decode = |mut stream: Capture| {
+            stream.head.extend(stream.tail);
+            String::from_utf8(stream.head).map_err(|_| End::ToolRejected)
+        };
+        Ok((self.status.success(),serde_json::json!({"exit":self.status.code(),"stdout":decode(self.stdout)?,"stderr":decode(self.stderr)?}).to_string()))
+    }
+
     pub(super) fn count(self) -> Result<Option<usize>, End> {
         if let Some(end) = self.stopped {
             return Err(end);

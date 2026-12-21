@@ -21,6 +21,7 @@ use std::os::unix::fs::MetadataExt;
 
 struct Workspace<'a> {
     root: File,
+    full: bool,
     readable: &'a [&'a str],
     max_bytes: u32,
     max_lines: usize,
@@ -71,7 +72,11 @@ impl Workspace<'_> {
             .resolve(
                 ResolveFlag::RESOLVE_BENEATH
                     | ResolveFlag::RESOLVE_NO_SYMLINKS
-                    | ResolveFlag::RESOLVE_NO_XDEV,
+                    | if self.full {
+                        ResolveFlag::empty()
+                    } else {
+                        ResolveFlag::RESOLVE_NO_XDEV
+                    },
             );
         let handle = File::from(openat2(&self.root, path, how).map_err(|errno| match errno {
             Errno::ELOOP | Errno::EXDEV | Errno::EACCES | Errno::EPERM => Error::Denied,
@@ -101,7 +106,7 @@ impl Workspace<'_> {
         path: &str,
         mut matches: impl FnMut(usize, &str) -> bool,
     ) -> Result<Lines, Error> {
-        let action = if permitted(path) && self.readable.contains(&path) {
+        let action = if permitted(path) && (self.full || self.readable.contains(&path)) {
             Action::LocalRead
         } else {
             Action::Blocked
@@ -208,6 +213,7 @@ impl Temp {
     fn workspace<'a>(&self, readable: &'a [&'a str]) -> Workspace<'a> {
         Workspace {
             root: File::open(&self.0).unwrap(),
+            full: false,
             readable,
             max_bytes: 32,
             max_lines: 3,

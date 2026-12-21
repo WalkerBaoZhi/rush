@@ -10,6 +10,7 @@ nix = { version = "0.32.0", default-features = false, features = ["signal", "ter
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = { version = "0.2.3", default-features = false }
 reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
 serde_json = "1"
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "time", "signal", "macros"] }

@@ -1,4 +1,4 @@
-//! 正式 -a 工具任务。路径只来自任务，模型只能提议操作，审批不进入模型历史。
+//! 正式 -a 工具任务。受限模式的路径只来自任务，模型只能提议操作，审批不进入模型历史。
 use super::{Action, Control, End, Gate, Workspace, command, permitted, replace};
 use crate::agent::{approval::confirm, chat::Chat, failure, output, turns::Turn, wire};
 use serde::Deserialize;
@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+use crate::agent::permissions::{self, Mode, Permissions};
 const WC: &str = "/usr/bin/wc";
 const MAX_LINES: usize = 256;
 const REQUESTS: usize = 7;
@@ -22,6 +23,23 @@ pub(in crate::agent) struct Scope<'a> {
     count: bool,
 }
 impl<'a> Scope<'a> {
+    pub(in crate::agent) fn for_task(task: &'a str, mode: Mode) -> Option<Self> {
+        Self::new(task).or_else(|| {
+            let command = task.split_whitespace().any(|word| {
+                word == "run_command"
+                    || permissions::COMMANDS.lines().any(|line| {
+                        line.split_ascii_whitespace()
+                            .next()
+                            .and_then(|p| p.strip_prefix("/usr/bin/"))
+                            == Some(word.strip_prefix("/usr/bin/").unwrap_or(word))
+                    })
+            });
+            (mode == Mode::Full || command).then_some(Self {
+                paths: vec![],
+                count: false,
+            })
+        })
+    }
     pub(in crate::agent) fn new(task: &'a str) -> Option<Self> {
         let mut paths = Vec::new();
         let mut count = false;
@@ -77,7 +95,14 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn tools() -> Value {
+fn tools(full: bool, count: bool) -> Value {
+    let mut description = String::from(
+        "Run an absolute program with a separate args array. For byte counts use program /usr/bin/wc, args [\"-c\"]. Use stdin_file for input, never append it to args.",
+    );
+    if !full {
+        description.push_str(" Only these exact commands are supported:\n");
+        description.push_str(permissions::COMMANDS);
+    }
     let function = |name: &str, description: &str, properties: Value, required: Value| {
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{
             "type":"object","properties":properties,"required":required,"additionalProperties":false
@@ -103,12 +128,21 @@ fn tools() -> Value {
             json!({"path":path,"old":{"type":"string"},"new":{"type":"string"}}),
             json!(["path", "old", "new"])
         ),
-        function(
-            "run_command",
-            "Count bytes. Set program exactly to /usr/bin/wc and args to a separate array containing only -c. Set stdin_file to the requested path or omit for empty input.",
-            json!({"program":{"type":"string","enum":[WC],"description":"Always /usr/bin/wc (absolute path without arguments)"},"args":{"type":"array","items":{"type":"string","enum":["-c"]},"minItems":1,"maxItems":1},"stdin_file":path}),
-            json!(["program", "args"])
-        )
+        if count {
+            function(
+                "run_command",
+                "Count bytes. Set program exactly to /usr/bin/wc and args to a separate array containing only -c. Set stdin_file to the requested path or omit for empty input.",
+                json!({"program":{"type":"string","enum":[WC],"description":"Always /usr/bin/wc (absolute path without arguments)"},"args":{"type":"array","items":{"type":"string","enum":["-c"]},"minItems":1,"maxItems":1},"stdin_file":path}),
+                json!(["program", "args"]),
+            )
+        } else {
+            function(
+                "run_command",
+                &description,
+                json!({"program":{"type":"string","description":"absolute executable path without arguments"},"args":{"type":"array","items":{"type":"string"}},"stdin_file":path}),
+                json!(["program", "args"]),
+            )
+        }
     ])
 }
 
@@ -160,6 +194,21 @@ fn relative<'a>(root: &Path, path: &'a str) -> Option<&'a str> {
     permitted(rel).then_some(rel)
 }
 
+fn absolute(root: &Path, path: &str) -> Option<String> {
+    let mut buf = std::path::PathBuf::new();
+    for component in root.join(path).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                buf.pop();
+            }
+            std::path::Component::Normal(name) => buf.push(name),
+            _ => {}
+        }
+    }
+    let rel = buf.to_str()?;
+    permitted(rel).then(|| rel.to_owned())
+}
+
 fn sensitive(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -186,7 +235,17 @@ fn sensitive(text: &str) -> bool {
 }
 
 impl Call {
+    #[cfg(test)]
     fn parse(root: &Path, allowed: &[&str], name: &str, raw: &str) -> Result<Self, End> {
+        Self::parse_for(root, allowed, name, raw, false)
+    }
+    fn parse_for(
+        root: &Path,
+        allowed: &[&str],
+        name: &str,
+        raw: &str,
+        full: bool,
+    ) -> Result<Self, End> {
         if name.len() > 32 || raw.len() > 8192 || sensitive(raw) {
             return Err(End::ToolRejected);
         }
@@ -212,14 +271,28 @@ impl Call {
                 program,
                 args,
                 stdin_file,
-            } if program == WC && args == &["-c"] => stdin_file.as_mut(),
+            } if Path::new(program).is_absolute()
+                && !program.contains('\0')
+                && !args.iter().any(|a| a.contains('\0'))
+                && (full
+                    || permissions::supported(
+                        program,
+                        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )) =>
+            {
+                stdin_file.as_mut()
+            }
             _ => return Err(End::ToolRejected),
         };
         if let Some(path) = path {
-            let rel = relative(root, path)
-                .filter(|rel| allowed.contains(rel))
-                .ok_or(End::ToolRejected)?;
-            *path = rel.to_owned();
+            if full {
+                *path = absolute(root, path).ok_or(End::ToolRejected)?;
+            } else {
+                let rel = relative(root, path)
+                    .filter(|rel| allowed.contains(rel))
+                    .ok_or(End::ToolRejected)?;
+                *path = rel.to_owned();
+            }
         }
         Ok(Self {
             name: name.to_owned(),
@@ -320,6 +393,13 @@ impl Evidence {
                     command::Failure::Denied => End::ToolRejected,
                     _ => End::Unverified,
                 })?;
+                if program != WC || args != &["-c"] {
+                    let (success, output) = report.result()?;
+                    if !success {
+                        return Err(End::Unverified);
+                    }
+                    return Ok(output);
+                }
                 if let Some(n) = report.count()? {
                     if let Some(path) = stdin_file {
                         let text = ws
@@ -353,22 +433,33 @@ pub(in crate::agent) fn run(
     scope: Scope<'_>,
     chat: &mut Chat<'_>,
     control: &Control<'_>,
+    permissions: Permissions,
 ) -> Result<String, End> {
+    let full = permissions.mode == Mode::Full;
     let deadline = control.deadline.ok_or(End::TimedOut)?;
-    let root = File::open(".").map_err(|_| End::Failed)?;
+    let root = File::open(if full { "/" } else { "." }).map_err(|_| End::Failed)?;
     let cwd = std::env::current_dir().map_err(|_| End::Failed)?;
-    let paths: Vec<_> = scope
+    let normalized: Vec<_> = scope
         .paths
         .iter()
-        .filter_map(|p| relative(&cwd, p))
+        .filter_map(|p| absolute(&cwd, p))
         .collect();
+    let paths: Vec<_> = if full {
+        normalized.iter().map(String::as_str).collect()
+    } else {
+        scope
+            .paths
+            .iter()
+            .filter_map(|p| relative(&cwd, p))
+            .collect()
+    };
     let endpoint = chat.endpoint().map_err(|_| End::Failed)?;
-    let definitions = tools();
+    let definitions = tools(full, scope.count);
     let mut messages = vec![
         json!({"role":"system","content":SYSTEM}),
         json!({"role":"user","content":task}),
     ];
-    let mut gate = Gate::default();
+    let mut gate = Gate::configured(permissions);
     let mut seen = HashSet::new();
     let mut evidence = Evidence::default();
     let mut used = 0;
@@ -380,9 +471,10 @@ pub(in crate::agent) fn run(
             .round(&messages, &definitions, deadline)
             .map_err(|e| failure(control, e))?;
         let turn = wire::decode(&bytes, &mut seen, control, CALLS - used, |name, raw| {
-            Call::parse(&cwd, &paths, name, raw)
+            Call::parse_for(&cwd, &paths, name, raw, full)
         })?;
         let ws = Workspace {
+            full,
             root: root.try_clone().map_err(|_| End::Failed)?,
             reject: &|s| chat.contains_key(s) || sensitive(s),
             readable: &paths,
@@ -420,7 +512,7 @@ pub(in crate::agent) fn run(
         // 整批做完参数、敏感信息和操作顺序检查后才允许首次审批。
         let mut read = evidence.read.clone();
         for (id, call) in &calls {
-            if chat.contains_key(&call.raw) || chat.contains_key(id) {
+            if gate.denied(&call.name) || chat.contains_key(&call.raw) || chat.contains_key(id) {
                 return Err(End::ToolRejected);
             }
             match &call.tool {
@@ -440,6 +532,7 @@ pub(in crate::agent) fn run(
                 return Err(end);
             }
             evidence.verify(&ws)?;
+            gate.select(&call.name);
             let result = evidence.perform(&ws, &mut gate, control, call)?;
             if chat.contains_key(&result) || sensitive(&result) {
                 return Err(End::ToolRejected);

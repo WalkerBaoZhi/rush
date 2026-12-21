@@ -44,6 +44,7 @@ enum End {
     Failed,
     Incomplete,
     ToolRejected,
+    Unverified,
     Cancelled,
     TimedOut,
 }
@@ -54,7 +55,11 @@ impl End {
             Self::Complete => return 0,
             Self::Failed => (1, "模型请求失败"),
             Self::Incomplete => (1, "模型响应未完整结束"),
-            Self::ToolRejected => (1, "当前版本仅支持文本，已拒绝工具调用"),
+            Self::ToolRejected => (
+                1,
+                "工具请求被拒绝，检查任务中的路径、工具参数和前台终端授权",
+            ),
+            Self::Unverified => (1, "工具结果未通过本地验证"),
             Self::Cancelled => (130, "任务已取消"),
             Self::TimedOut => (124, "任务超时"),
         };
@@ -86,6 +91,15 @@ pub fn start(task: &str) -> io::Result<u8> {
 fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Result<u8> {
     let deadline = Instant::now() + limits.total;
     let runtime = runtime()?;
+    // Tokio 只在轮询运行时时派发信号。同步审批、文件复核和子进程等待也需要立即看到 Ctrl+C。
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CANCELLED: AtomicBool = AtomicBool::new(false);
+    // SAFETY: -a 独占当前进程。信号回调只写静态原子标志，不分配、不加锁。
+    let handler = unsafe {
+        signal_hook_registry::register(nix::libc::SIGINT, || {
+            CANCELLED.store(true, Ordering::Relaxed)
+        })?
+    };
     let result = (|| {
         let Ok(mut provider) =
             chat::Chat::new(&runtime, config, reqwest::Client::builder(), limits)
@@ -93,20 +107,53 @@ fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Re
             return Ok(End::Failed);
         };
         let control = Control {
-            // 生产路径的网络和输出分别监听 SIGINT，测试还可注入事件边界取消。
-            cancelled: &|| false,
+            cancelled: &|| CANCELLED.load(Ordering::Relaxed),
             now: &Instant::now,
             deadline: Some(deadline),
         };
-        let stdout = output::stdout(&runtime, deadline)?;
+        let mut stdout = output::stdout(&runtime, deadline)?;
+        if provider.contains_key(task) {
+            return Ok(End::ToolRejected);
+        }
+        if let Some(scope) = files::Scope::new(task) {
+            return match files::run(task, scope, &mut provider, &control) {
+                Ok(text) => match write_text(&mut stdout, &text) {
+                    Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
+                    Err(e) => Ok(failure(&control, e)),
+                },
+                Err(end) => Ok(control.stopped().unwrap_or(end)),
+            };
+        }
         execute(task, &mut provider, &control, stdout)
     })();
+    signal_hook_registry::unregister(handler);
     // -a 是独立进程，取消后不等待阻塞线程上的系统 DNS 解析。
     runtime.shutdown_background();
     match result? {
         End::Complete => Ok(0),
         end => Ok(end.report(output::stderr())),
     }
+}
+
+fn write_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut start = 0;
+    for (offset, ch) in text.char_indices() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            stdout.write_all(&text.as_bytes()[start..offset])?;
+            write!(stdout, "{}", ch.escape_default())?;
+            start = offset + ch.len_utf8();
+        }
+    }
+    stdout.write_all(&text.as_bytes()[start..])?;
+    stdout.flush()
+}
+// 不把可能含鉴权信息的底层错误直接打印给用户。
+fn failure(control: &Control<'_>, error: io::Error) -> End {
+    control.stopped().unwrap_or(match error.kind() {
+        io::ErrorKind::Interrupted => End::Cancelled,
+        io::ErrorKind::TimedOut => End::TimedOut,
+        _ => End::Failed,
+    })
 }
 
 fn execute(
@@ -118,17 +165,9 @@ fn execute(
     if let Some(end) = control.stopped() {
         return Ok(end);
     }
-    // 不把可能含鉴权信息的底层错误直接打印给用户。
-    let failure = |error: io::Error| {
-        control.stopped().unwrap_or(match error.kind() {
-            io::ErrorKind::Interrupted => End::Cancelled,
-            io::ErrorKind::TimedOut => End::TimedOut,
-            _ => End::Failed,
-        })
-    };
     let mut events = match provider.stream(task) {
         Ok(events) => events,
-        Err(error) => return Ok(failure(error)),
+        Err(error) => return Ok(failure(control, error)),
     };
     loop {
         // 协作式取消只覆盖事件边界。网络适配器还须能中断等待中的 I/O。
@@ -141,19 +180,10 @@ fn execute(
         }
         match event {
             Some(Ok(Event::Text(text))) => {
-                let mut start = 0;
-                for (offset, ch) in text.char_indices() {
-                    if ch.is_control() && !matches!(ch, '\n' | '\t') {
-                        stdout.write_all(&text.as_bytes()[start..offset])?;
-                        write!(stdout, "{}", ch.escape_default())?;
-                        start = offset + ch.len_utf8();
-                    }
-                }
-                stdout.write_all(&text.as_bytes()[start..])?;
-                if let Err(error) = stdout.flush() {
+                if let Err(error) = write_text(&mut stdout, &text) {
                     match error.kind() {
                         io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => {
-                            return Ok(failure(error));
+                            return Ok(failure(control, error));
                         }
                         _ => return Err(error),
                     }
@@ -161,7 +191,7 @@ fn execute(
             }
             Some(Ok(Event::Done)) => return Ok(End::Complete),
             Some(Ok(Event::ToolCall)) => return Ok(End::ToolRejected),
-            Some(Err(error)) => return Ok(failure(error)),
+            Some(Err(error)) => return Ok(failure(control, error)),
             None => return Ok(End::Incomplete),
         }
     }
@@ -170,10 +200,7 @@ fn execute(
 #[cfg(test)]
 mod tests;
 
-// B1 只注入假模型和假工具，生产入口仍在首个工具事件停止。
-#[cfg(test)]
 mod approval;
-#[cfg(test)]
 mod files;
-#[cfg(test)]
 mod turns;
+mod wire;

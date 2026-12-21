@@ -28,7 +28,9 @@ const HELP: &str = "用法:
   rush -h, --help       显示帮助
 
 例如 rush -a '解释管道'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
-（默认 ~/.config/rush/config.toml）。向配置端点发送任务并流式输出文本，不执行工具。
+（默认 ~/.config/rush/config.toml）。任务会发送给配置端点，勿填写密钥。
+例如 rush -a '阅读 ./test.in'。在可信工作目录中点名文件，可读取、搜索、替换和用 /usr/bin/wc -c 统计。
+修改、执行和每项结果外发须在前台终端逐次确认，按回车拒绝。工具失败或拒绝返回 1。
 模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。等待管道、流式套接字或终端输出也计入总时限。
 运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。

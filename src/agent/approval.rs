@@ -1,4 +1,4 @@
-//! B2 只在模拟任务中启用。动作由本地构造，模型不能指定策略或审批号。
+//! B2 前台审批。动作由本地构造，模型不能指定策略或审批号。
 use super::{Control, End};
 use nix::fcntl::OFlag;
 use nix::sys::termios::{LocalFlags, tcgetattr};
@@ -10,6 +10,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action<'a> {
+    #[cfg(test)]
     LocalSummary,
     LocalRead,
     Command {
@@ -24,8 +25,9 @@ pub(super) enum Action<'a> {
         before: &'a str,
         after: &'a str,
     },
+    #[cfg(test)]
     Echo(&'a str),
-    // 只接收本地已筛选的模拟数据。敏感或未知动作一律构造为 Blocked。
+    // 只接收本地已筛选的数据。敏感或未知动作一律构造为 Blocked。
     Send {
         endpoint: &'a str,
         source: &'a str,
@@ -45,16 +47,18 @@ enum Policy {
 impl Action<'_> {
     fn policy(self) -> Policy {
         match self {
-            Self::LocalSummary | Self::LocalRead => Policy::Allow,
-            Self::Command { .. } | Self::Replace { .. } | Self::Echo(_) | Self::Send { .. } => {
-                Policy::Ask
-            }
+            #[cfg(test)]
+            Self::LocalSummary => Policy::Allow,
+            #[cfg(test)]
+            Self::Echo(_) => Policy::Ask,
+            Self::LocalRead => Policy::Allow,
+            Self::Command { .. } | Self::Replace { .. } | Self::Send { .. } => Policy::Ask,
             Self::Blocked => Policy::Deny,
         }
     }
 
     fn preview(self) -> String {
-        let quote = |s: &str| format!("\"{}\"", s.escape_default());
+        let quote = |s: &str| format!("\"{}\"", s.escape_debug());
         match self {
             Self::Command {
                 root,
@@ -62,7 +66,7 @@ impl Action<'_> {
                 args,
                 input,
             } => format!(
-                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 只读统计字节数，输出仅留本地",
+                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 只读统计字节数，结果外发需另行确认",
                 quote(program),
                 args.iter()
                     .map(|arg| quote(arg))
@@ -83,6 +87,7 @@ impl Action<'_> {
                 quote(before),
                 quote(after)
             ),
+            #[cfg(test)]
             Self::Echo(text) => format!("echo {}", quote(text)),
             Self::Send {
                 endpoint,

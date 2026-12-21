@@ -146,7 +146,7 @@ fn run(
                     },
                     ask,
                 ) {
-                    Ok(()) => proof.writes += 1,
+                    Ok(_) => proof.writes += 1,
                     Err(replace::Failure::Committed { stopped, .. }) => {
                         proof.writes += 1;
                         return Err(stopped.unwrap_or(End::Failed));

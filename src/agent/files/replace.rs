@@ -148,6 +148,9 @@ impl Edit<'_> {
             return Err(Error::Limit.into());
         }
         let after = before.replacen(self.old, self.new, 1);
+        if (ws.reject)(&after) {
+            return Err(Error::Denied.into());
+        }
         if after.lines().count() > ws.max_lines {
             return Err(Error::Limit.into());
         }
@@ -167,7 +170,7 @@ impl Editor<'_> {
         control: &Control<'_>,
         edit: Edit<'_>,
         ask: impl FnOnce(usize, &str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let path = edit.path;
         check(control)?;
         if !permitted(path) || !self.ws.readable.contains(&path) || !self.writable.contains(&path) {
@@ -186,7 +189,8 @@ impl Editor<'_> {
                 file.write_all(data)
             }))
         })
-        .map_err(Error::Stopped)?
+        .map_err(Error::Stopped)??;
+        Ok(after)
     }
 
     fn commit(
@@ -250,6 +254,7 @@ impl Editor<'_> {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::super::{Temp, control};
     use super::*;

@@ -12,6 +12,12 @@ use std::time::Duration;
 pub(super) enum Action<'a> {
     LocalSummary,
     LocalRead,
+    Command {
+        root: &'a str,
+        program: &'a str,
+        args: &'a [&'a str],
+        input: Option<&'a str>,
+    },
     Replace {
         root: &'a str,
         path: &'a str,
@@ -40,7 +46,9 @@ impl Action<'_> {
     fn policy(self) -> Policy {
         match self {
             Self::LocalSummary | Self::LocalRead => Policy::Allow,
-            Self::Replace { .. } | Self::Echo(_) | Self::Send { .. } => Policy::Ask,
+            Self::Command { .. } | Self::Replace { .. } | Self::Echo(_) | Self::Send { .. } => {
+                Policy::Ask
+            }
             Self::Blocked => Policy::Deny,
         }
     }
@@ -48,6 +56,21 @@ impl Action<'_> {
     fn preview(self) -> String {
         let quote = |s: &str| format!("\"{}\"", s.escape_default());
         match self {
+            Self::Command {
+                root,
+                program,
+                args,
+                input,
+            } => format!(
+                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 只读统计字节数，输出仅留本地",
+                quote(program),
+                args.iter()
+                    .map(|arg| quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                quote(root),
+                input.map(quote).unwrap_or_else(|| "空".into())
+            ),
             Self::Replace {
                 root,
                 path,

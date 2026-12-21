@@ -1,8 +1,8 @@
 //! B1 的模型无关协议实验。输入是有界的规范化事件，不接收 HTTP 原始帧。
-use super::{
-    Control, End,
-    approval::{Action, Gate},
-};
+#[cfg(test)]
+use super::approval::{Action, Gate};
+use super::{Control, End};
+#[cfg(test)]
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,12 +15,14 @@ pub(super) enum Delta<'a> {
     Done,
 }
 
+#[cfg(test)]
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Echo {
     text: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 struct Exchange {
     id: String,
@@ -92,6 +94,7 @@ pub(super) fn decode<'a, T>(
     Ok(Turn::Calls(batch))
 }
 
+#[cfg(test)]
 fn run<'a, I: Iterator<Item = Delta<'a>>>(
     control: &Control<'_>,
     requests: usize,
@@ -140,11 +143,15 @@ fn run<'a, I: Iterator<Item = Delta<'a>>>(
     Err(End::Failed)
 }
 
+#[cfg(test)]
 use Delta::*;
+#[cfg(test)]
 use std::{cell::Cell, time::Instant};
 
+#[cfg(test)]
 const ARG: &str = r#"{"text":"x"}"#;
 
+#[cfg(test)]
 fn control() -> Control<'static> {
     Control {
         now: &Instant::now,

@@ -174,4 +174,6 @@ mod tests;
 #[cfg(test)]
 mod approval;
 #[cfg(test)]
+mod files;
+#[cfg(test)]
 mod turns;

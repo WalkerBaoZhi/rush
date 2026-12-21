@@ -827,6 +827,10 @@ fn noninteractive_ignores_editor_files() {
     check(s.run(&["probe"], b""), 0, b"ok\n", "");
     check(s.run(&["-c", "probe"], b""), 0, b"ok\n", "");
     check(s.run(&[], b"probe\n"), 0, b"ok\n", "");
+    s.program("@probe", "echo local");
+    check(s.run(&["@probe"], b""), 0, b"local\n", "");
+    check(s.run(&["-c", "@probe"], b""), 0, b"local\n", "");
+    check(s.run(&[], b"@probe\n"), 0, b"local\n", "");
     assert!(!s.0.join(".local").exists());
 }
 

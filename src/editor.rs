@@ -1,4 +1,5 @@
 use crate::{
+    agent::Mode,
     history::{History, Settings},
     shell::Session,
     terminal,
@@ -42,9 +43,29 @@ pub struct Editor {
 
 pub enum Input {
     Line(Vec<u8>),
+    Agent(Vec<u8>, Mode),
     Cancel,
     CtrlD,
     Eof,
+}
+
+// 在输入行下方保留一行，光标回到输入行。先换行以便在屏幕底部滚动。
+fn indicator(out: &mut impl Write, mode: Option<Mode>, color: bool) -> io::Result<()> {
+    let (text, style) = match mode {
+        None => ("SHELL MODE", 90),
+        Some(Mode::Auto) => ("AUTO MODE", 34),
+        Some(Mode::Ask) => ("ASK MODE", 33),
+        Some(Mode::Full) => ("FULL MODE", 31),
+    };
+    write!(out, "\r\n\x1b[2K")?;
+    if color {
+        write!(out, "\x1b[{style}m")?;
+    }
+    write!(out, "{:.width$}", text, width = columns().saturating_sub(1))?;
+    if color {
+        write!(out, "\x1b[0m")?;
+    }
+    write!(out, "\x1b[1A\r")
 }
 
 impl Editor {
@@ -63,6 +84,11 @@ impl Editor {
     ) -> io::Result<Input> {
         let _mode = Editing::begin()?;
         let mut out = io::stderr().lock();
+        let primary = prompt == "rush> ";
+        let mut mode = None;
+        if primary {
+            indicator(&mut out, mode, self.settings.highlight)?;
+        }
         write!(out, "{prompt}")?;
         let lines = &self.history.lines;
         let mut index = lines.len();
@@ -75,6 +101,9 @@ impl Editor {
             session.jobs.refresh();
             if terminal::interrupted() {
                 writeln!(out, "^C")?;
+                if primary {
+                    write!(out, "\x1b[2K")?;
+                }
                 return Ok(Input::Cancel);
             }
             let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
@@ -100,6 +129,7 @@ impl Editor {
                     continue;
                 }
             }
+            let backtab = escape == b"\x1b[Z";
             let code = match escape.as_slice() {
                 b"\x1b[A" => 16,
                 b"\x1b[B" => 14,
@@ -112,16 +142,33 @@ impl Editor {
                 _ => 0,
             };
             escape.clear();
+            let previous = mode;
             match code {
+                _ if backtab && mode.is_some() => {
+                    mode = match mode {
+                        Some(Mode::Auto) => Some(Mode::Ask),
+                        Some(Mode::Ask) => Some(Mode::Full),
+                        _ => Some(Mode::Auto),
+                    }
+                }
                 27 => {
                     escape.push(code);
                     continue;
                 }
                 10 | 13 => {
+                    if primary {
+                        write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
+                    }
                     writeln!(out)?;
-                    return Ok(Input::Line(line));
+                    return Ok(match mode {
+                        Some(mode) => Input::Agent(line[1..].to_vec(), mode),
+                        None => Input::Line(line),
+                    });
                 }
                 4 if line.is_empty() => {
+                    if primary {
+                        write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
+                    }
                     writeln!(out)?;
                     return Ok(Input::CtrlD);
                 }
@@ -142,7 +189,7 @@ impl Editor {
                     pos = 0;
                 }
                 11 => line.truncate(pos),
-                16 | 14 => {
+                16 | 14 if mode.is_none() => {
                     if index == lines.len() {
                         draft.clone_from(&line);
                     }
@@ -156,14 +203,17 @@ impl Editor {
                         .map_or_else(|| draft.clone(), |s| s.as_bytes().to_vec());
                     pos = line.len();
                 }
-                9 if self.settings.completion && pos == line.len() => {
+                9 if mode.is_none() && self.settings.completion && pos == line.len() => {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         let matches = candidates(text);
                         if let [suffix] = matches.as_slice() {
                             line.extend_from_slice(suffix.as_bytes());
                             pos = line.len();
                         } else if !matches.is_empty() {
-                            writeln!(out, "\n{}", matches.join("  "))?;
+                            writeln!(out, "\n\x1b[2K{}", matches.join("  "))?;
+                            if primary {
+                                indicator(&mut out, mode, self.settings.highlight)?;
+                            }
                         }
                     }
                 }
@@ -172,6 +222,16 @@ impl Editor {
                     pos += 1;
                 }
                 _ => continue,
+            }
+            if primary {
+                if line.starts_with(b"@") {
+                    mode.get_or_insert(Mode::Auto);
+                } else {
+                    mode = None;
+                }
+                if previous != mode {
+                    indicator(&mut out, mode, self.settings.highlight)?;
+                }
             }
             // 显示替换字符时仍按原始字节提交，避免无效 UTF-8 隐藏后续输入。
             let text = String::from_utf8_lossy(&line);
@@ -184,7 +244,7 @@ impl Editor {
                 &mut out,
                 &text,
                 display_pos,
-                self.settings.highlight,
+                self.settings.highlight && mode.is_none(),
                 prompt,
             )?;
         }

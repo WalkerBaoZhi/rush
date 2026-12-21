@@ -21,22 +21,39 @@ const SYSTEM: &str = "You are Rush, a Linux file assistant. Use the provided fun
 pub(in crate::agent) struct Scope<'a> {
     paths: Vec<&'a str>,
     count: bool,
+    listing: bool,
 }
 impl<'a> Scope<'a> {
     pub(in crate::agent) fn for_task(task: &'a str, mode: Mode) -> Option<Self> {
         Self::new(task).or_else(|| {
-            let command = task.split_whitespace().any(|word| {
-                word == "run_command"
-                    || permissions::COMMANDS.lines().any(|line| {
-                        line.split_ascii_whitespace()
-                            .next()
-                            .and_then(|p| p.strip_prefix("/usr/bin/"))
-                            == Some(word.strip_prefix("/usr/bin/").unwrap_or(word))
-                    })
-            });
+            let request = task.trim().trim_end_matches(['。', '！', '!']);
+            let request = request.strip_prefix("请").unwrap_or(request);
+            let request = request
+                .strip_prefix("帮我")
+                .or_else(|| request.strip_prefix("给我"))
+                .unwrap_or(request);
+            let listing = ["列出此目录", "列出当前目录", "列出本目录"]
+                .iter()
+                .any(|s| {
+                    matches!(
+                        request.strip_prefix(s),
+                        Some("" | "的文件" | "下的文件" | "文件")
+                    )
+                });
+            let command = listing
+                || task.split_whitespace().any(|word| {
+                    word == "run_command"
+                        || permissions::COMMANDS.lines().any(|line| {
+                            line.split_ascii_whitespace()
+                                .next()
+                                .and_then(|p| p.strip_prefix("/usr/bin/"))
+                                == Some(word.strip_prefix("/usr/bin/").unwrap_or(word))
+                        })
+                });
             (mode == Mode::Full || command).then_some(Self {
                 paths: vec![],
                 count: false,
+                listing,
             })
         })
     }
@@ -91,11 +108,15 @@ impl<'a> Scope<'a> {
                 paths.push(token)
             }
         }
-        (!paths.is_empty() || count).then_some(Self { paths, count })
+        (!paths.is_empty() || count).then_some(Self {
+            paths,
+            count,
+            listing: false,
+        })
     }
 }
 
-fn tools(full: bool, count: bool) -> Value {
+fn tools(full: bool, scope: &Scope<'_>) -> Value {
     let mut description = String::from(
         "Run an absolute program with a separate args array. For byte counts use program /usr/bin/wc, args [\"-c\"]. Use stdin_file for input, never append it to args.",
     );
@@ -109,6 +130,14 @@ fn tools(full: bool, count: bool) -> Value {
         }}})
     };
     let path = json!({"type":"string","description":"Exact file path as given in the task"});
+    if scope.listing {
+        return json!([function(
+            "run_command",
+            "List this directory. Use program /usr/bin/ls with args [\"-1\"] exactly. No input file.",
+            json!({"program":{"type":"string","enum":["/usr/bin/ls"]},"args":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"string","enum":["-1"]}}}),
+            json!(["program", "args"]),
+        )]);
+    }
     json!([
         function(
             "read_file",
@@ -128,7 +157,7 @@ fn tools(full: bool, count: bool) -> Value {
             json!({"path":path,"old":{"type":"string"},"new":{"type":"string"}}),
             json!(["path", "old", "new"])
         ),
-        if count {
+        if scope.count {
             function(
                 "run_command",
                 "Count bytes. Set program exactly to /usr/bin/wc and args to a separate array containing only -c. Set stdin_file to the requested path or omit for empty input.",
@@ -454,7 +483,7 @@ pub(in crate::agent) fn run(
             .collect()
     };
     let endpoint = chat.endpoint().map_err(|_| End::Failed)?;
-    let definitions = tools(full, scope.count);
+    let definitions = tools(full, &scope);
     let mut messages = vec![
         json!({"role":"system","content":SYSTEM}),
         json!({"role":"user","content":task}),
@@ -471,7 +500,17 @@ pub(in crate::agent) fn run(
             .round(&messages, &definitions, deadline)
             .map_err(|e| failure(control, e))?;
         let turn = wire::decode(&bytes, &mut seen, control, CALLS - used, |name, raw| {
-            Call::parse_for(&cwd, &paths, name, raw, full)
+            let call = Call::parse_for(&cwd, &paths, name, raw, full)?;
+            if scope.listing
+                && !matches!(
+                    &call.tool,
+                    Tool::RunCommand {program, args, stdin_file:None}
+                    if program == "/usr/bin/ls" && args == &["-1"]
+                )
+            {
+                return Err(End::ToolRejected);
+            }
+            Ok(call)
         })?;
         let ws = Workspace {
             full,
@@ -496,7 +535,7 @@ pub(in crate::agent) fn run(
                 {
                     return Err(End::Unverified);
                 }
-                if used == 0 && paths.iter().any(|p| ws.open(p).is_ok()) {
+                if used == 0 && (scope.listing || paths.iter().any(|p| ws.open(p).is_ok())) {
                     writeln!(
                         output::stderr().map_err(|_| End::Failed)?,
                         "rush: 模型未调用工具，未验证本地操作"

@@ -102,6 +102,7 @@ pub struct History {
 
 fn keep(line: &str) -> bool {
     if line.is_empty()
+        || line.starts_with('@')
         || line.len() > MAX_LINE
         || line.starts_with(char::is_whitespace)
         || line.chars().any(|c| c.is_control() && c != '\n')

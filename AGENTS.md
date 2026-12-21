@@ -13,7 +13,7 @@ Rush 的目标是用 Rust 实现独立的 Linux 登录 Shell，让 Unix 命令�
 | 接续工作或开始开发 | [进度与待办](docs/progress.md) → [项目计划 §5](docs/project-plan-2026-12-18.md#5-v01-实施顺序) |
 | 核对产品目标和版本范围 | [项目计划 §1–2](docs/project-plan-2026-12-18.md#1-目标与使用场景) |
 | 修改 argv、REPL、自然语言识别或退出码 | [输入契约](docs/project-plan-2026-12-18.md#3-输入契约) → §5 验收 |
-| 修改 Shell、会话、Agent、Provider 或工具 | [架构与状态归属](docs/project-plan-2026-12-18.md#4-架构与状态归属) → §2 权限边界。开发 Agent 或 Provider 时另读 [E5 真实模型联调](docs/e5-agent-2026-12-20.md)，直连配置见主工作树根目录 `.env.local`。仅在需要真实联调时调用，常规测试用假 Provider |
+| 修改 Shell、会话、Agent、Provider 或工具 | [架构与状态归属](docs/project-plan-2026-12-18.md#4-架构与状态归属) → §2 权限边界。开发 Agent 或 Provider 时另读 [配置 TUI 与 DeepSeek 验收](docs/agent-tui-2026-12-21.md)。真实联调用 DeepSeek 和合成数据，凭据来自可信用户配置指向的环境变量。常规测试用假 Provider |
 | 更新计划或工作规则 | [文档索引](docs/README.md) → §6–7 |
 
 ## 2. 硬规则

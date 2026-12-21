@@ -1,6 +1,6 @@
 # B6 多步工具联调 · 2026-12-21
 
-在 Debian WSL 先用回环模拟端点验收，再用 E5 的 rush-qwen35-4b 真实推理。两者使用相同的 [Rust 测试任务](../src/agent/files/task.rs)、[Chat Completions 流适配](../src/agent/files/task/wire.rs)和 [PTY 驱动](../tests/agent_b6.py)。测试程序通过严格校验的结构化调用选择本地固定步骤，不执行模型返回的自由命令。生产版 rush -a 仍只接受文本流。
+在 Debian WSL 先用回环模拟端点验收，再用当时的真实模型验证。两者使用相同的 [Rust 测试任务](../src/agent/files/task.rs)、[Chat Completions 流适配](../src/agent/files/task/wire.rs)和 [PTY 驱动](../tests/agent_b6.py)。测试程序通过严格校验的结构化调用选择本地固定步骤，不执行模型返回的自由命令。生产版 rush -a 仍只接受文本流。
 
 ## 验收边界
 
@@ -11,7 +11,7 @@
 
 ## 模拟结果
 
-运行 `cargo test --locked --offline --bin rush agent::files::task::mock_endpoint`。需要 Linux 回环套接字、memfd_create、控制终端和 Python 3。Cargo 的 offline 仅约束依赖获取。默认测试不访问 E5。driver 标记为忽略，由测试脚本在专属控制终端中按名称单独启动。
+运行 `cargo test --locked --offline --bin rush agent::files::task::mock_endpoint`。需要 Linux 回环套接字、memfd_create、控制终端和 Python 3。Cargo 的 offline 仅约束依赖获取。默认测试不访问远程服务。driver 标记为忽略，由测试脚本在专属控制终端中按名称单独启动。
 
 16 个场景连续通过 10 轮。模拟服务核验请求路径、假鉴权、工具定义、消息配对和累计历史。拒绝路径核验请求数、动作计数和最终文件。
 
@@ -25,9 +25,9 @@
 | wc 返回 6 后改为同长度 hullo | 最终回读失败，成功声明无效 |
 | 注入非零状态、失败后再试 | 在真实 wc 报告上注入退出码 1。仅有成功声明仍失败，重试需要再次确认命令和外发，5 次请求、7 次审批后成功 |
 
-## E5 实测
+## 历史实测
 
-使用[已有 E5 客户端配置](e5-agent-2026-12-20.md)核对 IPv4 地址和模型。测试客户端仅信任指定证书，保留主机名校验，禁用代理、重定向和自动重试。只发送固定合成任务，不保存密钥、完整响应、对话或私有文件。
+当时已核对地址和模型。测试客户端仅信任指定证书，保留主机名校验，禁用代理、重定向和自动重试。只发送固定合成任务，不保存密钥、完整响应、对话或私有文件。
 
 | 场景 | 初次 | 补充模拟用例后复测 |
 | --- | --- | --- |
@@ -36,7 +36,7 @@
 
 两次成功均为 4 次请求、读改命令各 1 次、5 次脚本确认。两次取消均只请求 1 次，读取 1 次，未写入、未执行命令、未发送读取结果。计时包含驱动、网络和工具开销，样本不能代表长期性能。
 
-仅在明确授权真实联调时运行。用 cargo test --locked --offline --bin rush --no-run --message-format=json 获取测试可执行文件。可信启动器通过匿名管道向 `/usr/bin/python3 -I tests/agent_b6.py 测试可执行文件 --live` 的 stdin 提供 JSON 对象，字段 base 为已核实的 E5 HTTPS 地址（含 /v1），model 为选定模型，cert 为受信证书 PEM，key 为在进程内读取的专用密钥。不得把密钥写进参数、命令历史或日志。驱动将配置通过匿名内存文件交给隔离子进程。禁止使用来自不可信工作区的地址或测试程序。
+以上数据仅供历史对照。新一轮真实验收使用[DeepSeek 正式入口](agent-tui-2026-12-21.md#d0-deepseek-兼容性)。
 
 ## 限制
 

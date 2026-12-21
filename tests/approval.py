@@ -30,7 +30,7 @@ def check(case):
 
 
 check("none")
-for case in ("accept", "deny", "stale", "eof", "background", "cancel", "timeout"):
+for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout"):
     pid, master = pty.fork()
     if not pid:
         check(case)
@@ -48,6 +48,11 @@ for case in ("accept", "deny", "stale", "eof", "background", "cancel", "timeout"
                 os.write(master, answer)
             elif case == "stale":
                 os.write(master, answer.replace(b"yes 1 ", b"yes 2 "))
+            elif case == "wrong_code":
+                # 保持动作号、长度和十六进制格式，只改随机码的第一位。
+                prefix, code = answer.rsplit(b" ", 1)
+                digit = b"1" if code.startswith(b"0") else b"0"
+                os.write(master, prefix + b" " + digit + code[1:])
             elif case == "deny":
                 os.write(master, b"\n")
             elif case == "eof":

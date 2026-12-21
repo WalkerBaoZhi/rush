@@ -1,4 +1,4 @@
-//! B5 测试期受限原型。只有 run_command 接受工具请求，不进入 Shell、Jobs 或模型历史。
+//! B5 受限命令。只有 run_command 接受工具请求，不进入 Shell、Jobs 或模型历史。
 use super::{Action, Control, End, Gate, Workspace, permitted, replace::Snapshot};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::{
@@ -263,6 +263,22 @@ fn monitor(
 }
 
 impl Report {
+    pub(super) fn count(self) -> Result<Option<usize>, End> {
+        if let Some(end) = self.stopped {
+            return Err(end);
+        }
+        let Ok(text) = std::str::from_utf8(&self.stdout.head) else {
+            return Ok(None);
+        };
+        let Some(n) = text.trim().parse::<usize>().ok() else {
+            return Ok(None);
+        };
+        Ok(self
+            .verified_stdout(format!("{n}\n").as_bytes())
+            .then_some(n))
+    }
+
+    #[cfg(test)]
     pub(super) fn simulate_nonzero(&mut self) {
         use std::os::unix::process::ExitStatusExt;
         self.status = ExitStatus::from_raw(1 << 8);
@@ -279,4 +295,5 @@ impl Report {
             && self.stderr.tail.is_empty()
     }
 }
+#[cfg(test)]
 mod tests;

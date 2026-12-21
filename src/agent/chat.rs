@@ -88,13 +88,12 @@ impl<'a> Chat<'a> {
         }
         Ok(url)
     }
-}
 
-impl Provider for Chat<'_> {
-    fn stream(
+    fn send(
         &mut self,
-        task: &str,
-    ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>> {
+        body: serde_json::Value,
+        deadline: Option<std::time::Instant>,
+    ) -> io::Result<reqwest::Response> {
         let url = self.url()?;
         writeln!(
             super::output::stderr()?,
@@ -105,15 +104,18 @@ impl Provider for Chat<'_> {
             .client
             .post(url)
             .header(header::ACCEPT, "text/event-stream")
-            .json(&serde_json::json!({
-                "model": self.config.model, "stream": true,
-                "messages": [{"role": "user", "content": task}]
-            }));
+            .json(&body);
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
         }
+        if let Some(limit) = deadline {
+            let left = limit
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            request = request.timeout(left);
+        }
         // send 创建超时计时器，必须在运行时内调用。
-        let mut response = self.wait(async { request.send().await })?;
+        let response = self.wait(async { request.send().await })?;
         let mime = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -124,6 +126,56 @@ impl Provider for Chat<'_> {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok(response)
+    }
+
+    pub(super) fn endpoint(&self) -> io::Result<String> {
+        Ok(self.url()?.to_string())
+    }
+
+    pub(super) fn contains_key(&self, text: &str) -> bool {
+        self.config
+            .api_key
+            .as_ref()
+            .is_some_and(|key| text.contains(key))
+    }
+
+    pub(super) fn round(
+        &mut self,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
+        deadline: std::time::Instant,
+    ) -> io::Result<Vec<u8>> {
+        let mut response = self.send(
+            serde_json::json!({
+                "model":self.config.model,"messages":messages,"tools":tools,"stream":true,
+                "temperature":0
+            }),
+            Some(deadline),
+        )?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.wait(response.chunk())? {
+            if bytes.len() + chunk.len() > 512 * 1024 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+impl Provider for Chat<'_> {
+    fn stream(
+        &mut self,
+        task: &str,
+    ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>> {
+        let mut response = self.send(
+            serde_json::json!({
+                "model":self.config.model,"stream":true,
+                "messages":[{"role":"user","content":task}]
+            }),
+            None,
+        )?;
         let mut decoder = Decoder::default();
         let mut bytes = None;
         Ok(Box::new(std::iter::from_fn(move || {

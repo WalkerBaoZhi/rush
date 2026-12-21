@@ -847,3 +847,21 @@ fn agent_loopback() {
         .unwrap();
     check(out, 0, b"", "");
 }
+
+#[test]
+fn agent_tool_approvals_and_evidence() {
+    let out = Command::new("/usr/bin/timeout")
+        .args([
+            "-k",
+            "2s",
+            "40s",
+            "/usr/bin/python3",
+            "-I",
+            "tests/agent_tools.py",
+            env!("CARGO_BIN_EXE_rush"),
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    check(out, 0, b"", "");
+}

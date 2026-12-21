@@ -1,7 +1,10 @@
-//! B3 本地实验。根目录和可读清单由本地提供，模型只能选择清单内的单个文件。
-//! 限可信、无并发写入的工作区。结果不进入模型历史。
+//! B3 只读工具。根目录和可读清单由本地提供，模型只能选择清单内的单个文件。
+//! 限可信、无并发写入的工作区。结果须独立审核后才能进入模型历史。
 mod command;
+mod live;
 mod replace;
+pub(super) use live::{Scope, run};
+#[cfg(test)]
 mod task;
 
 use super::{
@@ -21,6 +24,7 @@ struct Workspace<'a> {
     readable: &'a [&'a str],
     max_bytes: u32,
     max_lines: usize,
+    reject: &'a dyn Fn(&str) -> bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -132,6 +136,10 @@ impl Workspace<'_> {
         if text.lines().count() > self.max_lines {
             return Err(Error::Limit);
         }
+        // 过滤整份内容，避免按行读取时跳过上一行的凭据标记。
+        if (self.reject)(&text) {
+            return Err(Error::Denied);
+        }
         Ok(text)
     }
 
@@ -187,9 +195,12 @@ impl Workspace<'_> {
     }
 }
 
+#[cfg(test)]
 use std::{fs, os::unix::fs::symlink, path::PathBuf, time::Instant};
 
+#[cfg(test)]
 struct Temp(PathBuf);
+#[cfg(test)]
 impl Temp {
     fn new() -> Self {
         Self(nix::unistd::mkdtemp("/tmp/rush-b3-XXXXXX").unwrap())
@@ -200,14 +211,17 @@ impl Temp {
             readable,
             max_bytes: 32,
             max_lines: 3,
+            reject: &|_| false,
         }
     }
 }
+#[cfg(test)]
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+#[cfg(test)]
 fn control() -> Control<'static> {
     Control {
         now: &Instant::now,

@@ -144,7 +144,7 @@ fn foreground(tty: &File) -> bool {
 }
 
 // 只读取控制终端。随机挑战防止预输入、跨任务重播和模型猜测下一动作号。
-fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
+pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
     if preview.len() > 2048 || control.deadline.is_none() {
         return None;
     }

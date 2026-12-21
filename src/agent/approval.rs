@@ -12,6 +12,12 @@ use std::time::Duration;
 pub(super) enum Action<'a> {
     LocalSummary,
     LocalRead,
+    Replace {
+        root: &'a str,
+        path: &'a str,
+        before: &'a str,
+        after: &'a str,
+    },
     Echo(&'a str),
     // 只接收本地已筛选的模拟数据。敏感或未知动作一律构造为 Blocked。
     Send {
@@ -34,7 +40,7 @@ impl Action<'_> {
     fn policy(self) -> Policy {
         match self {
             Self::LocalSummary | Self::LocalRead => Policy::Allow,
-            Self::Echo(_) | Self::Send { .. } => Policy::Ask,
+            Self::Replace { .. } | Self::Echo(_) | Self::Send { .. } => Policy::Ask,
             Self::Blocked => Policy::Deny,
         }
     }
@@ -42,6 +48,18 @@ impl Action<'_> {
     fn preview(self) -> String {
         let quote = |s: &str| format!("\"{}\"", s.escape_default());
         match self {
+            Self::Replace {
+                root,
+                path,
+                before,
+                after,
+            } => format!(
+                "替换 目录={} 文件={}\n- {}\n+ {}\n提交后回读并逐字节核对",
+                quote(root),
+                quote(path),
+                quote(before),
+                quote(after)
+            ),
             Self::Echo(text) => format!("echo {}", quote(text)),
             Self::Send {
                 endpoint,

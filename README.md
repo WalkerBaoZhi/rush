@@ -145,7 +145,7 @@ highlight=true
 
 ## 构建与验证
 
-构建需要 C 编译器和归档工具（TLS 依赖 `ring` 需要编译原生代码，Debian 可安装 `build-essential`）。依赖缓存后可离线构建。B3/B4 文件测试要求内核允许 openat2 和 flistxattr 并可访问 /proc/self/fd 和 /dev/null。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
+构建需要 C 编译器和归档工具（TLS 依赖 `ring` 需要编译原生代码，Debian 可安装 `build-essential`）。依赖缓存后可离线构建。B5 命令测试需要 close_range(CLOEXEC)、waitid 和子进程托管支持。B3/B4 文件测试要求内核允许 openat2 和 flistxattr 并可访问 /proc/self/fd 和 /dev/null。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
 
 ```sh
 cargo build --locked --offline

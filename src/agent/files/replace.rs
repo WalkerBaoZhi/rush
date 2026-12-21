@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
-enum Failure {
+pub(super) enum Failure {
     Input(Error),
     Changed,
     Io,
@@ -67,17 +67,17 @@ fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-struct Snapshot {
+pub(super) struct Snapshot {
     root: String,
     parent: File,
     // 持有原 inode，防止删除后 inode 号被复用。
-    _original: File,
+    original: File,
     meta: Metadata,
     text: String,
 }
 
 impl Snapshot {
-    fn capture(ws: &Workspace<'_>, path: &str) -> Result<Self> {
+    pub(super) fn capture(ws: &Workspace<'_>, path: &str) -> Result<Self> {
         let root = fs::read_link(fd_path(&ws.root))?
             .into_os_string()
             .into_string()
@@ -97,13 +97,13 @@ impl Snapshot {
         Ok(Self {
             root,
             parent,
-            _original: original,
+            original,
             meta,
             text,
         })
     }
 
-    fn unchanged(&self, ws: &Workspace<'_>, path: &str) -> Result<()> {
+    pub(super) fn unchanged(&self, ws: &Workspace<'_>, path: &str) -> Result<File> {
         let now = Self::capture(ws, path).map_err(|_| Failure::Changed)?;
         let stamp = |m: &Metadata| {
             (
@@ -122,7 +122,7 @@ impl Snapshot {
         {
             return Err(Failure::Changed);
         }
-        Ok(())
+        Ok(now.original)
     }
 }
 

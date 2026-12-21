@@ -1,5 +1,7 @@
 //! B3 本地实验。根目录和可读清单由本地提供，模型只能选择清单内的单个文件。
 //! 限可信、无并发写入的工作区。结果不进入模型历史。
+mod replace;
+
 use super::{
     Control, End,
     approval::{Action, Gate},
@@ -113,31 +115,35 @@ impl Workspace<'_> {
         })?
     }
 
+    fn text(&self, file: &File) -> Result<String, Error> {
+        let mut bytes = Vec::new();
+        file.take(u64::from(self.max_bytes) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Unavailable)?;
+        if bytes.len() > self.max_bytes as usize {
+            return Err(Error::Limit);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Error::NotText)?;
+        if text.contains('\0') {
+            return Err(Error::NotText);
+        }
+        if text.lines().count() > self.max_lines {
+            return Err(Error::Limit);
+        }
+        Ok(text)
+    }
+
     fn load(
         &self,
         path: &str,
         control: &Control<'_>,
         matches: &mut impl FnMut(usize, &str) -> bool,
     ) -> Result<Lines, Error> {
-        let mut bytes = Vec::new();
-        self.open(path)?
-            .take(u64::from(self.max_bytes) + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::Unavailable)?;
-        if bytes.len() > self.max_bytes as usize {
-            return Err(Error::Limit);
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| Error::NotText)?;
-        if text.contains('\0') {
-            return Err(Error::NotText);
-        }
+        let text = self.text(&self.open(path)?)?;
         let mut result = Vec::new();
         for (i, line) in text.lines().enumerate() {
             if let Some(end) = control.stopped() {
                 return Err(Error::Stopped(end));
-            }
-            if i >= self.max_lines {
-                return Err(Error::Limit);
             }
             if matches(i + 1, line) {
                 result.push((i + 1, line.to_owned()));

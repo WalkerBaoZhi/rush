@@ -52,7 +52,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 # 首次构建需获取锁定依赖，缓存后可以离线运行
 cargo fetch --locked
-# B3 测试需要 openat2、/proc/self/fd 和 /dev/null。Linux 集成测试使用控制 PTY、Python 3、/bin/sh、procfs 和 GNU coreutils
+# B3/B4 测试需要 openat2、flistxattr、/proc/self/fd 和 /dev/null。Linux 集成测试使用控制 PTY、Python 3、/bin/sh、procfs 和 GNU coreutils
 test -x /usr/bin/python3 && test -x /bin/stty && test -x /bin/sleep && test -x /bin/echo
 test -d /proc/self/fd && test -c /dev/null && test -x /proc/self/exe && test -r "/proc/$$/task/$$/children"
 test -x /bin/cat && test -x /usr/bin/head && test -x /usr/bin/yes && test -x /usr/bin/wc
@@ -70,7 +70,7 @@ git diff --cached --check  # 有暂存变更时
 
 ## 5. 完成检查清单
 
-- [ ] 修复前先复现，补能在旧版本失败的回归测试。Shell 集成测试启动真实二进制，分别断言 argv、stdout、stderr、退出码和工作目录。伪造 sudo 只记录收到的参数。FIFO 用例在临时目录创建命名管道。测试设置超时并清理子进程，确认 §4 所列 Python 3、参考 Shell、openat2、procfs、OpenSSL、回环随机端口和 coreutils 工具可用。
+- [ ] 修复前先复现，补能在旧版本失败的回归测试。Shell 集成测试启动真实二进制，分别断言 argv、stdout、stderr、退出码和工作目录。伪造 sudo 只记录收到的参数。FIFO 用例在临时目录创建命名管道。测试设置超时并清理子进程，确认 §4 所列 Python 3、参考 Shell、openat2、flistxattr、procfs、OpenSSL、回环随机端口和 coreutils 工具可用。
 - [ ] 第二阶段起，用可计数假 Provider 验证普通命令零调用。用固定模型响应覆盖恶意工具参数、拒绝、网络失败和中途取消。
 - [ ] 第三阶段补充 Router 单测，覆盖中文、空格路径、未知命令、拼写错误、缺少模型、显式模式和非交互输入。
 - [ ] 分开记录 WSL、假模型、真实端点、PTY 与隔离账户登录结果。脚本与登录兼容尚未验证前，不宣称 POSIX 完整兼容。

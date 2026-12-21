@@ -16,14 +16,14 @@ use std::os::{
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-struct Request<'a> {
-    program: &'a str,
-    args: &'a [&'a str],
-    stdin_file: Option<&'a str>,
+pub(super) struct Request<'a> {
+    pub(super) program: &'a str,
+    pub(super) args: &'a [&'a str],
+    pub(super) stdin_file: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq)]
-enum Failure {
+pub(super) enum Failure {
     Denied,
     Changed,
     Stopped(End),
@@ -32,7 +32,7 @@ enum Failure {
 }
 
 #[derive(Debug)]
-struct Report {
+pub(super) struct Report {
     status: ExitStatus,
     stopped: Option<End>,
     stdout: Capture,
@@ -84,7 +84,7 @@ impl Capture {
     }
 }
 
-fn run_command(
+pub(super) fn run_command(
     ws: &Workspace<'_>,
     gate: &mut Gate,
     control: &Control<'_>,
@@ -260,5 +260,23 @@ fn monitor(
         }
     }
     Ok((stdout, stderr, stopped))
+}
+
+impl Report {
+    pub(super) fn simulate_nonzero(&mut self) {
+        use std::os::unix::process::ExitStatusExt;
+        self.status = ExitStatus::from_raw(1 << 8);
+    }
+
+    pub(super) fn verified_stdout(&self, expected: &[u8]) -> bool {
+        self.status.success()
+            && self.stopped.is_none()
+            && self.stdout.eof
+            && self.stdout.head == expected
+            && self.stdout.tail.is_empty()
+            && self.stderr.eof
+            && self.stderr.head.is_empty()
+            && self.stderr.tail.is_empty()
+    }
 }
 mod tests;

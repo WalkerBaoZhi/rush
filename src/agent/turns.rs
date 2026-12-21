@@ -6,7 +6,7 @@ use super::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
-enum Delta<'a> {
+pub(super) enum Delta<'a> {
     Text(&'a str),
     Start(usize, &'a str, &'a str),
     Arguments(usize, &'a str),
@@ -28,23 +28,22 @@ struct Exchange {
     result: String,
 }
 
-type Batch = Vec<(String, Echo)>;
-
-enum Turn {
+pub(super) enum Turn<T> {
     Answer(String),
-    Calls(Batch),
+    Calls(Vec<(String, T)>),
 }
 
 fn check(control: &Control<'_>) -> Result<(), End> {
     control.stopped().map_or(Ok(()), Err)
 }
 
-fn decode<'a>(
+pub(super) fn decode<'a, T>(
     mut stream: impl Iterator<Item = Delta<'a>>,
     seen: &mut HashSet<String>,
     remaining: usize,
     control: &Control<'_>,
-) -> Result<Turn, End> {
+    parse: impl Fn(&str, &str) -> Result<T, End>,
+) -> Result<Turn<T>, End> {
     let mut answer = String::new();
     let mut calls = BTreeMap::new();
     let mut finished = false;
@@ -56,12 +55,12 @@ fn decode<'a>(
             Delta::Done if finished => break,
             _ if finished => return Err(End::Failed),
             Delta::Text(text) => answer.push_str(text),
-            Delta::Start(index, id, "echo") => {
+            Delta::Start(index, id, name) => {
                 if index >= remaining
                     || id.trim().is_empty()
                     || !seen.insert(id.to_owned())
                     || calls
-                        .insert(index, (id.to_owned(), String::new()))
+                        .insert(index, (id.to_owned(), name, String::new()))
                         .is_some()
                 {
                     return Err(End::Failed);
@@ -71,7 +70,7 @@ fn decode<'a>(
                 calls
                     .get_mut(&index)
                     .ok_or(End::Failed)?
-                    .1
+                    .2
                     .push_str(fragment);
             }
             Delta::Stop if calls.is_empty() => finished = true,
@@ -83,11 +82,11 @@ fn decode<'a>(
         return Ok(Turn::Answer(answer));
     }
     let mut batch = Vec::new();
-    for (expected, (index, (id, raw))) in calls.into_iter().enumerate() {
+    for (expected, (index, (id, name, raw))) in calls.into_iter().enumerate() {
         if expected != index || !raw.trim_start().starts_with('{') {
             return Err(End::Failed);
         }
-        let args = serde_json::from_str(&raw).map_err(|_| End::Failed)?;
+        let args = parse(name, &raw)?;
         batch.push((id, args));
     }
     Ok(Turn::Calls(batch))
@@ -106,7 +105,12 @@ fn run<'a, I: Iterator<Item = Delta<'a>>>(
     let mut seen = HashSet::new();
     for round in 0..requests {
         check(control)?;
-        let turn = decode(request(&history), &mut seen, tools, control)?;
+        let turn = decode(request(&history), &mut seen, tools, control, |name, raw| {
+            if name != "echo" {
+                return Err(End::Failed);
+            }
+            serde_json::from_str::<Echo>(raw).map_err(|_| End::Failed)
+        })?;
         check(control)?;
         match turn {
             Turn::Answer(text) => return Ok(text),

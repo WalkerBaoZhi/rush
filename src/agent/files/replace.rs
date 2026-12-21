@@ -126,10 +126,10 @@ impl Snapshot {
     }
 }
 
-struct Edit<'a> {
-    path: &'a str,
-    old: &'a str,
-    new: &'a str,
+pub(super) struct Edit<'a> {
+    pub(super) path: &'a str,
+    pub(super) old: &'a str,
+    pub(super) new: &'a str,
 }
 
 impl Edit<'_> {
@@ -155,13 +155,13 @@ impl Edit<'_> {
     }
 }
 
-struct Editor<'a> {
-    ws: &'a Workspace<'a>,
-    writable: &'a [&'a str],
+pub(super) struct Editor<'a> {
+    pub(super) ws: &'a Workspace<'a>,
+    pub(super) writable: &'a [&'a str],
 }
 
 impl Editor<'_> {
-    fn replace_text(
+    pub(super) fn replace_text(
         &self,
         gate: &mut Gate,
         control: &Control<'_>,

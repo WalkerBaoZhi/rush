@@ -4,7 +4,7 @@
 
 Rush 是用 Rust 编写的独立 Linux Shell。它的长期目标是让 Unix 命令和多步 AI Agent 共用一个提示符。无论是否联网、是否配置模型密钥，普通命令都应能独立执行。
 
-**已完成 v0.5 Shell 和 v0.6 的显式入口、模型配置和流式文本适配（A1–A4）。** 你可以直接运行外部程序，也可以让 Rush 解析管道、重定向和逻辑运算。已通过本地模拟端点测试，尚未验证真实服务。普通命令不会自动转给模型。
+**已完成 v0.5 Shell 和 v0.6 的显式入口、模型配置和流式文本适配（A1–A5）。** 你可以直接运行外部程序，也可以让 Rush 解析管道、重定向和逻辑运算。[B6 测试构建](docs/b6-verification-2026-12-21.md)已通过模拟和 E5 工具联调，生产版 -a 仍只接收文本。普通命令不会自动转给模型。
 
 [快速开始](#快速开始) · [交互编辑](#交互编辑) · [作业控制](#作业控制) · [开发路线](#开发路线) · [进度与测试记录](docs/progress.md)
 
@@ -145,7 +145,7 @@ highlight=true
 
 ## 构建与验证
 
-构建需要 C 编译器和归档工具（TLS 依赖 `ring` 需要编译原生代码，Debian 可安装 `build-essential`）。依赖缓存后可离线构建。B5 命令测试需要 close_range(CLOEXEC)、waitid 和子进程托管支持。B3/B4 文件测试要求内核允许 openat2 和 flistxattr 并可访问 /proc/self/fd 和 /dev/null。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
+构建需要 C 编译器和归档工具（TLS 依赖 `ring` 需要编译原生代码，Debian 可安装 `build-essential`）。依赖缓存后可离线构建。B6 测试还需 Python 的 os.memfd_create。B5 命令测试需要 close_range(CLOEXEC)、waitid 和子进程托管支持。B3/B4 文件测试要求内核允许 openat2 和 flistxattr 并可访问 /proc/self/fd 和 /dev/null。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
 
 ```sh
 cargo build --locked --offline
@@ -162,7 +162,7 @@ cargo test --workspace --locked --offline
 | --- | --- | --- |
 | v0.1–v0.4 | 已通过首轮验收 | 命令执行、解析、变量展开、重定向、管道和作业控制 |
 | v0.5 | 已通过首轮验收 | 历史记录、补全、高亮和配置文件 |
-| v0.6–v0.8 | 开发中 | 已验证 `-a` 入口、模型配置、回环文本流和控制终端中断，真实服务兼容性待验证 |
+| v0.6–v0.8 | 开发中 | 已验证 `-a` 入口、模型配置、回环文本流和控制终端中断，另在测试构建验证多步工具调用 |
 | v0.9–v1.0 | 计划中 | 本地意图识别、共享会话、上下文管理和登录兼容性验证 |
 
 [文档索引](docs/README.md) · [项目计划](docs/project-plan-2026-12-18.md) · [进度与待办](docs/progress.md) · [开发指南](AGENTS.md)

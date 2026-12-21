@@ -2,6 +2,7 @@
 //! 限可信、无并发写入的工作区。结果不进入模型历史。
 mod command;
 mod replace;
+mod task;
 
 use super::{
     Control, End,

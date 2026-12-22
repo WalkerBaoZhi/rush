@@ -6,14 +6,14 @@ Rush 的目标是用 Rust 实现独立的 Linux 登录 Shell，让 Unix 命令�
 
 ## 1. 30 秒导航
 
-按[三阶段路线](docs/project-plan-2026-12-18.md#2-三阶段路线)独立验收。先实现 Shell（v0.1–v0.5），再实现显式 Agent（v0.6–v0.8），最后融合（v0.9–v1.0）。第一阶段不引入模型 SDK、假 Provider 或意图识别。
+按[三阶段路线](PLAN.MD#2-三阶段路线)独立验收。先实现 Shell（v0.1–v0.5），再实现显式 Agent（v0.6–v0.8），最后融合（v0.9–v1.0）。第一阶段不引入模型 SDK、假 Provider 或意图识别。
 
 | 任务 | 先读 |
 | --- | --- |
-| 接续工作或开始开发 | [进度与待办](docs/progress.md) → [项目计划 §5](docs/project-plan-2026-12-18.md#5-v01-实施顺序) |
-| 核对产品目标和版本范围 | [项目计划 §1–2](docs/project-plan-2026-12-18.md#1-目标与使用场景) |
-| 修改 argv、REPL、自然语言识别或退出码 | [输入契约](docs/project-plan-2026-12-18.md#3-输入契约) → §5 验收 |
-| 修改 Shell、会话、Agent、Provider 或工具 | [架构与状态归属](docs/project-plan-2026-12-18.md#4-架构与状态归属) → §2 权限边界。开发 Agent 或 Provider 时另读 [配置 TUI 与 DeepSeek 验收](docs/agent-tui-2026-12-21.md)。真实联调用 DeepSeek 和合成数据，凭据来自可信用户配置指向的环境变量。常规测试用假 Provider |
+| 接续工作或开始开发 | [进度与待办](docs/progress.md) → [项目计划 §5](PLAN.MD#5-v01-实施顺序) |
+| 核对产品目标和版本范围 | [项目计划 §1–2](PLAN.MD#1-目标与使用场景) |
+| 修改 argv、REPL、自然语言识别或退出码 | [输入契约](PLAN.MD#3-输入契约) → §5 验收 |
+| 修改 Shell、会话、Agent、Provider 或工具 | [架构与状态归属](PLAN.MD#4-架构与状态归属) → §2 权限边界。开发 Agent 或 Provider 时另读 [配置 TUI 与 DeepSeek 验收](PLAN.MD#8-agent-配置-tui)。真实联调用 DeepSeek 和合成数据，凭据来自可信用户配置指向的环境变量。常规测试用假 Provider |
 | 更新计划或工作规则 | [文档索引](docs/README.md) → §6–7 |
 
 ## 2. 硬规则
@@ -84,7 +84,7 @@ git diff --cached --check  # 有暂存变更时
 | 分发、语法、退出码或交互行为 | 项目计划中的输入契约、验收矩阵、相关帮助文本、示例和测试 |
 | 会话所有权、工具权限或上下文策略 | 架构说明、受影响的调用方、拒绝与失败路径测试 |
 | 构建、测试或环境要求 | §4 命令、§5 清单及受影响文档 |
-| 新增计划、实验或验证报告 | 在 `docs/` 按日期保存，补充[文档索引](docs/README.md)，保留历史结果 |
+| 更新计划、实验或验证报告 | 计划统一写入 [PLAN.MD](PLAN.MD)。实验与验证报告在 docs/ 按日期保存并更新索引，保留历史结果 |
 
 ## 7. 编辑本指南
 

@@ -1,5 +1,8 @@
 //! B2 前台审批。动作由本地构造，模型不能指定策略或审批号。
-use super::{Control, End};
+use super::{
+    Control, End, Mode,
+    permissions::{Fallback, Permissions},
+};
 use nix::fcntl::OFlag;
 use nix::sys::termios::{LocalFlags, tcgetattr};
 use nix::unistd::{getpgrp, tcgetpgrp};
@@ -66,7 +69,7 @@ impl Action<'_> {
                 args,
                 input,
             } => format!(
-                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 只读统计字节数，结果外发需另行确认",
+                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 标准输入只读，结果外发需另行授权",
                 quote(program),
                 args.iter()
                     .map(|arg| quote(arg))
@@ -110,9 +113,84 @@ impl Action<'_> {
 pub(super) struct Gate {
     // 只保留本地编号（位置从 1 开始）、策略和授权结果，不留参数或正文。
     log: Vec<(Policy, bool)>,
+    permissions: Permissions,
+    tool: String,
 }
 
 impl Gate {
+    pub(super) fn configured(permissions: Permissions) -> Self {
+        Self {
+            permissions,
+            ..Self::default()
+        }
+    }
+    pub(super) fn full(&self) -> bool {
+        self.permissions.mode == Mode::Full
+    }
+    pub(super) fn select(&mut self, tool: &str) {
+        self.tool = tool.to_owned()
+    }
+    pub(super) fn denied(&self, tool: &str) -> bool {
+        self.permissions.mode == Mode::Auto && self.permissions.auto.deny.iter().any(|x| x == tool)
+    }
+    fn decide(&self, action: Action<'_>, ctl: &Control<'_>) -> Policy {
+        let initial = action.policy();
+        if initial == Policy::Deny || self.denied(&self.tool) {
+            return Policy::Deny;
+        }
+        if self.full() {
+            return Policy::Allow;
+        }
+        if self.permissions.mode == Mode::Ask {
+            return initial;
+        }
+        let r = &self.permissions.auto;
+        let matched = self.permissions.bound && r.matches_workspace();
+        if initial == Policy::Allow {
+            // ask 允许本地只读。严格回退时仍要求明确匹配读取规则。
+            return if r.fallback == Fallback::Ask || (matched && r.allow.contains(&self.tool)) {
+                Policy::Allow
+            } else {
+                Policy::Deny
+            };
+        }
+        let (name, allowed) = match action {
+            Action::Replace { .. } => ("replace_text", r.allow.contains(&self.tool)),
+            Action::Command { program, args, .. } => (
+                "run_command",
+                r.commands.iter().any(|line| {
+                    line.iter()
+                        .map(String::as_str)
+                        .eq(std::iter::once(program).chain(args.iter().copied()))
+                }),
+            ),
+            Action::Send { .. } => ("send_results", r.send_results.contains(&self.tool)),
+            _ => return initial,
+        };
+        if self.denied(name) {
+            return Policy::Deny;
+        }
+        if matched && allowed {
+            return Policy::Allow;
+        }
+        if matched
+            && let Some(reviewer) = &r.reviewer
+            && reviewer.actions.iter().any(|s| s == name)
+        {
+            let preview = action.preview();
+            if preview.len() <= 2048
+                && let Some(allow) = reviewer.review(ctl, &preview)
+            {
+                return if allow { Policy::Allow } else { Policy::Deny };
+            }
+        }
+        if r.fallback == Fallback::Deny {
+            Policy::Deny
+        } else {
+            Policy::Ask
+        }
+    }
+
     pub(super) fn perform<'a, T>(
         &mut self,
         control: &Control<'_>,
@@ -120,7 +198,10 @@ impl Gate {
         ask: impl FnOnce(usize, &str) -> bool,
         execute: impl FnOnce(Action<'a>) -> Result<T, End>,
     ) -> Result<T, End> {
-        let policy = action.policy();
+        if let Some(end) = control.stopped() {
+            return Err(end);
+        }
+        let policy = self.decide(action, control);
         let number = self.log.len() + 1;
         self.log.push((policy, false));
         if let Some(end) = control.stopped() {
@@ -133,6 +214,16 @@ impl Gate {
         };
         if let Some(end) = control.stopped() {
             return Err(end);
+        }
+        if self.permissions.mode != Mode::Ask
+            && let Ok(mut out) = super::output::stderr()
+        {
+            let kind = if matches!(action, Action::Send { .. }) {
+                "send_results"
+            } else {
+                &self.tool
+            };
+            let _ = writeln!(out, "rush: #{number} {kind} {policy:?} approved={allowed}");
         }
         if !allowed {
             return Err(End::ToolRejected);

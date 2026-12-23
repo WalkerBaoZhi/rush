@@ -9,7 +9,7 @@
 | `dev` | 集成开发改动，保持 CI 通过 | 短期分支提 PR，使用 Squash merge，一个 PR 一个提交 |
 | `main` | 保存发布节点 | 仅接受本仓库 `dev` 的发布 PR，使用 Merge commit |
 
-- 从最新 `dev` 创建 `feat/<slug>`、`fix`、`docs/<slug>` 或 `chore/<slug>`，所有 DEBUG 修复统一在新建的 `fix` 分支进行。一个 PR 解决一个问题。短期分支目标在三天内合并，超期每天同步 `dev`，合并后删除短期分支。
+- 从最新 `dev` 创建 `feat/<slug>`、`fix`、`docs/<slug>` 或 `chore/<slug>`，所有 DEBUG 修复统一在新建的 `fix` 分支进行。主仓库目录保持干净 `dev` 仅做 `--ff-only` 快进同步，所有开发与修复在独立持久化 worktree（`../rush-wt/<slug>`，避免放在 `/tmp`）进行；一个 PR 解决一个问题。短期分支目标在三天内合并，超期每天同步 `dev`，合并后立即清理对应 worktree 和短期分支。
 - 协作者在自己的 fork 开发，向主库 `dev` 提 PR。维护者可在主库开分支。禁止直推两个长期分支，禁止删除或强推 `dev` 和 `main`。
 - 发布后通过受审查的同步 PR 将 `main` 的合并历史带回 `dev`，仅此同步采用 Merge commit 保留祖先关系。禁止用强推同步。
 
@@ -66,7 +66,7 @@ cargo build --locked --workspace --release
 
 ## 审查与返修
 
-所有 PR（含草稿、纯文档、外部贡献和发布）一律执行 [CodeArts 独立审查](REVIEW.md)。Codex 在可信 WSL 中自动发起审查并返修，外部贡献由维护者组织审查。记录结论、误报反证和剩余风险，未完成时由维护者裁决。两个长期分支均强制 Rush Linux，CodeArts 状态仅供参考。禁止伪造结果。
+所有 PR（含草稿、纯文档、外部贡献和发布）一律执行 [CodeArts 独立审查](REVIEW.md)。当前执行或编排 Agent（如 Antigravity 或 Codex）在可信 WSL 中自动发起审查并返修，外部贡献由维护者组织审查。记录结论、误报反证和剩余风险，未完成时由维护者裁决。两个长期分支均强制 Rush Linux，CodeArts 状态仅供参考。禁止伪造结果。
 
 按分支规则选择目标，填写验证证据与风险。CI 覆盖两个长期分支的推送和 PR，并在发布 PR 中核对来源仓库和分支。团队 PR 每次推送都会触发 Codex 复审。外部贡献由维护者审阅。绿色构建不能证明 AI 已审完。
 

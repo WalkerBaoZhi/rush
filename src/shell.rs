@@ -21,6 +21,40 @@ pub struct Session {
 }
 
 impl Session {
+    // 以独立前台作业运行同一二进制，沿用终端交接和信号处理。任务不经 Shell 解析。
+    pub fn agent(&mut self, task: &[u8], mode: crate::agent::Mode) {
+        use crate::{agent::Mode, word::Word};
+        if !std::str::from_utf8(task).is_ok_and(|s| !s.trim().is_empty() && !s.contains('\0')) {
+            eprintln!("rush: @ 后需要非空的 UTF-8 任务");
+            self.status = 2;
+            return;
+        }
+        let permission = match mode {
+            Mode::Ask => "ask",
+            Mode::Auto => "auto",
+            Mode::Full => "full",
+        };
+        let command = SimpleCommand {
+            words: [
+                b"/proc/self/exe".as_slice(),
+                b"--permissions",
+                permission.as_bytes(),
+                b"-a",
+                task,
+            ]
+            .into_iter()
+            .map(Word::literal)
+            .collect(),
+            redirects: vec![],
+        };
+        self.jobs.cancelled = false;
+        if let Err(error) = self.pipeline(vec![command], false) {
+            eprintln!("rush: 启动 Agent 失败，{error}");
+            self.status = 1;
+        }
+        eprintln!();
+    }
+
     pub fn execute(&mut self, line: &[u8], interactive: bool) -> Outcome {
         self.jobs.refresh();
         let list = match parser::parse(line, interactive) {

@@ -669,6 +669,7 @@ dependencies = [
  "http",
  "nix",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "signal-hook-registry",

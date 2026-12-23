@@ -88,7 +88,11 @@ impl Snapshot {
             .resolve(
                 ResolveFlag::RESOLVE_BENEATH
                     | ResolveFlag::RESOLVE_NO_SYMLINKS
-                    | ResolveFlag::RESOLVE_NO_XDEV,
+                    | if ws.full {
+                        ResolveFlag::empty()
+                    } else {
+                        ResolveFlag::RESOLVE_NO_XDEV
+                    },
             );
         let parent = File::from(openat2(&ws.root, directory, how).map_err(|_| Error::Unavailable)?);
         let original = ws.open(path)?;
@@ -173,7 +177,10 @@ impl Editor<'_> {
     ) -> Result<String> {
         let path = edit.path;
         check(control)?;
-        if !permitted(path) || !self.ws.readable.contains(&path) || !self.writable.contains(&path) {
+        if !permitted(path)
+            || (!self.ws.full && !self.ws.readable.contains(&path))
+            || !self.writable.contains(&path)
+        {
             return Err(Error::Denied.into());
         }
         let snap = Snapshot::capture(self.ws, path)?;

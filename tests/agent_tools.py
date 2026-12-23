@@ -7,6 +7,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -33,7 +34,7 @@ def calls(*batch):
     return data + event({}, 'tool_calls') + DONE
 
 
-def serve(listener, step, responses, task, history):
+def serve(listener, step, responses, task, history, case):
     with listener.accept()[0] as conn, conn.makefile('rb') as stream:
         conn.settimeout(3)
         assert stream.readline() == b'POST /v1/chat/completions HTTP/1.1\r\n'
@@ -41,10 +42,17 @@ def serve(listener, step, responses, task, history):
         while (line := stream.readline()) != b'\r\n':
             name, value = line.split(b':', 1)
             headers[name.lower()] = value.strip()
-        assert headers[b'authorization'] == b'Bearer fixture-key'
         raw = stream.read(int(headers[b'content-length']))
         assert b'fixture-key' not in raw and b'not-final' not in raw
         body = json.loads(raw)
+        if body['model'] == 'independent':
+            assert case.startswith('review_') and 'tools' not in body and step == 3
+            assert b'authorization' not in headers and len(body['messages']) == 2
+            assert '/usr/bin/wc' in body['messages'][1]['content'] and task.encode() not in raw
+            verdict = {'review_allow': 'ALLOW', 'review_deny': 'DENY', 'review_unknown': 'unclear'}[case]
+            conn.sendall(HEADER + event(dict(content=verdict), 'stop') + DONE)
+            return False
+        assert headers[b'authorization'] == b'Bearer fixture-key'
         assert body['stream'] and body['model'] == 'fixture'
         assert {t['function']['name'] for t in body['tools']} == {
             'read_file', 'search_text', 'replace_text', 'run_command'}
@@ -63,6 +71,7 @@ def serve(listener, step, responses, task, history):
                 assert messages[offset] == dict(role='tool', tool_call_id=identifier, content=result)
                 offset += 1
         conn.sendall(HEADER + responses[step])
+        return True
 
 
 def run(case, root, listener, env):
@@ -80,6 +89,12 @@ def run(case, root, listener, env):
     responses = [calls(read, search), calls(edit), calls(count), answer]
     history = [[('r', '[[1,"helo"]]'), ('s', '[[1,"helo"]]')], [('e', 'replaced')], [('c', '6')]]
     requests, approvals, status = {
+        'review_allow': (4, 0, 0), 'review_deny': (3, 0, 1), 'review_unknown': (3, 0, 1),
+        'same_model': (0, 0, 1), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
+        'wrong_model': (1, 0, 1), 'wrong_workspace': (1, 0, 1), 'wrong_endpoint': (1, 0, 1),
+        'override': (4, 6, 0), 'full': (4, 1, 0), 'remembered': (4, 0, 0),
+        'untrusted_full': (4, 1, 0),
+        'deny_full': (0, 1, 1), 'full_no_tty': (0, 0, 1), 'invalid': (0, 0, 1),
         'ok': (4, 6, 0), 'late': (4, 6, 1), 'deny': (1, 1, 1), 'cancel': (1, 1, 130),
         'replay': (2, 2, 1), 'deny_write': (2, 3, 1), 'deny_command': (3, 5, 1),
         'no_tty': (1, 0, 1), 'early': (1, 0, 1), 'key': (1, 0, 1),
@@ -106,25 +121,28 @@ def run(case, root, listener, env):
     with tempfile.TemporaryFile() as output:
         pid, tty = pty.fork()
         if not pid:
-            if case == 'no_tty':
+            if case in ('no_tty', 'full_no_tty', 'remembered', 'auto'):
                 import fcntl
                 import termios
                 signal.signal(signal.SIGHUP, signal.SIG_IGN)
                 fcntl.ioctl(1, termios.TIOCNOTTY)
             os.chdir(root)
             os.dup2(output.fileno(), 1)
-            os.execve(RUSH, [RUSH, '-a', task], env)
+            flags = ['--permissions', 'ask'] if case == 'override' else []
+            os.execve(RUSH, [RUSH, *flags, '-a', task], env)
         try:
             start = time.monotonic()
             buf = b''
-            step = answered = 0
+            step = answered = reviewed = 0
             while True:
                 assert time.monotonic() - start < 6, (case, step, answered)
                 ready = select.select([tty, listener], [], [], .1)[0]
                 if listener in ready:
-                    assert step < requests, case
-                    serve(listener, step, responses, task, history)
-                    step += 1
+                    assert step < requests or case.startswith("review_"), case
+                    if serve(listener, step, responses, task, history, case):
+                        step += 1
+                    else:
+                        reviewed += 1
                 if tty not in ready:
                     continue
                 try:
@@ -147,12 +165,16 @@ def run(case, root, listener, env):
                     os.write(tty, b'\x03' if case == 'cancel' else reply)
             _, result = os.waitpid(pid, 0)
             pid = None
-            assert (step, answered, os.waitstatus_to_exitcode(result)) == (requests, approvals, status), case
+            assert reviewed == int(case.startswith("review_")), case
+            actual = (step, answered, os.waitstatus_to_exitcode(result))
+            assert actual == (requests, approvals, status), (case, actual)
+            if case == 'untrusted_full':
+                assert '同名确认文件不可信，本次确认不会持久化，下次仍会询问'.encode() in buf, case
             assert b'fixture-key' not in buf and b'not-final' not in buf
             output.seek(0)
-            assert output.read() == (b'verified' if case == 'ok' else b''), case
-            expected = {'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
-            assert file.read_bytes() == expected.get(case, before), case
+            assert output.read() == (b'verified' if status == 0 else b''), case
+            expected = {'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
+            assert file.read_bytes() == (b'hello\n' if status == 0 else expected.get(case, before)), case
             assert not select.select([listener], [], [], 0)[0]
         finally:
             if pid is not None:
@@ -174,3 +196,61 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
     for case in ('ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
                  'key', 'sensitive', 'partial', 'replay', 'duplicate', 'extra', 'escape', 'unlisted', 'executable', 'truncated'):
         run(case, root, sock, env)
+
+    config = root / 'rush/config.toml'
+    base = config.read_text()
+    endpoint = f'http://127.0.0.1:{sock.getsockname()[1]}/v1'
+    auto = f"""
+[permissions]
+mode="auto"
+[permissions.auto]
+workspace="{root}"
+endpoint="{endpoint}"
+model="fixture"
+allow=["read_file","search_text","replace_text"]
+commands=[["/usr/bin/wc","-c"]]
+send_results=["read_file","search_text","replace_text","run_command"]
+fallback="deny"
+"""
+    for case, rules in {
+        'auto': auto,
+        'override': auto,
+        'auto_local': re.sub(r'send_results=.*', 'send_results=[]', auto).replace('"deny"', '"ask"'),
+        'auto_deny': auto + 'deny=["send_results"]',
+        'wrong_endpoint': auto.replace('/v1', '/v2'),
+        'wrong_workspace': auto.replace(tmp, tmp + '/other'),
+        'wrong_model': auto.replace('"fixture"', '"other"'),
+        'invalid': auto.replace('"-c"', '"-c","other.txt"'),
+    }.items():
+        config.write_text(base + rules)
+        run(case, root, sock, env)
+    reviewer = re.sub(r'commands=.*', 'commands=[]', auto) + f"""
+[permissions.auto.reviewer]
+model="independent"
+endpoint="{endpoint}"
+actions=["run_command"]
+policy="Only byte counting"
+"""
+    config.write_text(base + reviewer)
+    for case in ('review_allow', 'review_deny', 'review_unknown'):
+        run(case, root, sock, env)
+    config.write_text(base + reviewer.replace('independent', 'fixture'))
+    run('same_model', root, sock, env)
+    full = base + '[permissions]\nmode="full"\n'
+    config.write_text(full)
+    for case in ('full_no_tty', 'deny_full', 'full', 'remembered'):
+        run(case, root, sock, env)
+    previous = set(config.parent.glob('.full-*'))
+    config.write_text(full + '# new snapshot\n')
+    run('full_no_tty', root, sock, env)
+    run('full', root, sock, env)
+    marker, = set(config.parent.glob('.full-*')) - previous
+    marker.write_bytes(b'untrusted marker\n')
+    marker.chmod(0o644)
+    inode = marker.lstat().st_ino
+    for _ in range(2):
+        run('untrusted_full', root, sock, env)
+        metadata = marker.lstat()
+        assert metadata.st_ino == inode
+        assert stat.S_IMODE(metadata.st_mode) == 0o644
+        assert marker.read_bytes() == b'untrusted marker\n'

@@ -16,6 +16,7 @@ const MAX_BYTES: u64 = 65536;
 
 // 快照含密钥，不派生 Debug 或序列化。
 pub(super) struct Config {
+    pub(super) permissions: super::permissions::Permissions,
     pub(super) model: String,
     pub(super) base_url: Uri,
     pub(super) api_key: Option<String>,
@@ -24,11 +25,26 @@ pub(super) struct Config {
 pub(super) fn load() -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
         .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
-    let text = read(&path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
-    parse(&text, |name| env::var(name).ok()).map_err(|error| format!("{path:?} 中{error}"))
+    let (text, meta) = read(&path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
+    let mut cfg =
+        parse(&text, |name| env::var(name).ok()).map_err(|error| format!("{path:?} 中{error}"))?;
+    if cfg.permissions.mode == super::Mode::Full {
+        let snapshot = format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            text
+        );
+        let hash = ring::digest::digest(&ring::digest::SHA256, snapshot.as_bytes());
+        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        cfg.permissions.consent = Some(path.with_file_name(format!(".full-{name}")));
+    }
+    Ok(cfg)
 }
 
-fn read(path: &Path) -> io::Result<String> {
+fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("配置路径无效"))?;
@@ -86,7 +102,9 @@ fn read(path: &Path) -> io::Result<String> {
     if data.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("配置文件过大，请限制在 64 KiB 内"));
     }
-    String::from_utf8(data).map_err(|_| io::Error::other("请使用 UTF-8 编码"))
+    String::from_utf8(data)
+        .map(|s| (s, meta))
+        .map_err(|_| io::Error::other("请使用 UTF-8 编码"))
 }
 
 fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, &'static str> {
@@ -96,10 +114,10 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
     if table.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "provider" | "model" | "base_url" | "api_key_env"
+            "provider" | "model" | "base_url" | "api_key_env" | "permissions"
         )
     }) {
-        return Err("仅允许 provider、model、base_url、api_key_env，请勿写入明文密钥");
+        return Err("仅允许 provider、model、base_url、api_key_env、permissions，请勿写入明文密钥");
     }
     let field = |name: &str| table.get(name).and_then(toml::Value::as_str);
     if field("provider") != Some("openai-chat") {
@@ -111,6 +129,11 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
     let (base_url, local) = field("base_url")
         .and_then(endpoint)
         .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")?;
+    let permissions = super::permissions::Permissions::parse(
+        table.get("permissions"),
+        field("base_url").ok_or("缺少端点")?,
+        model,
+    )?;
     let api_key = match field("api_key_env") {
         None if local && !table.contains_key("api_key_env") => None,
         Some(name) if valid_name(name) => {
@@ -122,13 +145,14 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
         _ => return Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
     };
     Ok(Config {
+        permissions,
         model: model.to_owned(),
         base_url,
         api_key,
     })
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -136,7 +160,7 @@ fn valid_name(name: &str) -> bool {
         && bytes.all(|c| c == b'_' || c.is_ascii_alphanumeric())
 }
 
-fn endpoint(text: &str) -> Option<(Uri, bool)> {
+pub(super) fn endpoint(text: &str) -> Option<(Uri, bool)> {
     if text.contains(['?', '#', '\\']) {
         return None;
     }

@@ -1,4 +1,6 @@
 """Run under the isolated HOME and PATH from tests/shell.rs."""
+import json
+import socket
 import os
 import pty
 import select
@@ -171,3 +173,61 @@ with shell() as run:
     run(b"probe 'single\\\n", b'\r\n> ')
     assert b'result:single\\\r\nquoted\r\n' in run(b"quoted'\n")
     assert b'result:pair\\\r\n' in run(b'probe pair\\\\\n')
+
+# 行首 @ 仅在主提示符生效。切换、删除、取消和下一行都不能遗留权限。
+with shell() as run:
+    assert b'SHELL MODE' in run()
+    assert b'AUTO MODE' not in run(b'probe a@b\n')
+    assert b'result:@next' in run(b"probe \\\n@next\n")
+    assert b'result:ok' in run(b'@probe ok\x01\x04\n')
+    assert b'result:ok' in run(b'\x1b[Zprobe ok\n')
+    modes = run(b'@\x1b[Z\x1b[Z\x1b[Z\n')
+    for label in (b'AUTO MODE', b'ASK MODE', b'FULL MODE', b'AUTO MODE', b'SHELL MODE'):
+        assert label in modes, modes
+        modes = modes.split(label, 1)[1]
+    assert b'result:2' in run(b'probe $?\n')
+    run(b"@\xff\n")
+    assert b"result:2" in run(b"probe $?\n")
+
+# 模型只收到去掉 @ 的任务原文。前台作业结束后恢复提示符和退出状态。
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1', 0))
+    sock.listen()
+    sock.settimeout(3)
+    (config.parent / 'config.toml').write_text(
+        f'provider="openai-chat"\nmodel="fixture"\nbase_url="http://127.0.0.1:{sock.getsockname()[1]}/v1"\n')
+    with shell() as run:
+        run()
+        task = "请原样解释 $HOME | probe 'hello"
+        for keys, mode in [(b'', b'auto'), (b'\x1b[Z', b'ask')]:
+            os.write(run.fd, b'@' + task.encode() + keys + b'\n')
+            with sock.accept()[0] as conn, conn.makefile('rb') as stream:
+                conn.settimeout(2)
+                assert stream.readline().startswith(b'POST /v1/chat/completions ')
+                headers = dict(line.lower().split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
+                body = json.loads(stream.read(int(headers[b'content-length'])))
+                assert body['messages'] == [dict(role='user', content=task)]
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n'
+                             b'data: {"choices":[{"index":0,"delta":{"content":"agent_ok"},"finish_reason":"stop"}]}\n\n'
+                             b'data: [DONE]\n\n')
+            data = run()
+            assert b'agent_ok' in data and b'SHELL MODE' in data and mode in data, data
+            assert b'result:0' in run(b'probe $?\n')
+        assert b'agent_ok' not in run(b'\x1b[A\n')
+        os.write(run.fd, b'@stop\x1b[Z\x1b[Z\n')
+        data = b''
+        until = time.monotonic() + 3
+        while b'yes 0 ' not in data:
+            assert select.select([run.fd], [], [], max(0, until-time.monotonic()))[0], data
+            data += os.read(run.fd, 4096)
+        assert b'FULL MODE' in data
+        assert b'SHELL MODE' in run(b'\n')
+        assert b'result:1' in run(b'probe $?\n')
+        os.write(run.fd, b'@cancel\n')
+        with sock.accept()[0] as conn:
+            conn.settimeout(2)
+            assert conn.recv(1024).startswith(b'POST ')
+            assert b'SHELL MODE' in run(b'\x03')
+        assert b'result:130' in run(b'probe $?\n')
+        assert task not in history.read_text()
+        assert not select.select([sock], [], [], 0)[0]

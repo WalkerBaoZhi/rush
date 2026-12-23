@@ -25,12 +25,13 @@ const HELP: &str = "用法:
   rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
   rush -c COMMAND       执行一行 Shell 命令
   rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
+  rush --permissions ask|auto|full -a TASK  单次选择待我审批、自动审批或完全权限
   rush -h, --help       显示帮助
 
 例如 rush -a '解释管道'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
 （默认 ~/.config/rush/config.toml）。任务会发送给配置端点，勿填写密钥。
 例如 rush -a '阅读 ./test.in'。在可信工作目录中点名文件，可读取、搜索、替换和用 /usr/bin/wc -c 统计。
-修改、执行和每项结果外发须在前台终端逐次确认，按回车拒绝。工具失败或拒绝返回 1。
+默认 ask 逐次确认，auto 依用户配置，full 允许跨目录、任意程序和联网，谨慎启用。工具失败或拒绝返回 1。
 模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。等待管道、流式套接字或终端输出也计入总时限。
 运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
@@ -43,6 +44,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
+交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
 配置: $XDG_CONFIG_HOME/rush/config（默认 ~/.config/rush/config）。
 用法或语法错误返回 2，无法执行返回 126，找不到程序返回 127。";
@@ -58,7 +60,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> io::Result<u8> {
+fn run(
+    args: &[OsString],
+    start_agent: impl FnOnce(&str, Option<agent::Mode>) -> io::Result<u8>,
+) -> io::Result<u8> {
     Ok(match args {
         [] => return read_commands(),
         [flag] if flag == "-h" || flag == "--help" => {
@@ -71,12 +76,21 @@ fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> i
             session.status
         }
         [flag, program, rest @ ..] if flag == "--" => executor::external(program, rest),
+        [opt, mode, flag, task] if opt == "--permissions" && flag == "-a" => {
+            if let Some(mode) = mode.to_str().and_then(agent::Mode::parse)
+                && let Some(text) = task.to_str().filter(|s| !s.trim().is_empty())
+            {
+                return start_agent(text, Some(mode));
+            }
+            eprintln!("rush: 用法 rush --permissions ask|auto|full -a TASK");
+            2
+        }
         [flag, rest @ ..] if flag == "-a" => {
             if let [task] = rest
                 && let Some(text) = task.to_str()
                 && !text.trim().is_empty()
             {
-                return start_agent(text);
+                return start_agent(text, None);
             }
             writeln!(
                 io::stderr(),
@@ -155,10 +169,21 @@ fn read_commands() -> io::Result<u8> {
                 if line.last() == Some(&b'\n') {
                     line.pop();
                 }
-                editor::Input::Line(line)
+                if interactive
+                    && continuation == Continuation::Complete
+                    && let Some(task) = line.strip_prefix(b"@")
+                {
+                    editor::Input::Agent(task.to_vec(), agent::Mode::Auto)
+                } else {
+                    editor::Input::Line(line)
+                }
             }
         };
         match input {
+            editor::Input::Agent(task, mode) => {
+                session.agent(&task, mode);
+                continue;
+            }
             editor::Input::Cancel => {
                 pending.clear();
                 continuation = Continuation::Complete;

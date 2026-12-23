@@ -1,4 +1,6 @@
 //! 仅由显式 -a 入口调用。模型事件不能回到 Shell 解析器。
+mod permissions;
+pub(crate) use permissions::Mode;
 mod chat;
 mod config;
 mod output;
@@ -77,18 +79,22 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-pub fn start(task: &str) -> io::Result<u8> {
-    let config = match config::load() {
+pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
+    let mut config = match config::load() {
         Ok(config) => config,
         Err(error) => {
             writeln!(io::stderr(), "rush: 模型不可用，{error}")?;
             return Ok(1);
         }
     };
+    if let Some(mode) = mode {
+        config.permissions.mode = mode;
+        config.permissions.consent = None;
+    }
     run_task(task, config, &chat::LIMITS)
 }
 
-fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Result<u8> {
+fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io::Result<u8> {
     let deadline = Instant::now() + limits.total;
     let runtime = runtime()?;
     // Tokio 只在轮询运行时时派发信号。同步审批、文件复核和子进程等待也需要立即看到 Ctrl+C。
@@ -101,6 +107,8 @@ fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Re
         })?
     };
     let result = (|| {
+        let permissions = std::mem::take(&mut config.permissions);
+        let model = config.model.clone();
         let Ok(mut provider) =
             chat::Chat::new(&runtime, config, reqwest::Client::builder(), limits)
         else {
@@ -115,8 +123,11 @@ fn run_task(task: &str, config: config::Config, limits: &chat::Limits) -> io::Re
         if provider.contains_key(task) {
             return Ok(End::ToolRejected);
         }
-        if let Some(scope) = files::Scope::new(task) {
-            return match files::run(task, scope, &mut provider, &control) {
+        if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
+            return Ok(end);
+        }
+        if let Some(scope) = files::Scope::for_task(task, permissions.mode) {
+            return match files::run(task, scope, &mut provider, &control, permissions) {
                 Ok(text) => match write_text(&mut stdout, &text) {
                     Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
                     Err(e) => Ok(failure(&control, e)),

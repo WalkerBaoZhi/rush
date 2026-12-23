@@ -79,7 +79,7 @@ fn only_explicit_valid_tasks_open_a_stream() {
         (&["-a", task], 0, 1),
     ] {
         let argv: Vec<_> = args.iter().map(OsString::from).collect();
-        let result = crate::run(&argv, |text| {
+        let result = crate::run(&argv, |text, _| {
             starts += 1;
             Ok(execute(text, &mut fake, &control(), &mut output)?.report(Ok(&mut errors)))
         });
@@ -239,6 +239,7 @@ fn untrusted_text_cannot_send_terminal_commands() {
 
 fn loopback(url: &str) -> config::Config {
     config::Config {
+        permissions: Default::default(),
         model: "fixture".into(),
         base_url: url.parse().unwrap(),
         api_key: None,

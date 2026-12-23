@@ -16,6 +16,12 @@ enum Part {
 }
 
 impl Word {
+    pub fn literal(bytes: &[u8]) -> Self {
+        Self {
+            parts: vec![Part::Literal(bytes.to_vec())],
+        }
+    }
+
     pub fn bare(&self) -> Option<&[u8]> {
         match self.parts.as_slice() {
             [Part::Bare(text)] => Some(text),

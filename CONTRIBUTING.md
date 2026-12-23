@@ -66,7 +66,7 @@ cargo build --locked --workspace --release
 
 ## 审查与返修
 
-所有 PR（含草稿、纯文档、外部贡献和发布）一律执行 [CodeArts 独立审查](REVIEW.md)。Codex 在可信 WSL 中自动发起审查并返修，外部贡献由维护者组织审查。记录结论、误报反证和剩余风险，未完成时由维护者裁决。两个长期分支均强制 Rush Linux，CodeArts 状态仅供参考。禁止伪造结果。
+所有 PR（含草稿、纯文档、外部贡献和发布）一律执行 [CodeArts 独立审查](REVIEW.md)。当前执行或编排 Agent（如 Antigravity 或 Codex）在可信 WSL 中自动发起审查并返修，外部贡献由维护者组织审查。记录结论、误报反证和剩余风险，未完成时由维护者裁决。两个长期分支均强制 Rush Linux，CodeArts 状态仅供参考。禁止伪造结果。
 
 按分支规则选择目标，填写验证证据与风险。CI 覆盖两个长期分支的推送和 PR，并在发布 PR 中核对来源仓库和分支。团队 PR 每次推送都会触发 Codex 复审。外部贡献由维护者审阅。绿色构建不能证明 AI 已审完。
 

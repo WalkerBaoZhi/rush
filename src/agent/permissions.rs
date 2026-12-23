@@ -178,12 +178,24 @@ impl Permissions {
         }
         if let Some(path) = &self.consent {
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
+            if let Err(error) = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o600)
                 .open(path)
-                .map_err(|_| End::Failed)?;
+            {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(End::Failed);
+                }
+                if !trusted(path)
+                    && let Ok(mut err) = output::stderr()
+                {
+                    let _ = writeln!(
+                        err,
+                        "rush: 警告：同名确认文件不可信，本次确认不会持久化，下次仍会询问。"
+                    );
+                }
+            }
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -92,6 +93,7 @@ def run(case, root, listener, env):
         'same_model': (0, 0, 1), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
         'wrong_model': (1, 0, 1), 'wrong_workspace': (1, 0, 1), 'wrong_endpoint': (1, 0, 1),
         'override': (4, 6, 0), 'full': (4, 1, 0), 'remembered': (4, 0, 0),
+        'untrusted_full': (4, 1, 0),
         'deny_full': (0, 1, 1), 'full_no_tty': (0, 0, 1), 'invalid': (0, 0, 1),
         'ok': (4, 6, 0), 'late': (4, 6, 1), 'deny': (1, 1, 1), 'cancel': (1, 1, 130),
         'replay': (2, 2, 1), 'deny_write': (2, 3, 1), 'deny_command': (3, 5, 1),
@@ -164,7 +166,10 @@ def run(case, root, listener, env):
             _, result = os.waitpid(pid, 0)
             pid = None
             assert reviewed == int(case.startswith("review_")), case
-            assert (step, answered, os.waitstatus_to_exitcode(result)) == (requests, approvals, status), case
+            actual = (step, answered, os.waitstatus_to_exitcode(result))
+            assert actual == (requests, approvals, status), (case, actual)
+            if case == 'untrusted_full':
+                assert '同名确认文件不可信，本次确认不会持久化，下次仍会询问'.encode() in buf, case
             assert b'fixture-key' not in buf and b'not-final' not in buf
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
@@ -235,5 +240,17 @@ policy="Only byte counting"
     config.write_text(full)
     for case in ('full_no_tty', 'deny_full', 'full', 'remembered'):
         run(case, root, sock, env)
+    previous = set(config.parent.glob('.full-*'))
     config.write_text(full + '# new snapshot\n')
     run('full_no_tty', root, sock, env)
+    run('full', root, sock, env)
+    marker, = set(config.parent.glob('.full-*')) - previous
+    marker.write_bytes(b'untrusted marker\n')
+    marker.chmod(0o644)
+    inode = marker.lstat().st_ino
+    for _ in range(2):
+        run('untrusted_full', root, sock, env)
+        metadata = marker.lstat()
+        assert metadata.st_ino == inode
+        assert stat.S_IMODE(metadata.st_mode) == 0o644
+        assert marker.read_bytes() == b'untrusted marker\n'

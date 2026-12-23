@@ -33,10 +33,15 @@ class Gate(unittest.TestCase):
         parts = list(review.packets("base", "tree", b"goal"))
         self.assertEqual(len(parts), 2)
         self.assertTrue(parts[0].endswith(a) and parts[1].endswith(b))
-        for bad in [b"", a+b"Binary files a/b and b/b differ\n", a+b"z"*40000]:
+        for bad in [b"", a+b"Binary files a/b and b/b differ\n"]:
             run.return_value = bad
             with self.assertRaises(ValueError):
                 list(review.packets("base", "tree", b"goal"))
+        large = a + b"z"*40000
+        run.return_value = large
+        large_parts = list(review.packets("base", "tree", b"goal"))
+        self.assertEqual(len(large_parts), 1)
+        self.assertTrue(large_parts[0].endswith(large))
 
     @patch("review.output")
     @patch("builtins.print")

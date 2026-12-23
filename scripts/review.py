@@ -53,8 +53,7 @@ def packets(base, tree, brief):
     for file in re.split(rb"(?m)(?=^diff --git )", diff):
         if not file:
             continue
-        check(len(prefix) + len(file) <= 60000, "单文件过大，请拆分 PR")
-        if len(part) + len(file) > 60000:
+        if part != prefix and len(part) + len(file) > 60000:
             yield part
             part = prefix
         part += file

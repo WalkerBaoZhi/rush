@@ -28,7 +28,7 @@ GitHub 规则集在仓库设置中独立管理。两个长期分支只要求 Rus
 
 采用“编排 Agent（Antigravity）→ 实现 Agent（Codex）→ 只读审查（CodeArts）”闭环时，按以下边界执行：
 
-1. **Antigravity（总指挥）**：拆解计划、创建或切换短期分支、通过 `codex exec -s workspace-write -C <工作区>` 派发实现任务、暂存差异、调用 `scripts/review.py` 触发 CodeArts 审查，并在最终核对差异后提交、推送及更新 PR。
+1. **Antigravity（总指挥）**：拆解计划、先与用户对齐需求并打磨出无猜测、无废话、无歧义的任务书（目标、改动范围、边界条件、接口契约、验收标准与不改项）；**仅在用户明确说“下派”后**才创建/切换短期分支并通过 `codex exec -s workspace-write -C <工作区>` 派发实现任务。完成后暂存差异、调用 `scripts/review.py` 触发 CodeArts 审查，最终核对差异后提交、推送及更新 PR。
 2. **Codex（实现与自测）**：只负责修改代码、补齐能区分新旧行为的回归测试并运行本地 `cargo fmt` / `clippy` / `test`，不做 Git 提交或推送。
 3. **CodeArts 审查与返修**：用户在对话中启动多 Agent 任务即视为授权本次任务脱敏分片外发给 CodeArts（最多 3 轮），自动执行预览后的 `--send`；若遇疑似凭据、超限、二进制或缺少上下文，必须立即停止。发现问题（退出码 1）时，Antigravity 先读取 jsonl 报告并初筛，再将待核实条目发回 Codex 复现修复（真缺陷先补失败测试再修，误报附反证），最多三轮。
 

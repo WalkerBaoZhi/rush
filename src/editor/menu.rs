@@ -167,8 +167,8 @@ pub(crate) fn select(
         }
         let next = dimensions();
         if next != size {
+            clear(out, height)?;
             size = next;
-            clear(out, height.min(size.1))?;
             height = list.draw(out, title, items, color, size)?;
         }
         match poll(&mut [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)], 80u16) {

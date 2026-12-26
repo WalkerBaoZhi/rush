@@ -334,11 +334,17 @@ with socket.socket() as sock:
         data = run(b'@@status\n')
         assert b'CONFIG MODE' in data and b'\x1b[35m' not in data
         assert b'sk-hidden-value' not in data and b'127.0.0.1' not in data
+        fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
         data = run(b'@@\n', b'Esc')
         assert b'CONFIG MODE' in data and b'> @@help' in data and not re.search(rb'\x1b\[[0-9;]*m', data)
+        old_height = data[data.rindex(b'CONFIG MODE'):].count(b'\n') + 1
+        assert old_height > 4
         fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 4, 20, 0, 0))
         os.kill(run.pid, signal.SIGWINCH)
         data = run(prompt=b'Esc')
+        cleanup = data[:data.index(b'CONFIG MODE')]
+        assert cleanup.count(b'\x1b[2K') == old_height, (old_height, cleanup)
+        assert cleanup.count(b'\x1b[A') == old_height - 1, cleanup
         assert b'> @@help' in data and b'@@models' not in data
         data = run(b'\x1b[F', b'Esc')
         assert b'> @@models --refres' in data and b'--refresh' not in data

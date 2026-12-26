@@ -248,35 +248,8 @@ impl Switch {
 
     fn grants(&self, remember: bool) -> Result<Table, &'static str> {
         let mut table = self.before.draft.clone();
-        let (default, _) = select(&table)?;
         let (cfg, _) = effective(table.clone(), Some(&self.candidate))?;
-        let record = |c: &Config| {
-            let name = &c.permissions.instance;
-            let provider = table
-                .get("providers")
-                .and_then(|v| v.get(name))
-                .and_then(Value::as_table)
-                .ok_or(INVALID)?;
-            binding(name, provider, &c.model, table.get("permissions"))
-        };
-        let mut records = Table::new();
-        if let Some(existing) = &default.permissions.trust {
-            for (k, v) in existing {
-                records.insert(k.clone(), v.clone().into());
-            }
-        } else if default.permissions.bound {
-            let (k, v) = record(&default)?;
-            records.insert(k, v.into());
-        }
-        if remember {
-            let (k, v) = record(&cfg)?;
-            records.insert(k, v.into());
-        }
-        table
-            .get_mut("permissions")
-            .and_then(Value::as_table_mut)
-            .ok_or(INVALID)?
-            .insert("trust".into(), records.into());
+        grants(&mut table, remember.then_some(&cfg))?;
         Ok(table)
     }
     // 父子进程分别重建预期配置。旧单目标授权只留给原目标。
@@ -313,61 +286,9 @@ impl Switch {
         }
         let (cfg, source) = effective(self.before.draft.clone(), Some(&self.candidate))?;
         let mut remember = false;
-        let r = &cfg.permissions.auto;
+
         if self.candidate.target.is_some() && cfg.permissions.needs_review() {
-            let name = &cfg.permissions.instance;
-            let provider = self
-                .before
-                .draft
-                .get("providers")
-                .and_then(|v| v.get(name))
-                .and_then(Value::as_table)
-                .ok_or(INVALID)?;
-            let endpoint = provider
-                .get("base_url")
-                .and_then(Value::as_str)
-                .ok_or(INVALID)?;
-            let (id, _) = binding(
-                name,
-                provider,
-                &cfg.model,
-                self.before.draft.get("permissions"),
-            )?;
-            let reviewer = r.reviewer.as_ref().map_or_else(
-                || "无".into(),
-                |v| {
-                    format!(
-                        "端点 {} 模型 {} 动作 {} 策略 {}",
-                        preview_field(&v.endpoint),
-                        preview_field(&v.model),
-                        preview_field(&v.actions),
-                        preview_field(&v.policy)
-                    )
-                },
-            );
-            let preview = format!(
-                "提供商 {name} 端点 {} 模型 {} 认证 {} 目标摘要 {:.16}\n工作区 {} 本地读写 {} 命令 {} 结果外发 {} 拒绝 {} 回退 {} 独立审查 {reviewer}",
-                preview_field(endpoint),
-                preview_field(&cfg.model),
-                source.label(),
-                id,
-                preview_field(&r.workspace),
-                preview_field(&r.allow),
-                preview_field(&r.commands),
-                preview_field(&r.send_results),
-                preview_field(&r.deny),
-                if r.fallback == crate::agent::permissions::Fallback::Ask {
-                    "ask"
-                } else {
-                    "deny"
-                }
-            );
-            let ctl = Control {
-                cancelled: &|| false,
-                now: &Instant::now,
-                deadline: Some(Instant::now() + Duration::from_secs(60)),
-            };
-            match approval::challenge(&ctl, 0, &preview, true) {
+            match ask(&self.before.draft, &cfg, &source)? {
                 Some(approval::Answer::Yes) => remember = true,
                 Some(approval::Answer::Ask) => candidate.ask = true,
                 _ => return Err("已取消切换"),
@@ -422,6 +343,94 @@ impl Switch {
         }
         Ok(v.target.is_some().then_some(v))
     }
+}
+
+// 在改变实例之前将旧绑定显式化。记住新目标时仅追加对应规则摘要。
+pub(super) fn grants(table: &mut Table, remember: Option<&Config>) -> Result<(), &'static str> {
+    let (default, _) = select(table)?;
+
+    let record = |c: &Config| {
+        let name = &c.permissions.instance;
+        let provider = table
+            .get("providers")
+            .and_then(|v| v.get(name))
+            .and_then(Value::as_table)
+            .ok_or(INVALID)?;
+        binding(name, provider, &c.model, table.get("permissions"))
+    };
+    let mut records = Table::new();
+    if let Some(existing) = &default.permissions.trust {
+        for (k, v) in existing {
+            records.insert(k.clone(), v.clone().into());
+        }
+    } else if default.permissions.bound {
+        let (k, v) = record(&default)?;
+        records.insert(k, v.into());
+    }
+    if let Some(cfg) = remember {
+        let (k, v) = record(cfg)?;
+        records.insert(k, v.into());
+    }
+    table
+        .get_mut("permissions")
+        .and_then(Value::as_table_mut)
+        .ok_or(INVALID)?
+        .insert("trust".into(), records.into());
+    Ok(())
+}
+
+pub(super) fn ask(
+    table: &Table,
+    cfg: &Config,
+    source: &Source,
+) -> Result<Option<approval::Answer>, &'static str> {
+    let r = &cfg.permissions.auto;
+    let name = &cfg.permissions.instance;
+    let provider = table
+        .get("providers")
+        .and_then(|v| v.get(name))
+        .and_then(Value::as_table)
+        .ok_or(INVALID)?;
+    let endpoint = provider
+        .get("base_url")
+        .and_then(Value::as_str)
+        .ok_or(INVALID)?;
+    let (id, _) = binding(name, provider, &cfg.model, table.get("permissions"))?;
+    let reviewer = r.reviewer.as_ref().map_or_else(
+        || "无".into(),
+        |v| {
+            format!(
+                "端点 {} 模型 {} 动作 {} 策略 {}",
+                preview_field(&v.endpoint),
+                preview_field(&v.model),
+                preview_field(&v.actions),
+                preview_field(&v.policy)
+            )
+        },
+    );
+    let preview = format!(
+        "提供商 {name} 端点 {} 模型 {} 认证 {} 目标摘要 {:.16}\n工作区 {} 本地读写 {} 命令 {} 结果外发 {} 拒绝 {} 回退 {} 独立审查 {reviewer}",
+        preview_field(endpoint),
+        preview_field(&cfg.model),
+        source.label(),
+        id,
+        preview_field(&r.workspace),
+        preview_field(&r.allow),
+        preview_field(&r.commands),
+        preview_field(&r.send_results),
+        preview_field(&r.deny),
+        if r.fallback == crate::agent::permissions::Fallback::Ask {
+            "ask"
+        } else {
+            "deny"
+        }
+    );
+    let ctl = Control {
+        cancelled: &|| false,
+        now: &Instant::now,
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    };
+    Ok(approval::challenge(&ctl, 0, &preview, true))
 }
 
 #[cfg(test)]

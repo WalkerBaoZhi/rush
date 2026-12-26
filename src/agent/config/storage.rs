@@ -1,9 +1,9 @@
-//! 只保存已存在的用户配置。快照不持锁，不解析任何环境变量引用。
+//! 配置保存事务。快照不持锁，不解析任何环境变量引用。
 use super::{MAX_BYTES, directory, document, read, read_at, select};
 use crate::paths::location;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
 use nix::sys::stat::{Mode, fchmod, fstatat};
-use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
@@ -14,10 +14,10 @@ pub(crate) mod managed;
 pub(super) use managed::read_value;
 
 pub(crate) struct Snapshot {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     original: String,
-    metadata: Metadata,
-    legacy: bool,
+    metadata: Option<Metadata>,
+    pub(super) legacy: bool,
     pub(crate) draft: Table,
 }
 
@@ -30,13 +30,35 @@ impl Snapshot {
         Self::open(location("XDG_CONFIG_HOME", ".config", "config.toml").ok_or("配置目录不可用")?)
     }
 
+    pub(super) fn begin() -> Result<Self, &'static str> {
+        let path = location("XDG_CONFIG_HOME", ".config", "config.toml").ok_or(INVALID)?;
+        match directory(&path) {
+            Ok(dir) => match fstatat(&dir, "config.toml", AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Err(nix::errno::Errno::ENOENT) => {}
+                _ => return Self::open(path),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("配置目录不安全或不可访问"),
+        }
+        let draft = Table::from_iter([
+            ("version".into(), 2.into()),
+            ("providers".into(), Table::new().into()),
+        ]);
+        Ok(Self {
+            path,
+            original: String::new(),
+            metadata: None,
+            legacy: false,
+            draft,
+        })
+    }
     fn open(path: PathBuf) -> Result<Self, &'static str> {
         let (original, metadata) = read(&path).map_err(|_| "无法安全读取配置")?;
         let (draft, legacy) = Self::normalize(&original)?;
         Ok(Self {
             path,
             original,
-            metadata,
+            metadata: Some(metadata),
             legacy,
             draft,
         })
@@ -104,7 +126,10 @@ impl Snapshot {
     }
 
     pub(super) fn stamp(&self) -> String {
-        super::selection::stamp(&self.original, &self.metadata)
+        self.metadata
+            .as_ref()
+            .map(|m| super::selection::stamp(&self.original, m))
+            .unwrap_or_default()
     }
     pub(crate) fn save(&self) -> Result<(), &'static str> {
         self.persist(|file, data| file.write_all(data))
@@ -131,30 +156,47 @@ impl Snapshot {
         write(&mut temp.file, data.as_bytes())
             .and_then(|_| temp.file.sync_all())
             .map_err(|_| FAILED)?;
-        if self.legacy {
+        let backup = if self.legacy {
             let mut backup = Temporary::create(dir).map_err(|_| FAILED)?;
             backup
                 .file
                 .write_all(self.original.as_bytes())
                 .and_then(|_| backup.file.sync_all())
                 .map_err(|_| FAILED)?;
-            // linkat 原子发布完整备份，已有同名文件（包括链接）绝不替换。
+            // 与首次建档一样禁止覆盖。提交前仍由 Temporary 负责撤销备份。
             backup.verify()?;
             let name = format!("config.toml.v1{}.bak", backup.name);
-            linkat(
+            nix::fcntl::renameat2(
                 dir,
                 backup.name.as_str(),
                 dir,
                 name.as_str(),
-                AtFlags::empty(),
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
             )
             .map_err(|_| FAILED)?;
-            drop(backup);
+            backup.name = name;
             dir.sync_all().map_err(|_| FAILED)?;
-        }
+            Some(backup)
+        } else {
+            None
+        };
         temp.verify()?;
         self.verify(dir)?;
-        renameat(dir, temp.name.as_str(), dir, "config.toml").map_err(|_| FAILED)?;
+        if self.metadata.is_some() {
+            renameat(dir, temp.name.as_str(), dir, "config.toml").map_err(|_| FAILED)?;
+        } else {
+            nix::fcntl::renameat2(
+                dir,
+                temp.name.as_str(),
+                dir,
+                "config.toml",
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            )
+            .map_err(|_| CONFLICT)?;
+        }
+        if let Some(mut backup) = backup {
+            backup.published = true;
+        }
         temp.published = true;
         *published = true;
         // rename 是提交点，此后的故障不能报告为原文件仍在。
@@ -170,6 +212,12 @@ impl Snapshot {
         if (current.dev(), current.ino()) != (locked.dev(), locked.ino()) {
             return Err(CONFLICT);
         }
+        let Some(original) = &self.metadata else {
+            return match fstatat(dir, "config.toml", AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Err(nix::errno::Errno::ENOENT) => Ok(()),
+                _ => Err(CONFLICT),
+            };
+        };
         let (text, meta) = read_at(dir).map_err(|_| CONFLICT)?;
         let stamp = |m: &Metadata| {
             (
@@ -181,7 +229,7 @@ impl Snapshot {
                 m.ctime_nsec(),
             )
         };
-        if stamp(&meta) != stamp(&self.metadata) || text != self.original {
+        if stamp(&meta) != stamp(original) || text != self.original {
             return Err(CONFLICT);
         }
         Ok(())

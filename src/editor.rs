@@ -13,18 +13,16 @@ use std::path::Path;
 use std::{env, fs, io};
 use unicode_width::UnicodeWidthChar;
 
-pub(crate) mod menu;
-// D4/D6 接入前仅由隔离测试调用。
-#[allow(dead_code)]
 pub(crate) mod hidden;
+pub(crate) mod menu;
 
-struct Editing {
+pub(crate) struct Editing {
     saved: Option<Termios>,
     action: SetArg,
 }
 
 impl Editing {
-    fn begin() -> io::Result<Self> {
+    pub(crate) fn begin() -> io::Result<Self> {
         let saved = termios::tcgetattr(io::stdin())?;
         let mut mode = saved.clone();
         // 保留 ISIG，让控制终端继续发送 Ctrl+C。执行前恢复原属性。
@@ -33,6 +31,13 @@ impl Editing {
         mode.control_chars[C::VMIN as usize] = 1;
         mode.control_chars[C::VTIME as usize] = 0;
         Self::apply(saved, &mode, SetArg::TCSANOW)
+    }
+
+    pub(crate) fn question() -> io::Result<Self> {
+        let mut editing = Self::begin()?;
+        editing.action = SetArg::TCSAFLUSH;
+        termios::tcflush(io::stdin(), termios::FlushArg::TCIFLUSH)?;
+        Ok(editing)
     }
 
     fn apply(saved: Termios, mode: &Termios, action: SetArg) -> io::Result<Self> {
@@ -44,7 +49,7 @@ impl Editing {
         Ok(guard)
     }
 
-    fn finish(&mut self) -> io::Result<()> {
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
         if let Some(saved) = &self.saved {
             loop {
                 match termios::tcsetattr(io::stdin(), self.action, saved) {

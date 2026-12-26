@@ -11,10 +11,10 @@ use toml::Table;
 
 pub(super) const LIMIT: usize = 1024;
 pub(super) const BAD: &str = "凭据不可用或格式无效";
-pub(super) const CHOOSE: &str =
-    "系统密钥环不可用，请显式选择环境变量、独立 0600 文件或会话临时凭据";
+pub(super) const CHOOSE: &str = "系统密钥环不可用（缺少桌面会话或内核不允许访问），请显式选择环境变量、独立 0600 文件或会话临时凭据";
 const ENV_ERROR: &str = "api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符";
 
+#[derive(PartialEq)]
 pub(in crate::agent) enum Source {
     Anonymous,
     Env(String),
@@ -143,9 +143,9 @@ pub(super) fn read_value(mut input: impl Read) -> Result<Value, &'static str> {
 }
 
 // 独立匿名页，不让 fork 出来的普通命令看到父会话数据。
-struct Page(*mut u8, usize);
+pub(super) struct Page(*mut u8, usize);
 impl Page {
-    fn new(data: &[u8]) -> Result<Self, &'static str> {
+    pub(super) fn new(data: &[u8]) -> Result<Self, &'static str> {
         if !valid(data) {
             return Err(BAD);
         }
@@ -173,7 +173,7 @@ impl Page {
             Ok(page)
         }
     }
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         // SAFETY: Page 独占映射，长度已由 insert 校验。
         unsafe { std::slice::from_raw_parts(self.0, self.1) }
     }
@@ -192,6 +192,14 @@ impl Drop for Page {
 pub(crate) struct Vault(HashMap<String, (String, Page)>);
 pub(crate) struct Delivery(String, String, io::PipeReader);
 impl Vault {
+    pub(super) fn adopt(&mut self, pending: Self) {
+        self.0.extend(pending.0);
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn insert(
         &mut self,
         slot: &str,
@@ -226,8 +234,11 @@ impl Vault {
         else {
             return Ok(None);
         };
+        self.deliver(slot, &cfg.permissions.raw_endpoint)
+    }
+    pub(super) fn deliver(&self, slot: String, endpoint: &str) -> io::Result<Option<Delivery>> {
         let (target, page) = self.0.get(&slot).ok_or_else(|| io::Error::other(BAD))?;
-        if target != &cfg.permissions.raw_endpoint {
+        if target != endpoint {
             return Err(io::Error::other("临时凭据与端点不匹配"));
         }
         // 写入量不超过 Linux PIPE_BUF，fork 前关闭写端。两端均 CLOEXEC。

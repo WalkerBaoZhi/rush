@@ -52,7 +52,7 @@ fn current(cfg: &Config) -> Result<String, String> {
 
 pub(crate) fn current_model(view: Option<&config::selection::View>) -> io::Result<u8> {
     match config::selection::local(view)
-        .map_err(|e| format!("配置无效，{e}"))
+        .map_err(|e| format!("配置无效，{e}，可使用 @@onboard"))
         .and_then(|(cfg, _)| {
             Ok(format!(
                 "{}提供商 {}（{}{}）\n",
@@ -272,6 +272,7 @@ async fn fetch(cfg: &Config) -> Result<Listing, Failure> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Query<'a> {
+    Onboard(&'a std::fs::File),
     Verify,
     List {
         file: &'a std::fs::File,
@@ -291,7 +292,12 @@ pub(crate) fn models(
             return Ok(1);
         }
     };
-    current(&cfg).map_err(io::Error::other)?;
+    discover(cfg, query)
+}
+pub(super) fn discover(cfg: Config, query: Query<'_>) -> io::Result<u8> {
+    if !matches!(query, Query::Onboard(_)) {
+        current(&cfg).map_err(io::Error::other)?;
+    }
     if cfg
         .api_key
         .as_ref()
@@ -312,12 +318,14 @@ pub(crate) fn models(
             }
         })
         .and_then(|page| {
-            let Query::List { file, enhanced } = query else {
-                return Ok(page);
+            let (file, render) = match query {
+                Query::Onboard(file) => (file, false),
+                Query::List { file, enhanced } => (file, !enhanced || page.ids.is_empty()),
+                Query::Verify => return Ok(page),
             };
             serde_json::to_writer(file, &page)
                 .map_err(|_| Failure::Error("无法传递模型列表".into()))?;
-            if enhanced && !page.ids.is_empty() {
+            if !render {
                 return Ok(page);
             }
             let text = page.render(&cfg).map_err(Failure::Error)?;
@@ -334,7 +342,10 @@ pub(crate) fn models(
     rt.shutdown_background();
     crate::terminal::signals(true)?;
     let reason = match result {
-        Ok(page) if matches!(query, Query::List { .. }) || page.ids.contains(&cfg.model) => {
+        Ok(page)
+            if matches!(query, Query::List { .. } | Query::Onboard(_))
+                || page.ids.contains(&cfg.model) =>
+        {
             return Ok(0);
         }
         Ok(page) if page.partial => "列表不完整".to_string(),
@@ -355,6 +366,17 @@ pub(crate) fn models(
                 format!("，近似项 {}", near.join("、"))
             };
             return Err(io::Error::other(format!("没有此模型{hint}")));
+        }
+        Err(Failure::Unsupported(code)) if let Query::Onboard(file) = query => {
+            eprintln!("HTTP {code}，提供商不支持模型列表接口");
+            serde_json::to_writer(
+                file,
+                &Listing {
+                    ids: Vec::new(),
+                    partial: true,
+                },
+            )?;
+            return Ok(0);
         }
         Err(Failure::Unsupported(code)) => format!("HTTP {code}，提供商不支持模型列表接口"),
         Err(Failure::Timeout) => {

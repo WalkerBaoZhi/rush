@@ -48,23 +48,30 @@ def check_onboard(shell, history):
         def begin(method=6, edit=False, name=b'local', endpoint=url):
             menu = b'Esc' if enhanced else prompt
             assert b'DeepSeek' in run(b'@@onboard\n', menu)
-            pick = lambda n: (b'\x1b[B' * (n-1) if enhanced else str(n).encode()) + b'\n'
-            run(pick(3 if edit else 2), prompt)
+
+            def pick(n, stop):
+                if not enhanced:
+                    return run(f'{n}\n'.encode(), stop)
+                for _ in range(n - 1):
+                    run(b'\x1b[B', menu)
+                return run(b'\n', stop)
+
+            pick(3 if edit else 2, prompt)
             if not edit:
                 run(name+b'\n', prompt)
             run(endpoint.encode()+b'\n', menu)
             if method == 2:
-                assert '密钥环不可用'.encode() in run(pick(2), menu)
+                assert '密钥环不可用'.encode() in pick(2, menu)
                 method = 5
             if method in (4, 5):
-                run(pick(method), b' > ')
+                pick(method, b' > ')
                 assert not termios.tcgetattr(run.fd)[3] & termios.ECHO
                 result = run(key+b'\n', prompt)
             elif method == 1:
-                run(pick(1), prompt)
+                pick(1, prompt)
                 result = run(b'D6_ENV\n', prompt)
             else:
-                result = run(pick(method), prompt)
+                result = pick(method, prompt)
             assert key not in result and endpoint.encode()+b'/models' in result, result
             assert not select.select([sock], [], [], 0)[0]
 

@@ -198,6 +198,38 @@ impl Snapshot {
         saved
     }
 
+    pub(in crate::agent::config) fn remove_provider(
+        &mut self,
+        name: &str,
+        vault: &mut Vault,
+        ring: &dyn Keyring,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<Option<&'static str>, &'static str> {
+        let dir = lock(&self.path)?;
+        self.verify(&dir)?;
+        let (mut draft, _) = Self::normalize(&self.original)?;
+        let provider = draft
+            .get_mut("providers")
+            .and_then(Value::as_table_mut)
+            .and_then(|providers| providers.remove(name))
+            .ok_or(INVALID)?;
+        let old = Source::parse(provider.as_table().ok_or(INVALID)?, name, true)?;
+        super::super::selection::forget(&mut draft, name);
+        self.draft = draft;
+        let mut published = false;
+        let saved = self.commit(&dir, write, &mut published);
+        // 已提交时即使清理失败，调用方仍要更新会话。
+        if !published {
+            return saved.map(|_| None);
+        }
+        let cleanup = erase(&old, &dir, vault, ring);
+        Ok(match (saved, cleanup) {
+            (Err(_), Err(_)) => Some("配置已替换，目录同步和旧凭据清理失败"),
+            (_, Err(_)) => Some("配置已替换，旧凭据清理失败"),
+            (result, Ok(())) => result.err(),
+        })
+    }
+
     // 只撤销原快照选中的实例。远程实例保留失效引用，不能退化为匿名请求。
     #[cfg(test)]
     pub(crate) fn disconnect(

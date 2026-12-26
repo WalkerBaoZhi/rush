@@ -24,12 +24,12 @@ def check_onboard(shell, history):
         with subprocess.Popen([sys.argv[1]], stdin=slave, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, start_new_session=True,
                               env=dict(os.environ, XDG_CONFIG_HOME=str(root))) as p:
-            os.write(master, b'@@onboard\nexit\n')
+            os.write(master, b'@@onboard\n@@providers remove local\nexit\n')
             try:
                 _, err = p.communicate(timeout=3)
             finally:
                 p.kill()
-            assert p.returncode == 1 and '前台控制终端'.encode() in err
+            assert p.returncode == 1 and err.count('前台控制终端'.encode()) == 2
     finally:
         os.close(slave)
         os.close(master)
@@ -139,6 +139,24 @@ def check_onboard(shell, history):
                         select_model()
                         run(b'yes\n')
                         status(0)
+                        cfg.write_text(cfg.read_text() + f'\n[providers.second]\nprotocol="openai-chat"\nbase_url="{url}"\n')
+                        request(command=b'@@providers use second first\n')
+                        run()
+                        status(0)
+                        request(key, command=b'@@provider use local chosen\n')
+                        assert key not in run()
+                        status(0)
+                        request(command=b'@@providers use second chosen\n')
+                        run()
+                        status(0)
+                        old = cfg.read_bytes()
+                        run(b'@@providers remove local\n', prompt)
+                        run(b'yes\n')
+                        status(0)
+                        cfg.write_bytes(old)
+                        assert key not in run(b'@@providers use local first\n')
+                        status(1)
+                        assert not select.select([sock], [], [], 0)[0]
                     if method == 4:
                         begin(edit=True)
                         request()

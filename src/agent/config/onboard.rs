@@ -29,6 +29,8 @@ use std::{
 };
 use toml::{Table, Value};
 
+mod providers;
+
 enum Stop {
     Status(u8),
     Error(io::Error),
@@ -48,7 +50,7 @@ const INVALID: &str = "配置草稿无效";
 
 fn foreground() -> Result<()> {
     if tcgetpgrp(io::stdin()) != Ok(getpgrp()) {
-        return Err("初始化需要前台控制终端".into());
+        return Err("配置操作需要前台控制终端".into());
     }
     if terminal::interrupted() {
         return Err(Stop::Status(130));
@@ -57,6 +59,8 @@ fn foreground() -> Result<()> {
 }
 
 fn line(title: &str, default: &str) -> Result<String> {
+    let invalid =
+        |message: &'static str| Stop::Error(io::Error::new(io::ErrorKind::InvalidInput, message));
     foreground()?;
     let mut tty = File::open("/dev/tty")?;
     let mut edit = Editing::question()?;
@@ -94,8 +98,8 @@ fn line(title: &str, default: &str) -> Result<String> {
                     input.clear()
                 }
             }
-            0..=31 => return Err("不支持控制字符".into()),
-            _ if input.len() >= 4096 => return Err("输入过长".into()),
+            0..=31 => return Err(invalid("不支持控制字符")),
+            _ if input.len() >= 4096 => return Err(invalid("输入过长")),
             c => {
                 input.push(c);
                 if c.is_ascii() {
@@ -113,26 +117,29 @@ fn line(title: &str, default: &str) -> Result<String> {
     if input.is_empty() {
         return Ok(default.to_owned());
     }
-    Ok(String::from_utf8(input).map_err(|_| "输入编码无效")?)
+    String::from_utf8(input).map_err(|_| invalid("输入编码无效"))
 }
 
 fn confirm(title: &str) -> Result<()> {
-    if line(title, "yes/N")?.eq_ignore_ascii_case("yes") {
-        Ok(())
-    } else {
-        Err(Stop::Status(0))
+    match line(title, "yes/N") {
+        Ok(answer) if answer.eq_ignore_ascii_case("yes") => Ok(()),
+        Ok(_) => Err(Stop::Status(0)),
+        Err(Stop::Error(e)) if e.kind() == io::ErrorKind::InvalidInput => Err(Stop::Status(0)),
+        Err(e) => Err(e),
     }
 }
 
 struct Wizard<'a> {
     session: &'a mut Session,
     enhanced: bool,
+    onboarding: bool,
 }
 impl Session {
     pub(crate) fn onboard(&mut self, enhanced: bool) -> u8 {
         match (Wizard {
             session: self,
             enhanced,
+            onboarding: true,
         })
         .run()
         {
@@ -166,7 +173,7 @@ impl Wizard<'_> {
                 title,
                 &options,
                 false,
-                true,
+                self.onboarding,
                 &mut self.session.jobs,
             )?;
             editing.finish()?;
@@ -310,9 +317,13 @@ impl Wizard<'_> {
             .and_then(Value::as_table)
             .ok_or(INVALID)?;
         let (mut cfg, source) = super::resolve(name, provider, Some("pending"), None)?;
-        let target = chat::endpoint_url(&cfg, chat::Endpoint::Models)?;
-        eprintln!("提供商 {name}，认证 {}，目标 GET {target}", source.label());
-        confirm("确认向上述目标发送请求和所选凭据？")?;
+        if self.onboarding {
+            let target = chat::endpoint_url(&cfg, chat::Endpoint::Models)?;
+            eprintln!("提供商 {name}，认证 {}，目标 GET {target}", source.label());
+            confirm("确认向上述目标发送请求和所选凭据？")?;
+        } else if selection::View::current().stamp != snapshot.stamp() {
+            return Err(selection::RETRY.into());
+        }
         foreground()?;
         let delivery = if page.is_none()
             && let Source::Session(slot) = &source
@@ -335,7 +346,11 @@ impl Wizard<'_> {
         );
         let output = &file;
         let path = &snapshot.path;
+        let existing = !self.onboarding;
         let status = self.session.wizard_job(move || {
+            if existing && selection::View::current().stamp != snapshot.stamp() {
+                return Err(io::Error::other(selection::RETRY));
+            }
             if let Some(reader) = input {
                 let mut value = credentials::read_value(reader).map_err(io::Error::other)?;
                 cfg.api_key.replace(std::mem::take(&mut value.0));

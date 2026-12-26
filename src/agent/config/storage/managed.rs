@@ -88,6 +88,7 @@ fn erase(
 
 impl Snapshot {
     // D6/D11 的调用方持有会话，值仅借用隐藏输入的有效区间。
+    #[cfg(test)]
     pub(crate) fn rotate(
         self,
         store: Store,
@@ -98,6 +99,7 @@ impl Snapshot {
         self.rotate_with(store, data, vault, ring, |f, b| f.write_all(b))
     }
 
+    #[cfg(test)]
     pub(super) fn rotate_with(
         mut self,
         store: Store,
@@ -109,15 +111,7 @@ impl Snapshot {
         if !credentials::valid(data) {
             return Err(BAD);
         }
-        let kind = match store {
-            Store::File => "file",
-            Store::Session => "session",
-            Store::Keyring | Store::Auto if ring.available() => "keyring",
-            _ => return Err(CHOOSE),
-        };
-        let mut random = [0; 16];
-        SystemRandom::new().fill(&mut random).map_err(|_| BAD)?;
-        let reference = format!("{kind}:{:032x}", u128::from_ne_bytes(random));
+        let reference = reference(store, ring)?;
         let name = self
             .draft
             .get("agent")
@@ -133,28 +127,55 @@ impl Snapshot {
             .ok_or(INVALID)?;
         provider.remove("api_key_env");
         provider.insert("credential".into(), reference.into());
+        self.publish_draft(Some(data), vault, ring, write)
+    }
+    pub(in crate::agent::config) fn publish_draft(
+        self,
+        data: Option<&[u8]>,
+        vault: &mut Vault,
+        ring: &dyn Keyring,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<(), &'static str> {
         // 即使草稿来自内部调用，也要先校验实例名才能构造文件名。
         let (cfg, source) = select(&self.draft)?;
+        let name = &cfg.permissions.instance;
+        if self.metadata.is_none() {
+            super::super::walk(&self.path, true).map_err(|_| FAILED)?;
+        }
         let dir = lock(&self.path)?;
+        self.verify(&dir)?;
         // 草稿可能已切换默认实例，旧引用必须从原文中按目标实例名查找。
-        let original = document(&self.original)?;
+        let original = if self.metadata.is_none() {
+            Table::new()
+        } else {
+            Self::normalize(&self.original)?.0
+        };
         let old = original
             .get("providers")
-            .and_then(|v| v.get(&name))
+            .and_then(|v| v.get(name))
             .and_then(Value::as_table)
-            .map(|provider| Source::parse(provider, &name, true))
+            .map(|provider| Source::parse(provider, name, true))
             .transpose()?;
-        match &source {
-            Source::File(slot) => publish(&dir, slot, data)?,
-            Source::Keyring(slot) => ring.put(slot, data)?,
-            Source::Session(slot) => vault.insert(slot, &cfg.permissions.raw_endpoint, data)?,
-            _ => return Err(BAD),
+        // 待提交的会话值独立持有。失败时随临时 Vault 释放，原会话不变。
+        let mut pending = Vault::default();
+        if let Some(data) = data {
+            if !credentials::valid(data) {
+                return Err(BAD);
+            }
+            match &source {
+                Source::File(slot) => publish(&dir, slot, data)?,
+                Source::Keyring(slot) => ring.put(slot, data)?,
+                Source::Session(slot) => {
+                    pending.insert(slot, &cfg.permissions.raw_endpoint, data)?
+                }
+                _ => return Err(BAD),
+            }
         }
         let mut published = false;
         let saved = (|| {
-            match &source {
-                Source::File(_) => dir.sync_all().map_err(|_| BAD)?,
-                Source::Keyring(slot)
+            match (&source, data) {
+                (Source::File(_), Some(_)) => dir.sync_all().map_err(|_| BAD)?,
+                (Source::Keyring(slot), Some(data))
                     if !ring.get(slot)?.is_some_and(|v| v.0.as_bytes() == data) =>
                 {
                     return Err(BAD);
@@ -163,17 +184,22 @@ impl Snapshot {
             }
             self.commit(&dir, write, &mut published)
         })();
-        if !published {
-            erase(&source, &dir, vault, ring).map_err(|_| "配置未替换，新凭据清理失败")?;
-        } else if saved.is_ok()
-            && let Some(old) = old
-        {
-            erase(&old, &dir, vault, ring).map_err(|_| "配置已替换，旧凭据清理失败")?;
+        if !published && data.is_some() {
+            erase(&source, &dir, &mut pending, ring).map_err(|_| "配置未替换，新凭据清理失败")?;
+        } else if published {
+            vault.adopt(pending);
+            if saved.is_ok()
+                && let Some(old) = old
+                && old != source
+            {
+                erase(&old, &dir, vault, ring).map_err(|_| "配置已替换，旧凭据清理失败")?;
+            }
         }
         saved
     }
 
     // 只撤销原快照选中的实例。远程实例保留失效引用，不能退化为匿名请求。
+    #[cfg(test)]
     pub(crate) fn disconnect(
         mut self,
         vault: &mut Vault,
@@ -204,4 +230,20 @@ impl Snapshot {
         }
         erase(&source, &dir, vault, ring)
     }
+}
+
+pub(in crate::agent::config) fn reference(
+    store: Store,
+    ring: &dyn Keyring,
+) -> Result<String, &'static str> {
+    let kind = match store {
+        Store::File => "file",
+        Store::Session => "session",
+        Store::Keyring | Store::Auto if ring.available() => "keyring",
+        _ => return Err(CHOOSE),
+    };
+    let mut random = [0; 16];
+    SystemRandom::new().fill(&mut random).map_err(|_| BAD)?;
+    let reference = format!("{kind}:{:032x}", u128::from_ne_bytes(random));
+    Ok(reference)
 }

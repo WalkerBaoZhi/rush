@@ -15,6 +15,7 @@ import termios
 from pathlib import Path
 from contextlib import contextmanager
 from models import check_models
+from onboard import check_onboard
 
 home = Path.cwd()
 config = home / 'config/rush/config'
@@ -27,10 +28,10 @@ probe.chmod(0o700)
 
 
 @contextmanager
-def shell(term='xterm'):
+def shell(term='xterm', root=home / "config"):
     pid, fd = pty.fork()
     if not pid:
-        os.environ.update(TERM=term, XDG_CONFIG_HOME=str(home / 'config'),
+        os.environ.update(TERM=term, XDG_CONFIG_HOME=str(root),
                           XDG_STATE_HOME=str(home / 'state'))
         os.execv(sys.argv[1], [sys.argv[1]])
 
@@ -59,6 +60,11 @@ def shell(term='xterm'):
                 pass
             os.waitpid(pid, 0)
         os.close(fd)
+
+
+if len(sys.argv) > 2 and sys.argv[2] == 'onboard':
+    check_onboard(shell, history)
+    sys.exit(0)
 
 
 with shell() as run:

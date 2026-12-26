@@ -1,0 +1,308 @@
+"""D6 uses only a loopback listener and disposable XDG roots."""
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import socket
+import subprocess
+import sys
+import termios
+import tomllib
+
+
+def check_onboard(shell, history):
+    for var in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY'):
+        os.environ.pop(var, None)
+    key = b'd6-hidden-fixture'
+    os.environ['D6_ENV'] = 'fixture-env'
+    root = Path.cwd() / 'first'
+    cfg = root / 'rush/config.toml'
+    master, slave = pty.openpty()
+    try:
+        with subprocess.Popen([sys.argv[1]], stdin=slave, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True,
+                              env=dict(os.environ, XDG_CONFIG_HOME=str(root))) as p:
+            os.write(master, b'@@onboard\nexit\n')
+            try:
+                _, err = p.communicate(timeout=3)
+            finally:
+                p.kill()
+            assert p.returncode == 1 and '前台控制终端'.encode() in err
+    finally:
+        os.close(slave)
+        os.close(master)
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        sock.listen()
+        sock.settimeout(2)
+        url = f'http://127.0.0.1:{sock.getsockname()[1]}'
+        prompt = b'] > '
+
+        def status(code):
+            assert f'result:{code}\r\n'.encode() in run(b'probe $?\n')
+            assert termios.tcgetattr(run.fd) == saved
+
+        def begin(method=6, edit=False, name=b'local', endpoint=url):
+            menu = b'Esc' if enhanced else prompt
+            assert b'DeepSeek' in run(b'@@onboard\n', menu)
+            pick = lambda n: (b'\x1b[B' * (n-1) if enhanced else str(n).encode()) + b'\n'
+            run(pick(3 if edit else 2), prompt)
+            if not edit:
+                run(name+b'\n', prompt)
+            run(endpoint.encode()+b'\n', menu)
+            if method == 2:
+                assert '密钥环不可用'.encode() in run(pick(2), menu)
+                method = 5
+            if method in (4, 5):
+                run(pick(method), b' > ')
+                assert not termios.tcgetattr(run.fd)[3] & termios.ECHO
+                result = run(key+b'\n', prompt)
+            elif method == 1:
+                run(pick(1), prompt)
+                result = run(b'D6_ENV\n', prompt)
+            else:
+                result = run(pick(method), prompt)
+            assert key not in result and endpoint.encode()+b'/models' in result, result
+            assert not select.select([sock], [], [], 0)[0]
+
+        def request(auth=None, code=200, body=b'{"data":[{"id":"first"},{"id":"chosen"}]}',
+                    chat=False, command=b'yes\n', path=b''):
+            os.write(run.fd, command)
+            with sock.accept()[0] as conn, conn.makefile('rb') as stream:
+                conn.settimeout(2)
+                method = b'POST /chat/completions' if chat else b'GET '+path+b'/models'
+                assert stream.readline().startswith(method+b' ')
+                headers = dict(line.split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
+                assert headers.get(b'authorization') == (b' '.join([b'Bearer', auth]) + b'\r\n' if auth else None)
+                child = os.tcgetpgrp(run.fd)
+                assert child != run.pid
+                for pid in (child, run.pid):
+                    proc = Path(f'/proc/{pid}')
+                    for field in ('cmdline', 'environ'):
+                        assert key not in (proc/field).read_bytes()
+                    assert not any('credential-' in os.readlink(f) for f in (proc/'fd').iterdir())
+                if chat:
+                    assert json.loads(stream.read(int(headers[b'content-length'])))['model'] == 'chosen'
+                    conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n'
+                                 b'data: {"choices":[{"index":0,"delta":{"content":"d6-ok"},"finish_reason":"stop"}]}\n\n'
+                                 b'data: [DONE]\n\n')
+                elif code:
+                    conn.sendall(f'HTTP/1.1 {code} Test\r\nContent-Length: {len(body)}\r\n\r\n'.encode()+body)
+                else:
+                    assert '超时'.encode() in run(timeout=8)
+
+        def select_model():
+            data = run(prompt=b'Esc' if enhanced else prompt)
+            assert b'chosen' in data and key not in data, data
+            result = run(b'chos\n' if enhanced else b'2\n', prompt)
+            assert b'openai-chat' in result and key not in result
+
+        for enhanced in (False, True):
+            for method, auth in [(6, None), (1, b'fixture-env'), (4, key), (2, key)]:
+                root = Path.cwd() / f'd6-{enhanced}-{method}'
+                cfg = root / 'rush/config.toml'
+                with shell('xterm' if enhanced else 'dumb', root) as run:
+                    run()
+                    saved = termios.tcgetattr(run.fd)
+                    assert b'@@onboard' in run(b'@@status\n')
+                    run(b'@@onboard extra\n')
+                    status(2)
+                    begin(method)
+                    assert not root.exists()
+                    request(auth)
+                    select_model()
+                    assert not root.exists()
+                    assert key not in run(b'yes\n')
+                    status(0)
+                    assert cfg.stat().st_mode & 0o777 == 0o600
+                    assert cfg.parent.stat().st_mode & 0o777 == 0o700
+                    assert key not in cfg.read_bytes()
+                    data = tomllib.loads(cfg.read_text())
+                    assert data['version'] == 2 and data['agent']['model'] == 'chosen'
+                    files = list(cfg.parent.glob('credential-*'))
+                    assert len(files) == int(method == 4)
+                    if files:
+                        assert files[0].stat().st_mode & 0o777 == 0o600 and files[0].read_bytes() == key
+                    for cmd in (b'@@status\n', b'@@models --current\n'):
+                        assert b'chosen' in run(cmd)
+                    if enhanced:
+                        assert b'AUTO MODE - chosen' in run(b'@\x7f\n')
+                    request(auth, chat=True, command=b'@hello\n')
+                    output = run()
+                    assert key not in output and b'd6-ok' in output
+                    if method == 2:
+                        begin(7, edit=True)
+                        request(key)
+                        select_model()
+                        run(b'yes\n')
+                        status(0)
+                    if method == 4:
+                        begin(edit=True)
+                        request()
+                        select_model()
+                        run(b'yes\n')
+                        status(0)
+                        assert not files[0].exists()
+
+        enhanced = False
+        unsafe = Path.cwd() / 'd6-unsafe'
+        unsafe.mkdir()
+        alias = Path.cwd() / 'd6-alias'
+        alias.symlink_to(unsafe)
+        for directory in (alias, unsafe):
+            if directory == unsafe:
+                unsafe.chmod(0o777)
+            with shell('dumb', directory) as run:
+                run()
+                saved = termios.tcgetattr(run.fd)
+                assert '不安全'.encode() in run(b'@@onboard\n')
+                status(1)
+                assert not list(unsafe.iterdir())
+        root = Path.cwd() / 'd6-negative'
+        cfg = root / 'rush/config.toml'
+        with shell('dumb', root) as run:
+            run()
+            saved = termios.tcgetattr(run.fd)
+            for cmd in (b'@@onboard --help', b'@@onboard $HOME > unexpected', b'@@unknown'):
+                run(cmd+b'\n')
+                status(2)
+            assert not Path('unexpected').exists()
+            assert b'result:ordinary' in run(b'probe ordinary | /bin/cat\n')
+            for args, data in [(['-c', '@@onboard'], b''), ([], b'@@onboard\n')]:
+                result = subprocess.run([sys.argv[1], *args], input=data, capture_output=True,
+                                        env=dict(os.environ, XDG_CONFIG_HOME=str(root)), timeout=2,
+                                        start_new_session=True)
+                assert result.returncode == 127 and b'DeepSeek' not in result.stderr
+            run(b'@@onboard\n', prompt)
+            assert b'deepseek' in run(b'1\n', prompt)
+            assert b'https://api.deepseek.com' in run(b'\n', prompt)
+            assert '无认证'.encode() not in run(b'\n', prompt)
+            run(b'\x04')
+            status(0)
+            for invalid in (b'http://localhost', b'https://name@host', b'https://host?q',
+                            b'https://host#part', b'https://host\\path'):
+                run(b'@@onboard\n', prompt)
+                run(b'2\n', prompt)
+                run(b'local\n', prompt)
+                run(invalid+b'\n')
+                status(1)
+            assert not root.exists() and not select.select([sock], [], [], 0)[0]
+            for cancel in (b'\x1b', b'\x04', b'\x03', b'no\n'):
+                begin(4)
+                request(key)
+                select_model()
+                run(cancel)
+                status(130 if cancel == b'\x03' else 0)
+                assert not root.exists()
+            for code in (401, 403, 429, 302, 200, 0):
+                begin()
+                request(code=code, body=key)
+                if code:
+                    msg = run()
+                    assert key not in msg and (code == 200 or str(code).encode() in msg)
+                status(1 if code else 124)
+                assert not root.exists()
+            begin()
+            os.write(run.fd, b'yes\n')
+            with sock.accept()[0]:
+                run(b'\x03')
+            status(130)
+            begin(endpoint=url.replace('http:', 'https:'))
+            os.write(run.fd, b'yes\n')
+            with sock.accept()[0] as conn:
+                conn.settimeout(2)
+                assert conn.recv(4096).startswith(b'\x16')
+                conn.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+            assert b'TLS' in run()
+            status(1)
+            begin(4)
+            request(key, 404)
+            assert b'404' in run(prompt=prompt)
+            run(b'manual\n', prompt)
+            run(b'yes\n', prompt)
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text('concurrent')
+            assert '冲突'.encode() in run(b'yes\n')
+            status(1)
+            assert cfg.read_text() == 'concurrent' and list(cfg.parent.iterdir()) == [cfg]
+            cfg.unlink()
+            begin()
+            request(code=404)
+            run(prompt=prompt)
+            run(b'manual\n', prompt)
+            run(b'yes\n', prompt)
+            run(b'yes\n')
+            status(0)
+            assert tomllib.loads(cfg.read_text())['agent']['model'] == 'manual'
+            request(command=b'@@models --session first\n')
+            run()
+            assert b'first' in run(b'@@models --current\n')
+            begin(edit=True)
+            request()
+            select_model()
+            run(b'yes\n')
+            status(0)
+            assert b'chosen' in run(b'@@models --current\n')
+            legacy = f'provider="openai-chat"\nmodel="old"\nbase_url="{url}"\napi_key_env="D6_ENV"\n'
+            cfg.write_text(legacy)
+            begin(7, True, endpoint=url+'/alternate')
+            run(b'no\n')
+            status(0)
+            assert cfg.read_text() == legacy
+            begin(7, True, endpoint=url+'/v1')
+            request(b'fixture-env', path=b'/v1')
+            select_model()
+            run(b'yes\n')
+            status(0)
+            backup, = cfg.parent.glob('*.bak')
+            assert backup.read_text() == legacy and backup.stat().st_mode & 0o777 == 0o600
+            before = tomllib.loads(cfg.read_text())['providers']
+            rules = f'''[permissions]
+mode="auto"
+[permissions.auto]
+workspace="{Path.cwd()}"
+endpoint="{url}/v1"
+model="chosen"
+allow=["replace_text"]
+[permissions.auto.reviewer]
+model="first"
+endpoint="{url}"
+policy="check"
+actions=["run_command"]
+'''
+            original = cfg.read_text()+'\n'+rules
+            for decision in (b'self', b'esc', b'cancel', b'ask', b'yes'):
+                cfg.write_text(original)
+                begin()
+                request()
+                run(prompt=prompt)
+                if decision == b'self':
+                    assert '独立审查器'.encode() in run(b'1\n')
+                    status(1)
+                    continue
+                os.write(run.fd, b'2\n')
+                data = b''
+                while not (match := re.search(rb'yes 0 ([0-9a-f]{8})\r\n', data)):
+                    assert select.select([run.fd], [], [], 2)[0], data
+                    data += os.read(run.fd, 4096)
+                if decision == b'esc':
+                    run(b'\x1b')
+                    status(0)
+                    assert cfg.read_text() == original
+                    continue
+                if decision == b'cancel':
+                    run(b'cancel\n')
+                    assert cfg.read_text() == original
+                    continue
+                run(decision+b' 0 '+match[1]+b'\n', prompt)
+                run(b'yes\n')
+                status(0)
+                data = tomllib.loads(cfg.read_text())
+                assert data['providers']['default'] == before['default']
+                assert data['permissions']['auto']['allow'] == ['replace_text']
+                assert len(data['permissions']['trust']) == (2 if decision == b'yes' else 1)
+        if history.exists():
+            assert key not in history.read_bytes() and b'@@onboard' not in history.read_bytes()

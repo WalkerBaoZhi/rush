@@ -27,6 +27,7 @@ pub struct Session {
 }
 
 enum Stage<'a> {
+    Wizard(Box<dyn FnOnce() -> io::Result<u8> + 'a>),
     Switch(&'a Switch, io::PipeWriter),
     Command(SimpleCommand),
     Models(&'a View, Query<'a>),
@@ -34,6 +35,17 @@ enum Stage<'a> {
 }
 
 impl Session {
+    pub(crate) fn wizard_job(&mut self, run: impl FnOnce() -> io::Result<u8>) -> io::Result<u8> {
+        self.jobs.cancelled = false;
+        self.launch(std::iter::once(Stage::Wizard(Box::new(run))), false)?;
+        Ok(self.status)
+    }
+    pub(crate) fn saved_default(&mut self) {
+        self.preview = None;
+        self.selection = None;
+        self.listing = None;
+    }
+
     pub fn preview_model(&mut self) -> Option<crate::agent::Summary> {
         self.preview = Some(self.selection.clone().unwrap_or_else(View::current));
         crate::agent::summary(self.preview.as_ref())
@@ -220,6 +232,7 @@ impl Session {
         let (mut ready, preparing) = io::pipe()?;
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
+            let mut wizard = None;
             let mut query = None;
             let mut review = None;
             let mut channel = None;
@@ -242,6 +255,10 @@ impl Session {
             }
             let cmd = match stage {
                 Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
+                Stage::Wizard(run) => {
+                    wizard = Some(run);
+                    SimpleCommand::default()
+                }
                 Stage::Models(..) => SimpleCommand::default(),
                 Stage::Switch(plan, pipe) => {
                     review = Some((plan, pipe));
@@ -265,7 +282,9 @@ impl Session {
                     return Err(e);
                 }
             };
-            if review.is_some() {
+            if wizard.is_some() {
+                job.name = "@@onboard".into();
+            } else if review.is_some() {
                 job.name = "模型授权复核".into();
             } else if query.is_some() {
                 job.name = "@@models".into();
@@ -305,6 +324,9 @@ impl Session {
                             return Err(io::Error::other("作业启动同步失败"));
                         }
                         drop(gate);
+                        if let Some(run) = wizard {
+                            return run();
+                        }
                         if let Some((plan, pipe)) = review {
                             plan.review(pipe).map_err(io::Error::other)?;
                             return Ok(0);

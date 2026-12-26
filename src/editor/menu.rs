@@ -12,6 +12,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "@@models",
         "联网选择，ID 持久切换，--session ID 临时切换，--reset 恢复默认",
     ),
+    ("@@onboard", "初始化或编辑提供商"),
     ("@@models --current", "本地查看当前模型"),
     ("@@models --refresh", "联网刷新模型列表"),
 ];
@@ -23,7 +24,7 @@ pub(super) fn management(
     jobs: &mut Jobs,
 ) -> io::Result<Input> {
     Ok(
-        match select(reader, out, "CONFIG MODE", COMMANDS, color, jobs)? {
+        match select(reader, out, "CONFIG MODE", COMMANDS, color, false, jobs)? {
             Choice::Item(i) => Input::Config(COMMANDS[i].0.as_bytes().to_vec()),
             Choice::Dismiss => Input::Dismiss,
             Choice::Interrupt => Input::Cancel,
@@ -54,6 +55,7 @@ pub(crate) fn model(
         &mut io::stderr().lock(),
         title,
         &items,
+        false,
         false,
         jobs,
     )?;
@@ -192,6 +194,7 @@ pub(crate) fn select(
     title: &str,
     items: &[(&str, &str)],
     color: bool,
+    eof_cancels: bool,
     jobs: &mut Jobs,
 ) -> io::Result<Choice> {
     let mut list = List::default();
@@ -250,7 +253,7 @@ pub(crate) fn select(
             b"\x1b[Z" => list.selected = if pos == 0 { last } else { pos - 1 },
             [27, ..] => {}
             [3] => break Ok(Choice::Interrupt),
-            [4] if list.filter.is_empty() => break Ok(Choice::Dismiss),
+            [4] if list.filter.is_empty() || eof_cancels => break Ok(Choice::Dismiss),
             [10 | 13] => {
                 if let Some(&i) = list.matches.get(pos) {
                     break Ok(Choice::Item(i));

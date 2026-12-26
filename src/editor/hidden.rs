@@ -48,7 +48,11 @@ pub(crate) enum Outcome {
     Eof,
 }
 
+#[cfg(test)]
 pub(crate) fn prompt() -> io::Result<Outcome> {
+    ask("")
+}
+pub(crate) fn ask(message: &str) -> io::Result<Outcome> {
     if tcgetpgrp(stdin()) != Ok(getpgrp()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -60,7 +64,11 @@ pub(crate) fn prompt() -> io::Result<Outcome> {
     termios::cfmakeraw(&mut mode);
     // 进入和恢复时都丢弃排队的输入，防止粘贴的剩余内容进入下一条命令。
     let mut restore = super::Editing::apply(saved, &mode, SetArg::TCSAFLUSH)?;
-    let result = verify_mode(termios::tcgetattr(stdin())?.local_flags).and_then(|()| collect());
+    let result = verify_mode(termios::tcgetattr(stdin())?.local_flags).and_then(|()| {
+        use io::Write;
+        write!(io::stderr(), "{message}")?;
+        collect()
+    });
     restore.finish()?;
     result
 }

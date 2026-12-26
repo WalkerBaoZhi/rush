@@ -219,3 +219,27 @@ fn d9_managed_rotation_cannot_inherit_single_target() {
     let cfg = select(&f.snapshot().draft).unwrap().0;
     assert!(!cfg.permissions.bound && cfg.permissions.trust.is_some());
 }
+
+#[test]
+fn onboarding_rollback_after_publication() {
+    let f = tests::Fixture::new();
+    let mut vault = Vault::default();
+    let ring = Fake(true, RefCell::default());
+    for store in [Store::File, Store::Session, Store::Keyring] {
+        let before = fs::read(f.path()).unwrap();
+        let result =
+            f.snapshot()
+                .rotate_with(store, b"fixture", &mut vault, &ring, |file, data| {
+                    file.write_all(data)?;
+                    // 模拟不遵守目录锁的外部编辑器。内容相同，文件时间戳或身份已变。
+                    let other = f.0.join("external");
+                    fs::write(&other, &before)?;
+                    fs::rename(other, f.path())
+                });
+        assert_eq!(result, Err(CONFLICT));
+        assert!(vault.is_empty());
+        assert!(ring.1.borrow().is_empty());
+        assert_eq!(fs::read(f.path()).unwrap(), before);
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+    }
+}

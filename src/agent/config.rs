@@ -22,6 +22,7 @@ pub(super) struct Config {
     pub(super) api_key: Option<String>,
 }
 
+mod onboard;
 pub(crate) mod selection;
 pub(super) fn load(
     delivery: Option<Delivery>,
@@ -68,6 +69,9 @@ fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
 }
 
 fn directory(path: &Path) -> io::Result<File> {
+    walk(path, false)
+}
+fn walk(path: &Path, create: bool) -> io::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("配置路径无效"))?;
@@ -83,14 +87,30 @@ fn directory(path: &Path) -> io::Result<File> {
             Component::Normal(name) => name,
             _ => return Err(io::Error::other("配置目录路径不可包含 ..")),
         };
-        dir = openat(
-            &dir,
-            name,
-            flags | OFlag::O_PATH | OFlag::O_DIRECTORY,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|e| io::Error::other(format!("请检查配置目录是否存在且不含符号链接（{e}）")))?;
+        let open = || {
+            openat(
+                &dir,
+                name,
+                flags | OFlag::O_PATH | OFlag::O_DIRECTORY,
+                Mode::empty(),
+            )
+        };
+        dir = match open() {
+            Err(nix::errno::Errno::ENOENT) if create => {
+                match nix::sys::stat::mkdirat(&dir, name, Mode::S_IRWXU) {
+                    Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                open()?
+            }
+            other => other.map_err(|e| {
+                io::Error::new(
+                    io::Error::from(e).kind(),
+                    format!("请检查配置目录是否存在且不含符号链接（{e}）"),
+                )
+            })?,
+        }
+        .into();
         let meta = dir.metadata()?;
         let owner = meta.uid();
         // 容器中根目录属主可能映射为其他 UID。允许带 sticky 位的系统临时目录。
@@ -136,7 +156,6 @@ fn read_at(dir: &File) -> io::Result<(String, std::fs::Metadata)> {
         .map_err(|_| io::Error::other("请使用 UTF-8 编码"))
 }
 
-#[allow(dead_code)]
 pub(crate) mod credentials;
 use credentials::{Delivery, Source};
 
@@ -264,11 +283,7 @@ fn select(table: &toml::Table) -> Result<(Config, Source), &'static str> {
         .ok_or("缺少 providers 表")?;
     let mut selected_table = None;
     for (name, value) in providers {
-        if !(1..=64).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
+        if !valid_instance(name) {
             return Err("提供商实例名无效");
         }
         let provider = value.as_table().ok_or("提供商实例须为表")?;
@@ -365,6 +380,13 @@ fn address(table: &toml::Table) -> Result<(Uri, bool), &'static str> {
         .and_then(toml::Value::as_str)
         .and_then(endpoint)
         .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")
+}
+
+fn valid_instance(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -519,6 +541,4 @@ mod tests {
 #[cfg(test)]
 mod version_tests;
 
-// D4/D6/D7 接入前没有公开写入口。
-#[allow(dead_code)]
 pub(in crate::agent) mod storage;

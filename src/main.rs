@@ -44,6 +44,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
+交互主提示符 @@onboard 初始化或编辑提供商，确认后联网验证并保存。
 增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
 基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置，@@models（别名 @@model）联网选模型。
 @@models ID 持久切换，--session ID 临时切换，--reset 恢复默认，--current 查看当前模型，--refresh 刷新列表。
@@ -190,7 +191,8 @@ fn read_commands() -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
-                if !matches!(line.as_slice(), b"@@models --reset" | b"@@model --reset")
+                if !line.starts_with(b"@@onboard")
+                    && !matches!(line.as_slice(), b"@@models --reset" | b"@@model --reset")
                     && let Err(e) = session.refresh_selection()
                 {
                     eprintln!("rush: {e}");
@@ -258,8 +260,9 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
     match line {
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
+        b"@@onboard" => return Ok(session.onboard(enhanced)),
         cmd if cmd.starts_with(b"@@model") => {
             let words = std::str::from_utf8(cmd)
                 .unwrap_or_default()
@@ -314,7 +317,7 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
             )?,
             None => writeln!(
                 io::stdout(),
-                "Not configured：请检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
+                "Not configured：使用 @@onboard 初始化，或检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
             )?,
         },
         _ => {

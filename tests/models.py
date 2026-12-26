@@ -20,6 +20,8 @@ def check_models(shell, cfg, history):
         sock.listen()
         sock.settimeout(2)
         host = '127.0.0.1:%d' % sock.getsockname()[1]
+        for var in ('DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY'):
+            os.environ.pop(var, None)
 
         def configure(path='', scheme='http', key='D5_KEY', multi=False):
             header = ('version=2\n[agent]\nprovider="office"\nmodel="local-id"\n'
@@ -65,6 +67,11 @@ def check_models(shell, cfg, history):
             configure(key='MISSING', multi=multi)
             with shell(term) as run:
                 run()
+                name = b"office" if multi else b"default"
+                for alias in (b"@@providers", b"@@provider"):
+                    detail = run(alias + b" show " + name + b"\n")
+                    assert b"openai-chat" in detail and host.encode() in detail, detail
+                    status(0)
                 if multi:
                     before = cfg.stat(), cfg.read_bytes()
                     info = run(b'@@status\n')
@@ -103,6 +110,12 @@ def check_models(shell, cfg, history):
                     assert token.encode() not in run(b'@@status\n')
                     assert b'local-id' in run(b'@@models --current\n')
                     assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
+                    assert token.encode() not in run(b'@@provider show office\n')
+                    for key, code in [(b'\x1b', 0), (b'\x04', 0), (b'\x03', 130)]:
+                        menu = run(b'@@providers\n', b'Esc')
+                        assert b'office' in menu and b'other' in menu and host.encode() not in menu
+                        run(key)
+                        status(code)
                     assert slot.stat().st_atime_ns == 10**9
                     for cmd in ('@@models', '@@models --refresh'):
                         assert 'listed' in reply(start(cmd), b'{"data":[{"id":"listed"}]}', keys=b'\x1b')
@@ -189,8 +202,11 @@ def check_models(shell, cfg, history):
                     os.write(run.fd, b'@@models')
                     assert not select.select([sock], [], [], .05)[0]
                     run(b'\x03')
-                for args, stdin in [(['-c', '@@models'], b''), ([], b'@@models\n')]:
+                for args, stdin in [(['-c', '@@models'], b''), ([], b'@@models\n'),
+                                    (['-c', '@@providers use office next'], b''),
+                                    ([], b'@@provider use office next\n')]:
                     p = subprocess.run([sys.argv[1], *args], input=stdin, capture_output=True,
+                                       start_new_session=True, timeout=3,
                                        env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent)))
                     assert p.returncode == 127
                 assert not select.select([sock], [], [], 0)[0]
@@ -233,6 +249,126 @@ def check_models(shell, cfg, history):
                     status(130)
                 assert not select.select([sock], [], [], 0)[0]
 
+        def pair():
+            configure(multi=True)
+            cfg.write_text(cfg.read_text().replace('http://127.0.0.1"', f'http://{host}/target"')
+                           .replace('MISSING', 'D5_KEY'))
+
+        prompt = b'] > '
+        found = b'{"data":[{"id":"next"}]}'
+        pair()
+        with shell() as run:
+            run()
+            before = history.read_bytes()
+            run(b'@@\n', b'Esc')
+            for c in b'providers':
+                run(bytes([c]), b'Esc')
+            assert b'office' in run(b'\n', b'Esc')
+            assert b'> other' in run(b'\t', b'Esc')
+            assert host.encode() in run(b'\n', b'Esc')
+            send(start('', '/target/models'), found)
+            assert b'next' in run(prompt=b'Esc')
+            run(b'\n')
+            assert history.read_bytes() == before
+            status(0)
+            assert b'AUTO MODE - next' in run(b'@\x7f\n')
+            assert b'other' in run(b'@@status\n')
+
+        with shell('dumb') as run:
+            run()
+            modes = termios.tcgetattr(run.fd)
+            cfg.unlink()
+            assert b'@@onboard' in run(b'@@provider\n')
+            status(1)
+            configure()
+            assert b'default' in run(b'@@providers\n')
+            run(b'@@provider remove default\n')
+            status(1)
+            original = cfg.read_bytes()
+            backups = set(cfg.parent.glob('config.toml.v1*.bak'))
+            reply(start('@@provider use default next'), found)
+            status(0)
+            backup, = set(cfg.parent.glob('config.toml.v1*.bak')) - backups
+            assert backup.read_bytes() == original and backup.stat().st_mode & 0o777 == 0o600
+            pair()
+            original = cfg.read_bytes()
+            run(b'probe "first\n', b'\r\n> ')
+            assert b'first\r\n@@providers' in run(b'@@providers use other next"\n')
+            run(b'@@unknown use other next\n')
+            status(2)
+            assert b'local\r\n' in run(b'/bin/echo local | /bin/cat\n')
+            for args in ('bad', 'show', 'remove', 'use', 'show a b', 'remove a b',
+                         'use office a b', 'show ../x', 'use office $x', 'use office >bad',
+                         'remove a;echo', 'use a/b', 'show a\tb'):
+                run(f'@@providers {args}\n'.encode())
+                status(2)
+            for args in ('show missing', 'remove missing', 'use missing', 'remove office'):
+                run(f'@@provider {args}\n'.encode())
+                status(1)
+            assert cfg.read_bytes() == original and not select.select([sock], [], [], 0)[0]
+            reply(start('@@model --session other/next', '/target/models'), found)
+            data = run(b'@@providers\n')
+            assert all(label.encode() in data for label in ('持久默认', '会话临时覆盖', 'office', 'other'))
+            assert host.encode() not in data
+            assert '会话临时覆盖'.encode() in run(b'@@providers show other\n')
+            for cmd in (b'@@provider use office\n', b'@@providers use office local-id\n'):
+                run(cmd)
+                status(0)
+                assert b'local-id' in run(b'@@models --current\n')
+            assert cfg.read_bytes() == original and not select.select([sock], [], [], 0)[0]
+            miss = reply(start('@@providers use other NEXT', '/target/models'), found)
+            assert '没有此模型' in miss and 'next' in miss
+            status(1)
+            reply(start('@@models --session next'), found)
+            send(start('@@providers use other', '/target/models'), found)
+            run(prompt=prompt)
+            run(b'1\n')
+            status(0)
+            info = run(b'@@models --current\n')
+            assert b'other' in info and '持久默认'.encode() in info
+            send(start('@@provider use office'), b'', 404)
+            run(prompt=prompt)
+            run(b'manual\n', prompt)
+            run(b'yes\n')
+            status(0)
+            assert b'manual' in run(b'@@status\n')
+            reply(start('@@models --session other/next', '/target/models'), found)
+            original = cfg.read_bytes()
+            for key, code in [(b'no\n', 0), (b'bad\n', 0), (b'\x1b', 0), (b'\x04', 0), (b'\x03', 130)]:
+                data = run(b'@@provider remove other\n', prompt)
+                assert host.encode() in data and token.encode() not in data and b'openai-chat' in data
+                run(key)
+                status(code)
+                assert termios.tcgetattr(run.fd) == modes and cfg.read_bytes() == original
+            run(b'@@providers remove other\n', prompt)
+            run(b'yes\n')
+            status(0)
+            assert b'manual' in run(b'@@models --current\n')
+            assert 'other' not in tomllib.loads(cfg.read_text())['providers']
+            reply(start(), found)  # The retained instance still uses the same environment variable.
+            status(0)
+            pair()
+            version = 'b' * 32
+            slot = cfg.parent / f'credential-other-{version}'
+            slot.touch(mode=0o600)
+            slot.write_text(token)
+            field = 'credential'
+            cfg.write_text(cfg.read_text().replace('api_key_env="D5_KEY"', f'{field}="file:{version}"', 1))
+            reply(start('@@models --session next'), found)
+            run(b'@@provider remove other\n', prompt)
+            raced = cfg.read_bytes()+b'# external\n'
+            cfg.write_bytes(raced)
+            assert '冲突'.encode() in run(b'yes\n')
+            status(1)
+            assert slot.read_text() == token and cfg.read_bytes() == raced
+            run(b'@@model --reset\n')
+            reply(start('@@models --session next'), found)
+            run(b'@@provider remove other\n', prompt)
+            run(b'yes\n')
+            status(0)
+            assert not slot.exists() and not select.select([sock], [], [], 0)[0]
+            assert b'next' in run(b'@@models --current\n')
+
         with shell('dumb') as run:
             run()
             configure(multi=True)
@@ -270,6 +406,10 @@ def check_models(shell, cfg, history):
                 send(start('@@models next'), b'{"data":[],"has_more":true}', code)
                 answer(b'cancel', '列表不完整' if code == 200 else '不支持')
                 status(1)
+            for code in (200, 404, 405, 501):
+                send(start('@@providers use office next'), b'{"data":[],"has_more":true}', code)
+                answer(b'cancel', '列表不完整' if code == 200 else '不支持')
+                status(1)
             assert original == cfg.read_bytes()
             truncated = json.dumps(dict(data=[dict(id=str(i)) for i in range(1025)])).encode()
             send(start('@@models --session 1024'), truncated)
@@ -301,16 +441,20 @@ endpoint="http://{host}"
 policy="check"
 actions=["run_command"]
 """
-            for temporary in (False, True):
+            for cmd, temporary in [('@@models other/next', False),
+                                   ('@@models --session other/next', True),
+                                   ('@@providers use other next', False)]:
                 for choice in (b'cancel', b'ask', b'yes'):
-                    configure(multi=True)
-                    text = cfg.read_text().replace('http://127.0.0.1"', f'http://{host}/target"')
-                    text = text.replace('MISSING', 'D5_KEY')+rules
+                    pair()
+                    text = cfg.read_text()+rules
                     cfg.write_text(text)
                     assert '独立审查器'.encode() in run(b'@@model judge\n')
                     status(1)
                     assert not select.select([sock], [], [], 0)[0]
-                    cmd = '@@models '+('--session ' if temporary else '')+'other/next'
+                    if cmd.startswith('@@providers'):
+                        run(b'@@providers use other judge\n')
+                        status(1)
+                        assert not select.select([sock], [], [], 0)[0]
                     send(start(cmd, '/target/models'), found)
                     answer(choice, '信任并记住')
                     status(int(choice == b'cancel'))

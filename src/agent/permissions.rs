@@ -101,12 +101,12 @@ impl Permissions {
             .map_err(|_| "权限配置格式、模式或字段无效")?;
         if let Some(records) = &p.trust
             && records.iter().any(|(k, v)| {
-                [k, v].iter().any(|s| {
-                    s.len() != 64
-                        || !s
-                            .bytes()
+                !matches!(k.len(), 64 | 128)
+                    || v.len() != 64
+                    || [k, v].iter().any(|s| {
+                        !s.bytes()
                             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                })
+                    })
             })
         {
             return Err("信任记录摘要无效");

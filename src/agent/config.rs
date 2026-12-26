@@ -361,7 +361,7 @@ fn resolve(
     permissions.instance = instance.into();
     if let Some(records) = &permissions.trust {
         let (target, scope) = selection::binding(instance, table, model, rules)?;
-        permissions.bound = records.get(&target) == Some(&scope);
+        permissions.bound = selection::trusted(records, instance, &target, &scope);
     }
     Ok((
         Config {

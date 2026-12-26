@@ -12,6 +12,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "@@models",
         "联网选择，ID 持久切换，--session ID 临时切换，--reset 恢复默认",
     ),
+    ("@@providers", "浏览、切换或删除提供商"),
     ("@@onboard", "初始化或编辑提供商"),
     ("@@models --current", "本地查看当前模型"),
     ("@@models --refresh", "联网刷新模型列表"),

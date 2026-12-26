@@ -64,7 +64,7 @@ impl Session {
         let plan = Switch::new(target, self.selection.as_ref()).map_err(io::Error::other)?;
         self.apply_switch(plan)
     }
-    fn apply_switch(&mut self, plan: Switch) -> io::Result<()> {
+    pub(crate) fn apply_switch(&mut self, plan: Switch) -> io::Result<()> {
         let (reader, writer) = io::pipe()?;
         self.jobs.cancelled = false;
         self.launch(std::iter::once(Stage::Switch(&plan, writer)), false)?;
@@ -73,6 +73,14 @@ impl Session {
         }
         self.selection = plan.validate(reader).map_err(io::Error::other)?;
         self.preview = None;
+        Ok(())
+    }
+
+    pub(crate) fn verify_model(&mut self, plan: &Switch) -> io::Result<()> {
+        self.launch(
+            std::iter::once(Stage::Models(plan.candidate(), Query::Verify)),
+            false,
+        )?;
         Ok(())
     }
 
@@ -98,10 +106,7 @@ impl Session {
                 return Ok(2);
             }
             let plan = Switch::new(Some(target.clone()), Some(&view)).map_err(io::Error::other)?;
-            self.launch(
-                std::iter::once(Stage::Models(plan.candidate(), Query::Verify)),
-                false,
-            )?;
+            self.verify_model(&plan)?;
             if self.status != 0 {
                 return Ok(self.status);
             }

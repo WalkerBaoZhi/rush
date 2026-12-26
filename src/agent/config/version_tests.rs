@@ -165,3 +165,39 @@ fn d9_same_model_and_endpoint_separate_accounts_and_instances() {
         assert!(!fields(&changed).unwrap().0.permissions.bound);
     }
 }
+
+#[test]
+fn removal_preserves_other_grants_and_revokes_legacy_matches() {
+    let mut table = document("version=2\n[agent]\nprovider='one'\nmodel='same'\n[permissions.auto]\nworkspace='/tmp'\nendpoint='http://127.0.0.1'\nmodel='same'\nallow=['read_file']").unwrap();
+    let provider = document("protocol='openai-chat'\nbase_url='http://127.0.0.1'").unwrap();
+    let mut records = toml::Table::new();
+    let mut providers = toml::Table::new();
+    for name in ["one", "two"] {
+        providers.insert(name.into(), provider.clone().into());
+        for model in ["same", "legacy", "third"] {
+            let (key, scope) =
+                selection::binding(name, &provider, model, table.get("permissions")).unwrap();
+            let key = if model == "legacy" {
+                key[..64].to_string()
+            } else {
+                key
+            };
+            records.insert(key, scope.into());
+        }
+    }
+    table.insert("providers".into(), providers.into());
+    table
+        .get_mut("permissions")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("trust".into(), records.into());
+    selection::forget(&mut table, "two");
+    for name in ["one", "two"] {
+        for model in ["same", "legacy", "third"] {
+            table["agent"]["provider"] = name.into();
+            table["agent"]["model"] = model.into();
+            assert_eq!(select(&table).unwrap().0.permissions.bound, name == "one");
+        }
+    }
+}

@@ -51,14 +51,44 @@ pub(super) fn binding(
     let target = hash(&format!("{instance}\0{identity}\0{model}"));
     let mut scope = target.clone();
     storage::section(auto, "", &mut scope)?;
-    Ok((target, hash(&scope)))
+    Ok((format!("{target}{}", hash(instance)), hash(&scope)))
+}
+
+// D9 旧键只有目标摘要，无法枚举其模型。删除后禁止同名实例再匹配旧键。
+fn revoked(instance: &str) -> String {
+    format!("{}{}", "0".repeat(64), hash(instance))
+}
+
+pub(super) fn forget(table: &mut Table, instance: &str) {
+    if let Some(records) = table
+        .get_mut("permissions")
+        .and_then(|p| p.get_mut("trust"))
+        .and_then(Value::as_table_mut)
+    {
+        let owner = hash(instance);
+        records.retain(|key, _| key.len() == 64 || !key.ends_with(&owner));
+        if records.keys().any(|key| key.len() == 64) {
+            records.insert(revoked(instance), "0".repeat(64).into());
+        }
+    }
+}
+
+pub(super) fn trusted(
+    records: &std::collections::BTreeMap<String, String>,
+    instance: &str,
+    target: &str,
+    scope: &String,
+) -> bool {
+    records.get(target) == Some(scope)
+        || (!records.contains_key(&revoked(instance))
+            && target.get(..64).and_then(|key| records.get(key)) == Some(scope))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct View {
     pub(super) stamp: String,
-    target: Option<(String, String)>,
+    pub(super) target: Option<(String, String)>,
     pub(crate) ask: bool,
 }
 

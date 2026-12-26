@@ -243,3 +243,50 @@ fn onboarding_rollback_after_publication() {
         assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
     }
 }
+
+#[test]
+fn removal_commits_before_erasing_managed_slots() {
+    for kind in ["keyring", "session", "file"] {
+        let f = tests::Fixture::new();
+        let mut vault = Vault::default();
+        let ring = Fake(true, RefCell::default());
+        let id = "a".repeat(32);
+        let slot = format!("credential-spare-{id}");
+        let endpoint = "http://127.0.0.1";
+        let data = b"fixture";
+        match kind {
+            "keyring" => ring.put(&slot, data).unwrap(),
+            "session" => vault.insert(&slot, endpoint, data).unwrap(),
+            _ => {
+                let path = f.0.join(&slot);
+                fs::write(&path, data).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        let present = |vault: &Vault| match kind {
+            "keyring" => ring.get(&slot).unwrap().is_some(),
+            "session" => vault.deliver(slot.clone(), endpoint).is_ok(),
+            _ => f.0.join(&slot).exists(),
+        };
+        let mut text = encode(&f.snapshot().draft).unwrap();
+        let field = "credential";
+        text.push_str(&format!("\n[providers.spare]\nprotocol='openai-chat'\nbase_url='{endpoint}'\n{field}='{kind}:{id}'\n"));
+        fs::write(f.path(), &text).unwrap();
+        assert_eq!(
+            f.snapshot()
+                .remove_provider("spare", &mut vault, &ring, |_, _| Err(io::Error::other(
+                    "injected"
+                ))),
+            Err(FAILED)
+        );
+        assert_eq!(fs::read_to_string(f.path()).unwrap(), text);
+        assert!(present(&vault));
+        assert_eq!(
+            f.snapshot()
+                .remove_provider("spare", &mut vault, &ring, |f, b| f.write_all(b)),
+            Ok(None)
+        );
+        assert!(!present(&vault));
+        assert!(f.snapshot().draft["providers"].get("spare").is_none());
+    }
+}

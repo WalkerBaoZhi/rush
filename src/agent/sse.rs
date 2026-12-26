@@ -7,21 +7,29 @@ const MAX_EVENT: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct Decoder {
+    frames: Frames,
+    stopped: bool,
+    usage: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Frames {
     line: Vec<u8>,
     data: Vec<u8>,
     size: usize,
     after_cr: bool,
     started: bool,
-    stopped: bool,
-    usage: bool,
 }
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-impl Decoder {
-    pub(super) fn push(&mut self, byte: u8) -> io::Result<Option<Event>> {
+impl Frames {
+    pub(super) fn complete(&self) -> bool {
+        self.size == 0
+    }
+    pub(super) fn push(&mut self, byte: u8) -> io::Result<Option<Vec<u8>>> {
         let lf_after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r') && byte == b'\n';
         let newline = matches!(byte, b'\r' | b'\n');
         // 计入每个非空行的原始换行字节。空行分隔符（含 CR 后的 LF）不占额度。
@@ -71,19 +79,22 @@ impl Decoder {
         if self.data.pop().is_none() {
             return Ok(None);
         }
-        let result = self.decode();
-        self.data.clear();
-        result
+        Ok(Some(std::mem::take(&mut self.data)))
     }
+}
 
-    fn decode(&mut self) -> io::Result<Option<Event>> {
-        if self.data == b"[DONE]" {
+impl Decoder {
+    pub(super) fn push(&mut self, byte: u8) -> io::Result<Option<Event>> {
+        let Some(data) = self.frames.push(byte)? else {
+            return Ok(None);
+        };
+        if data == b"[DONE]" {
             return self
                 .stopped
                 .then_some(Some(Event::Done))
                 .ok_or_else(invalid);
         }
-        let chunk: Value = serde_json::from_slice(&self.data).map_err(|_| invalid())?;
+        let chunk: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
         if chunk.get("error").is_some() {
             return Err(invalid());
         }
@@ -99,7 +110,10 @@ impl Decoder {
         if self.stopped || choice["index"] != 0 || !delta.is_object() {
             return Err(invalid());
         }
-        if !delta["tool_calls"].is_null() || !delta["function_call"].is_null() {
+        if (!delta["tool_calls"].is_null()
+            && !delta["tool_calls"].as_array().is_some_and(Vec::is_empty))
+            || !delta["function_call"].is_null()
+        {
             return Ok(Some(Event::ToolCall));
         }
         if !delta["refusal"].is_null() || (!delta["role"].is_null() && delta["role"] != "assistant")
@@ -133,6 +147,15 @@ mod tests {
             .bytes()
             .filter_map(|b| decoder.push(b).transpose())
             .collect()
+    }
+
+    #[test]
+    fn empty_calls_are_text() {
+        let input = STOP.replace(
+            "{}",
+            r#"{"tool_calls":[],"reasoning_content":"hidden","content":"ok"}"#,
+        );
+        assert!(matches!(decode(&input).unwrap().as_slice(), [Event::Text(s)] if s=="ok"));
     }
 
     #[test]

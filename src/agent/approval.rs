@@ -131,11 +131,14 @@ impl Gate {
         self.tool = tool.to_owned()
     }
     pub(super) fn denied(&self, tool: &str) -> bool {
-        self.permissions.mode == Mode::Auto && self.permissions.auto.deny.iter().any(|x| x == tool)
+        self.permissions.auto.deny.iter().any(|x| x == tool)
     }
     fn decide(&self, action: Action<'_>, ctl: &Control<'_>) -> Policy {
         let initial = action.policy();
-        if initial == Policy::Deny || self.denied(&self.tool) {
+        if initial == Policy::Deny
+            || self.denied(&self.tool)
+            || (matches!(action, Action::Send { .. }) && self.denied("send_results"))
+        {
             return Policy::Deny;
         }
         if self.full() {
@@ -145,7 +148,7 @@ impl Gate {
             return initial;
         }
         let r = &self.permissions.auto;
-        let matched = self.permissions.bound && r.matches_workspace();
+        let matched = self.permissions.matches_scope();
         if initial == Policy::Allow {
             // ask 允许本地只读。严格回退时仍要求明确匹配读取规则。
             return if r.fallback == Fallback::Ask || (matched && r.allow.contains(&self.tool)) {
@@ -240,8 +243,24 @@ fn foreground(tty: &File) -> bool {
 }
 
 // 只读取控制终端。随机挑战防止预输入、跨任务重播和模型猜测下一动作号。
+#[derive(PartialEq)]
+pub(super) enum Answer {
+    Yes,
+    Ask,
+    Cancel,
+}
 pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
-    if preview.len() > 2048 || control.deadline.is_none() {
+    challenge(control, number, preview, false).map(|s| s == Answer::Yes)
+}
+
+pub(super) fn challenge(
+    control: &Control<'_>,
+    number: usize,
+    preview: &str,
+    switch: bool,
+) -> Option<Answer> {
+    let limit = if switch { 16 * 1024 } else { 2048 };
+    if preview.len() > limit || control.deadline.is_none() {
         return None;
     }
     let mut tty = OpenOptions::new()
@@ -259,11 +278,16 @@ pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Op
     if !foreground(&tty) || control.stopped().is_some() {
         return None;
     }
-    write!(
-        tty,
-        "\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}"
-    )
-    .ok()?;
+    let manual = answer.replacen("yes", "ask", 1);
+    if switch {
+        write!(tty,"\n{preview}\n取消请输入 cancel（默认取消）\n仅人工审批请输入 {manual}信任并记住请输入 {answer}").ok()?;
+    } else {
+        write!(
+            tty,
+            "\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}"
+        )
+        .ok()?;
+    }
     let mut line = [0; 128];
     loop {
         if control.stopped().is_some() || !foreground(&tty) {
@@ -271,11 +295,16 @@ pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Op
         }
         match tty.read(&mut line) {
             Ok(n) => {
-                return Some(
-                    foreground(&tty)
-                        && control.stopped().is_none()
-                        && line.get(..n) == Some(answer.as_bytes()),
-                );
+                if !foreground(&tty) || control.stopped().is_some() {
+                    return None;
+                }
+                return Some(if line.get(..n) == Some(answer.as_bytes()) {
+                    Answer::Yes
+                } else if switch && line.get(..n) == Some(manual.as_bytes()) {
+                    Answer::Ask
+                } else {
+                    Answer::Cancel
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10))
@@ -372,4 +401,46 @@ fn controlling_terminal() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn d9_deny_precedes_all_modes() {
+    let ctl = Control {
+        cancelled: &|| false,
+        now: &std::time::Instant::now,
+        deadline: None,
+    };
+    for mode in [Mode::Auto, Mode::Ask, Mode::Full] {
+        let mut gate = Gate::default();
+        gate.permissions.mode = mode;
+        gate.permissions.bound = true;
+        gate.permissions.auto.deny = vec!["send_results".into(), "replace_text".into()];
+        gate.permissions.auto.send_results.push("read_file".into());
+        gate.select("read_file");
+        assert_eq!(
+            gate.decide(
+                Action::Send {
+                    endpoint: "local",
+                    source: "file",
+                    delta: "data",
+                    resend: ""
+                },
+                &ctl
+            ),
+            Policy::Deny
+        );
+        gate.select("replace_text");
+        assert_eq!(
+            gate.decide(
+                Action::Replace {
+                    root: "/",
+                    path: "demo",
+                    before: "a",
+                    after: "b"
+                },
+                &ctl
+            ),
+            Policy::Deny
+        );
+    }
 }

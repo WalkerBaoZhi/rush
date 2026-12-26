@@ -312,12 +312,19 @@ impl Editor {
             }
             if primary {
                 mode = Prefix::classify(&line, mode);
+                if matches!(mode, Prefix::Agent(_))
+                    && session.selection.as_ref().is_some_and(|v| v.ask)
+                {
+                    mode = Prefix::Agent(Mode::Ask);
+                }
                 if previous != mode {
                     if !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
                     } else if !matches!(previous, Prefix::Agent(_)) {
-                        model = crate::agent::summary()
-                            .map_or_else(|| "Not configured".into(), |cfg| cfg.model);
+                        model = session.preview_model().map_or_else(
+                            || "Not configured".into(),
+                            |cfg| format!("{} / {}", cfg.model, cfg.instance.unwrap_or_default()),
+                        );
                     }
                     indicator(&mut out, mode, &model, self.settings.highlight)?;
                 }

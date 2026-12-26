@@ -22,31 +22,42 @@ pub(super) struct Config {
     pub(super) api_key: Option<String>,
 }
 
-pub(super) fn load(delivery: Option<Delivery>) -> Result<Config, String> {
+pub(crate) mod selection;
+pub(super) fn load(
+    delivery: Option<Delivery>,
+    view: Option<&selection::View>,
+) -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
         .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
-    load_at(&path, |name| env::var(name).ok(), delivery)
+    load_checked(&path, |name| env::var(name).ok(), delivery, view)
 }
 
+#[cfg(test)]
 fn load_at(
     path: &Path,
     lookup: impl FnOnce(&str) -> Option<String>,
     delivery: Option<Delivery>,
 ) -> Result<Config, String> {
+    load_checked(path, lookup, delivery, None)
+}
+fn load_checked(
+    path: &Path,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    delivery: Option<Delivery>,
+    view: Option<&selection::View>,
+) -> Result<Config, String> {
     let (text, meta) = read(path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
-    let mut cfg = authenticate(&text, path, lookup, delivery)
-        .map_err(|error| format!("{path:?} 中{error}"))?;
-    if cfg.permissions.mode == super::Mode::Full {
-        let snapshot = format!(
-            "{}:{}:{}:{}:{}",
-            meta.dev(),
-            meta.ino(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-            text
-        );
-        let hash = ring::digest::digest(&ring::digest::SHA256, snapshot.as_bytes());
-        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let name = selection::stamp(&text, &meta);
+    if let Some(v) = view
+        && v.stamp != name
+    {
+        return Err(selection::RETRY.into());
+    }
+    let (mut cfg, source) = selection::effective(document(&text)?, view)?;
+    if let Some(value) = source.resolve(path, &cfg.permissions.raw_endpoint, lookup, delivery)? {
+        cfg.api_key.replace(value);
+    }
+    if cfg.permissions.mode == super::Mode::Full && view.is_none() {
         cfg.permissions.consent = Some(path.with_file_name(format!(".full-{name}")));
     }
     Ok(cfg)
@@ -125,18 +136,6 @@ fn read_at(dir: &File) -> io::Result<(String, std::fs::Metadata)> {
         .map_err(|_| io::Error::other("请使用 UTF-8 编码"))
 }
 
-pub(super) fn discovery(online: bool, delivery: Option<Delivery>) -> Result<Config, String> {
-    let path = location("XDG_CONFIG_HOME", ".config", "config.toml").ok_or("配置目录不可用")?;
-    let (text, _) =
-        read(&path).map_err(|e| format!("配置读取失败，请检查文件是否存在和权限，{e}"))?;
-    if online {
-        authenticate(&text, &path, |name| env::var(name).ok(), delivery)
-    } else {
-        fields(&text).map(|(cfg, _)| cfg)
-    }
-    .map_err(|reason| format!("配置无效，{reason}"))
-}
-
 #[allow(dead_code)]
 pub(crate) mod credentials;
 use credentials::{Delivery, Source};
@@ -154,6 +153,7 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
     authenticate(text, Path::new("/unused"), lookup, None)
 }
 
+#[cfg(test)]
 fn authenticate(
     text: &str,
     path: &Path,
@@ -161,7 +161,7 @@ fn authenticate(
     delivery: Option<Delivery>,
 ) -> Result<Config, &'static str> {
     let (mut config, source) = fields(text)?;
-    if let Some(value) = source.resolve(path, &config.base_url, lookup, delivery)? {
+    if let Some(value) = source.resolve(path, &config.permissions.raw_endpoint, lookup, delivery)? {
         config.api_key.replace(value);
     }
     Ok(config)
@@ -175,12 +175,9 @@ pub(crate) struct Summary {
     pub mode: super::Mode,
 }
 
-pub(crate) fn summary() -> Option<Summary> {
+pub(crate) fn summary(view: Option<&selection::View>) -> Option<Summary> {
     use unicode_width::UnicodeWidthChar;
-    let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
-    let (text, _) = read(&path).ok()?;
-    let table = document(&text).ok()?;
-    let (cfg, source) = select(&table).ok()?;
+    let (cfg, source) = selection::local(view).ok()?;
     // escape_debug 也识别 Unicode 格式控制符，保留普通引号与反斜杠。
     let model = cfg
         .model
@@ -195,11 +192,7 @@ pub(crate) fn summary() -> Option<Summary> {
         .collect();
     Some(Summary {
         auth: source.label(),
-        instance: table
-            .get("agent")
-            .and_then(|a| a.get("provider"))
-            .and_then(toml::Value::as_str)
-            .map(str::to_owned),
+        instance: Some(cfg.permissions.instance.clone()),
         model,
         endpoint: if cfg.base_url.scheme_str() == Some("http") {
             "HTTP (loopback)"
@@ -215,6 +208,7 @@ fn document(text: &str) -> Result<toml::Table, &'static str> {
         .map_err(|_| "TOML 格式无效，请检查引号和重复字段")
 }
 
+#[cfg(test)]
 fn fields(text: &str) -> Result<(Config, Source), &'static str> {
     select(&document(text)?)
 }
@@ -308,6 +302,13 @@ fn allowed(table: &toml::Table, keys: &[&str]) -> Result<(), &'static str> {
 }
 
 fn legacy(table: &toml::Table) -> Result<(Config, Source), &'static str> {
+    if table
+        .get("permissions")
+        .and_then(|v| v.get("trust"))
+        .is_some()
+    {
+        return Err("信任记录需要 v2");
+    }
     if table.keys().any(|k| {
         !matches!(
             k.as_str(),
@@ -333,7 +334,7 @@ fn resolve(
         .filter(|v| !v.trim().is_empty() && !v.contains(char::is_control))
         .ok_or("model 必须是非空白且不含控制字符的字符串")?;
     let (base_url, local) = address(table)?;
-    let permissions = super::permissions::Permissions::parse(
+    let mut permissions = super::permissions::Permissions::parse(
         rules,
         table
             .get("base_url")
@@ -342,6 +343,11 @@ fn resolve(
         model,
     )?;
     let key_name = Source::parse(table, instance, local)?;
+    permissions.instance = instance.into();
+    if let Some(records) = &permissions.trust {
+        let (target, scope) = selection::binding(instance, table, model, rules)?;
+        permissions.bound = records.get(&target) == Some(&scope);
+    }
     Ok((
         Config {
             permissions,

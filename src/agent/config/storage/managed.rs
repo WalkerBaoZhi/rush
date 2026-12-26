@@ -147,7 +147,7 @@ impl Snapshot {
         match &source {
             Source::File(slot) => publish(&dir, slot, data)?,
             Source::Keyring(slot) => ring.put(slot, data)?,
-            Source::Session(slot) => vault.insert(slot, &cfg.base_url, data)?,
+            Source::Session(slot) => vault.insert(slot, &cfg.permissions.raw_endpoint, data)?,
             _ => return Err(BAD),
         }
         let mut published = false;

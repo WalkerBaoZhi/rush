@@ -1,3 +1,4 @@
+use crate::agent::selection::{RETRY, Switch, View};
 use crate::executor::Streams;
 use crate::jobs::{Job, Jobs};
 use crate::parser::{self, Condition, Redirect, SimpleCommand};
@@ -18,16 +19,47 @@ pub enum Outcome {
 pub struct Session {
     pub status: u8,
     pub jobs: Jobs,
+    pub selection: Option<View>,
+    pub preview: Option<View>,
     pub vault: crate::agent::credentials::Vault,
 }
 
-enum Stage {
+enum Stage<'a> {
+    Switch(&'a Switch, io::PipeWriter),
     Command(SimpleCommand),
     Models,
     Agent(SimpleCommand),
 }
 
 impl Session {
+    pub fn preview_model(&mut self) -> Option<crate::agent::Summary> {
+        self.preview = Some(self.selection.clone().unwrap_or_else(View::current));
+        crate::agent::summary(self.preview.as_ref())
+    }
+    pub fn refresh_selection(&mut self) -> io::Result<()> {
+        if self.selection.as_ref().is_some_and(|v| !v.fresh()) {
+            self.selection = None;
+            self.preview = None;
+            return Err(io::Error::other(RETRY));
+        }
+        Ok(())
+    }
+    // 内部接口，D7 才开放命令分发。
+    #[allow(dead_code)]
+    pub(crate) fn switch(&mut self, target: Option<(String, String)>) -> io::Result<()> {
+        self.refresh_selection()?;
+        let plan = Switch::new(target, self.selection.as_ref()).map_err(io::Error::other)?;
+        let (reader, writer) = io::pipe()?;
+        self.jobs.cancelled = false;
+        self.launch(std::iter::once(Stage::Switch(&plan, writer)), false)?;
+        if self.status != 0 {
+            return Err(io::Error::other("切换未完成"));
+        }
+        self.selection = plan.validate(reader).map_err(io::Error::other)?;
+        self.preview = None;
+        Ok(())
+    }
+
     pub fn models(&mut self) -> io::Result<u8> {
         self.jobs.cancelled = false;
         if let Err(error) = self.launch(std::iter::once(Stage::Models), false) {
@@ -105,9 +137,9 @@ impl Session {
         self.launch(commands.into_iter().map(Stage::Command), background)
     }
 
-    fn launch(
+    fn launch<'a>(
         &mut self,
-        commands: impl ExactSizeIterator<Item = Stage>,
+        commands: impl ExactSizeIterator<Item = Stage<'a>>,
         background: bool,
     ) -> io::Result<Outcome> {
         let count = commands.len();
@@ -121,14 +153,27 @@ impl Session {
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
             let models = matches!(stage, Stage::Models);
-            let delivery = if matches!(stage, Stage::Command(_)) {
-                None
-            } else {
-                self.vault.prepare()?
-            };
+            let mut review = None;
+            let mut channel = None;
+            let mut delivery = None;
+            if matches!(stage, Stage::Agent(_) | Stage::Models) {
+                self.refresh_selection()?;
+                let view = if models { None } else { self.preview.take() }
+                    .or_else(|| self.selection.clone())
+                    .unwrap_or_else(View::current);
+                if !view.fresh() {
+                    return Err(io::Error::other(RETRY));
+                }
+                delivery = self.vault.prepare_for(&view)?;
+                channel = Some(view.pipe()?);
+            }
             let cmd = match stage {
                 Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
                 Stage::Models => SimpleCommand::default(),
+                Stage::Switch(plan, pipe) => {
+                    review = Some((plan, pipe));
+                    SimpleCommand::default()
+                }
             };
             let argv: Vec<_> = cmd
                 .words
@@ -147,7 +192,9 @@ impl Session {
                     return Err(e);
                 }
             };
-            if models {
+            if review.is_some() {
+                job.name = "模型授权复核".into();
+            } else if models {
                 job.name = "@@models".into();
             } else if builtin && count == 1 && !background {
                 let (code, exit) = self.run_stage(streams, cmd.redirects, &argv, true);
@@ -185,14 +232,18 @@ impl Session {
                             return Err(io::Error::other("作业启动同步失败"));
                         }
                         drop(gate);
-                        if models {
-                            return crate::agent::models(delivery);
+                        if let Some((plan, pipe)) = review {
+                            plan.review(pipe).map_err(io::Error::other)?;
+                            return Ok(0);
                         }
-                        if let Some(pipe) = delivery {
-                            // 会话凭据只经匿名管道进入当前任务，复用 -a 的参数验证。
+                        if let Some(pipe) = channel {
+                            let view = View::receive(pipe)?;
+                            if models {
+                                return crate::agent::models(delivery, &view);
+                            }
                             let args = argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
                             return crate::run(args, |task, mode| {
-                                crate::agent::foreground(task, mode, Some(pipe))
+                                crate::agent::foreground(task, mode, delivery, Some(view))
                             });
                         }
                         Ok(self.run_stage(streams, cmd.redirects, &argv, false).0)

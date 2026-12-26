@@ -32,7 +32,17 @@ impl Snapshot {
 
     fn open(path: PathBuf) -> Result<Self, &'static str> {
         let (original, metadata) = read(&path).map_err(|_| "无法安全读取配置")?;
-        let mut draft = document(&original)?;
+        let (draft, legacy) = Self::normalize(&original)?;
+        Ok(Self {
+            path,
+            original,
+            metadata,
+            legacy,
+            draft,
+        })
+    }
+    fn normalize(original: &str) -> Result<(Table, bool), &'static str> {
+        let mut draft = document(original)?;
         select(&draft)?;
         let legacy = !draft.contains_key("version");
         if legacy {
@@ -54,15 +64,48 @@ impl Snapshot {
                 draft.insert("permissions".into(), rules);
             }
         }
-        Ok(Self {
-            path,
-            original,
-            metadata,
-            legacy,
-            draft,
-        })
+        Ok((draft, legacy))
     }
 
+    // 旧单目标规则没有凭据标识。内部事务改变目标或范围时禁止退回旧匹配逻辑。
+    fn encoded(&self) -> Result<String, &'static str> {
+        let Some(rules) = self.draft.get("permissions") else {
+            return encode(&self.draft);
+        };
+        if rules.get("auto").is_none() || rules.get("trust").is_some() {
+            return encode(&self.draft);
+        }
+        let (old, _) = Self::normalize(&self.original)?;
+        let identity = |t: &Table| {
+            let agent = t.get("agent")?;
+            let name = agent.get("provider")?.as_str()?;
+            let provider = t.get("providers")?.get(name)?;
+            Some((
+                agent.clone(),
+                provider.clone(),
+                t.get("permissions")?.get("auto")?.clone(),
+            ))
+        };
+        if identity(&old) == identity(&self.draft)
+            && old
+                .get("permissions")
+                .and_then(|p| p.get("trust"))
+                .is_none()
+        {
+            return encode(&self.draft);
+        }
+        let mut draft = self.draft.clone();
+        draft
+            .get_mut("permissions")
+            .and_then(Value::as_table_mut)
+            .ok_or(INVALID)?
+            .insert("trust".into(), Table::new().into());
+        encode(&draft)
+    }
+
+    pub(super) fn stamp(&self) -> String {
+        super::selection::stamp(&self.original, &self.metadata)
+    }
     pub(crate) fn save(&self) -> Result<(), &'static str> {
         self.persist(|file, data| file.write_all(data))
     }
@@ -81,7 +124,7 @@ impl Snapshot {
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         published: &mut bool,
     ) -> Result<(), &'static str> {
-        let data = encode(&self.draft)?;
+        let data = self.encoded()?;
 
         self.verify(dir)?;
         let mut temp = Temporary::create(dir).map_err(|_| FAILED)?;
@@ -240,7 +283,7 @@ fn encode(table: &Table) -> Result<String, &'static str> {
     Ok(out)
 }
 
-fn section(table: &Table, path: &str, out: &mut String) -> Result<(), &'static str> {
+pub(super) fn section(table: &Table, path: &str, out: &mut String) -> Result<(), &'static str> {
     for (key, value) in table {
         if !value.is_table() {
             out.push_str(key);

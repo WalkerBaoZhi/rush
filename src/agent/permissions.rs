@@ -39,16 +39,22 @@ pub(super) fn supported(program: &str, args: &[&str]) -> bool {
 pub(super) struct Permissions {
     pub mode: Mode,
     pub auto: Rules,
+    pub trust: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(skip)]
+    pub instance: String,
+    #[serde(skip)]
+    pub raw_endpoint: String,
     #[serde(skip)]
     pub consent: Option<PathBuf>,
     #[serde(skip)]
+    // 仅表示目标与规则绑定。执行动作时仍须核对当前工作区。
     pub bound: bool,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Rules {
-    workspace: PathBuf,
+    pub workspace: PathBuf,
     endpoint: String,
     model: String,
     pub allow: Vec<String>,
@@ -84,12 +90,27 @@ impl Permissions {
         model: &str,
     ) -> Result<Self, &'static str> {
         let Some(value) = value else {
-            return Ok(Self::default());
+            return Ok(Self {
+                raw_endpoint: base.into(),
+                ..Self::default()
+            });
         };
         let mut p: Self = value
             .clone()
             .try_into()
             .map_err(|_| "权限配置格式、模式或字段无效")?;
+        if let Some(records) = &p.trust
+            && records.iter().any(|(k, v)| {
+                [k, v].iter().any(|s| {
+                    s.len() != 64
+                        || !s
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+            })
+        {
+            return Err("信任记录摘要无效");
+        }
         let r = &p.auto;
         let known = |s: &String| {
             matches!(
@@ -134,14 +155,28 @@ impl Permissions {
         {
             return Err("自动审批须绑定绝对工作区、模型和端点");
         }
-        p.bound = r.endpoint == base && r.model == model && r.matches_workspace();
+        p.raw_endpoint = base.into();
+        p.bound = r.endpoint == base && r.model == model;
         Ok(p)
+    }
+
+    pub fn matches_scope(&self) -> bool {
+        self.bound && self.auto.matches_workspace()
+    }
+
+    pub fn needs_review(&self) -> bool {
+        let r = &self.auto;
+        !self.bound
+            && (!r.allow.is_empty()
+                || !r.commands.is_empty()
+                || !r.send_results.is_empty()
+                || r.reviewer.is_some())
     }
 
     pub fn enter(&self, control: &Control<'_>, endpoint: &str, model: &str) -> Result<(), End> {
         let mode = match self.mode {
             Mode::Ask => "ask 待我审批",
-            Mode::Auto if self.bound => "auto 自动审批",
+            Mode::Auto if self.matches_scope() => "auto 自动审批",
             Mode::Auto => "auto 未匹配授权范围",
             Mode::Full => "full 完全权限",
         };
@@ -155,7 +190,9 @@ impl Permissions {
             return Ok(());
         }
         let warning = format!(
-            "完全权限可跨目录读写、执行任意程序、联网及外发结果到 {:?}。可能造成数据丢失。{}",
+            "提供商 {:?}，模型 {:?}，完全权限可跨目录读写、执行任意程序、联网及外发结果到 {:?}。可能造成数据丢失。{}",
+            self.instance,
+            model,
             endpoint,
             if self.consent.is_some() {
                 "本次确认将对当前配置持续生效。"

@@ -29,6 +29,17 @@ fn selected_instance_only() {
 }
 
 #[test]
+fn reject_invalid_instance_characters_before_lookup() {
+    for name in ["bad/name", "bad.name"] {
+        let invalid = MULTI
+            .replace("[providers.work-2]", r#"[providers."work-2"]"#)
+            .replace("work-2", name);
+        let result = parse(&invalid, |_| panic!("unexpected lookup for {name}"));
+        assert_eq!(result.err(), Some("提供商实例名无效"), "{name}");
+    }
+}
+
+#[test]
 fn reject_invalid_before_lookup() {
     for invalid in [
         MULTI.replace("= 2", "= 3"),
@@ -38,7 +49,6 @@ fn reject_invalid_before_lookup() {
         MULTI.replace("[agent]", "[agent]\nextra=1"),
         MULTI.replace("provider = \"work-2\"", ""),
         MULTI.replace("providers.work-2", "providers.absent"),
-        MULTI.replace("work-2", "\"bad/name\""),
         MULTI.replace("work-2", &"a".repeat(65)),
         MULTI.replace("fixture", " "),
         MULTI.replace("fixture", r"bad\n"),

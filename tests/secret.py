@@ -10,7 +10,7 @@ import sys
 import termios
 import time
 
-cmd = [sys.argv[1], '--ignored', '--exact', 'editor::secret::tests::driver', '--nocapture']
+cmd = [sys.argv[1], '--ignored', '--exact', 'editor::hidden::tests::driver', '--nocapture']
 
 
 def check(keys, expected):

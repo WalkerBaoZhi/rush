@@ -82,7 +82,7 @@ fn invalid() -> io::Error {
 }
 
 fn collect() -> io::Result<Outcome> {
-    let mut secret = Secret {
+    let mut buf = Secret {
         bytes: Box::new([0; LIMIT + 1]),
         len: 0,
     };
@@ -97,34 +97,34 @@ fn collect() -> io::Result<Outcome> {
             Err(e) => return Err(e.into()),
             _ => {}
         }
-        let i = secret.len;
-        match read(&input, &mut secret.bytes[i..=i]) {
+        let i = buf.len;
+        match read(&input, &mut buf.bytes[i..=i]) {
             Ok(0) => return Ok(Outcome::Eof),
             Err(nix::errno::Errno::EINTR) => continue,
             Err(e) => return Err(e.into()),
             _ => {}
         }
-        match secret.bytes[i] {
+        match buf.bytes[i] {
             3 => return Ok(Outcome::Interrupted),
             4 => return Ok(Outcome::Eof),
             27 => return Ok(Outcome::Cancelled),
-            8 | 127 => secret.backspace(),
+            8 | 127 => buf.backspace(),
             10 | 13 => {
                 // 回车以外的排队数据意味着可能粘贴了多行。
                 if i == 0
                     || poll(&mut fds, 0u16)? != 0
-                    || std::str::from_utf8(secret.expose()).is_err()
+                    || std::str::from_utf8(buf.expose()).is_err()
                 {
                     return Err(invalid());
                 }
-                secret.bytes[i] = 0;
-                return Ok(Outcome::Submitted(secret));
+                buf.bytes[i] = 0;
+                return Ok(Outcome::Submitted(buf));
             }
             0..=31 => return Err(invalid()),
             _ if i == LIMIT => return Err(invalid()),
             _ => {
-                secret.len += 1;
-                match std::str::from_utf8(secret.expose()) {
+                buf.len += 1;
+                match std::str::from_utf8(buf.expose()) {
                     Ok(s)
                         if s.ends_with(['\u{2028}', '\u{2029}'])
                             || s.ends_with(char::is_control) =>

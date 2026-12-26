@@ -16,7 +16,7 @@ use unicode_width::UnicodeWidthChar;
 pub(crate) mod menu;
 // D4/D6 接入前仅由隔离测试调用。
 #[allow(dead_code)]
-pub(crate) mod secret;
+pub(crate) mod hidden;
 
 struct Editing {
     saved: Option<Termios>,

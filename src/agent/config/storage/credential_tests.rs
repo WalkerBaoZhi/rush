@@ -159,12 +159,21 @@ fn session_driver() {
     let mut pending = load();
     pending.draft["agent"]["provider"] = "offline".into();
     pending.save().unwrap();
-    shell
-        .switch(Some(("demo".into(), "session-model".into())))
-        .unwrap();
+    assert_eq!(
+        crate::management(b"@@model --session demo/missing", &mut shell, false).unwrap(),
+        1
+    );
+    assert!(shell.selection.is_none());
+    assert_eq!(
+        crate::management(b"@@models --session demo/session-model", &mut shell, false).unwrap(),
+        0
+    );
     shell.agent(b"chat", crate::agent::Mode::Ask);
     assert_eq!(shell.status, 1);
-    assert_eq!(shell.models().unwrap(), 0);
+    assert_eq!(
+        crate::management(b"@@models", &mut shell, false).unwrap(),
+        0
+    );
     shell.execute(b"/usr/bin/printenv | /bin/cat", false);
     assert_eq!(shell.status, 0);
     shell.execute(b"/usr/bin/python3 inspect_fds.py &", false);

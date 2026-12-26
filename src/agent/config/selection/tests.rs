@@ -210,8 +210,8 @@ fn d9_driver() {
         other.target = Some(("second".into(), "other".into()));
         assert!(!effective(draft, Some(&other)).unwrap().0.permissions.bound);
     }
-    management(b"@@status", &mut shell).unwrap();
-    management(b"@@models --current", &mut shell).unwrap();
+    management(b"@@status", &mut shell, false).unwrap();
+    management(b"@@models --current", &mut shell, false).unwrap();
     let input = editor::Editor::new()
         .read(
             &mut std::fs::File::open("/dev/tty").unwrap(),

@@ -145,20 +145,25 @@ impl<'a> Chat<'a> {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
         deadline: std::time::Instant,
-    ) -> io::Result<Vec<u8>> {
-        let mut body = serde_json::json!({"model":self.config.model,"messages":messages,"stream":true,"temperature":0});
+    ) -> io::Result<super::wire::Round> {
+        let mut body =
+            serde_json::json!({"model":self.config.model,"messages":messages,"stream":true});
         if !tools.is_null() {
             body["tools"] = tools.clone();
         }
         let mut response = self.send(body, Some(deadline))?;
-        let mut bytes = Vec::new();
+        let mut decoder = super::wire::Decoder::default();
         while let Some(chunk) = self.wait(response.chunk())? {
-            if bytes.len() + chunk.len() > 512 * 1024 {
-                return Err(io::ErrorKind::InvalidData.into());
+            if std::time::Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
-            bytes.extend_from_slice(&chunk);
+            decoder
+                .push(&chunk)
+                .map_err(|_| io::ErrorKind::InvalidData)?;
         }
-        Ok(bytes)
+        decoder
+            .finish()
+            .map_err(|_| io::ErrorKind::InvalidData.into())
     }
 }
 

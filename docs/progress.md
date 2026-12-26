@@ -1,15 +1,21 @@
 # Rush 进度与待办
 
-更新于 2026-12-21（北京时间）。**第一阶段通过首轮验收，v0.6 A5 已通过回环测试。已补测控制终端中断与恢复，B1–B6 已接入正式 rush -a，曾通过真实模型联调。**
+更新于 2026-12-26（北京时间）。**第一阶段通过首轮验收，v0.6 A5 已通过回环测试。已补测控制终端中断与恢复，B1–B6 与三种权限模式已合入 `dev`，D0 多方 OpenAI 兼容与 DeepSeek 真机验收已在 `feat/agent-d0-compat` 通过。**
+
+## D0 多方 OpenAI 兼容与 DeepSeek 验收 · 2026-12-26
+
+- 基于 `dev`（`a6f62da`）在独立分支 `feat/agent-d0-compat` 完成 D0 协议层改造：移除硬编码 `"temperature": 0`，抽出共享增量 SSE 分帧器（总原始上限 2 MiB），支持 `reasoning_content`、`tool_calls[i].extra_content` 与 `reasoning_details` 的有界回传、嵌套重复键拒绝与 API Key 子串泄露检查。详见 [D0 多方兼容与 DeepSeek 验收](d0-deepseek-2026-12-26.md)。
+- 离线验证通过 51 项单测（1 项既有 PTY 驱动忽略）、38 项集成测试、3 项审查脚本测试及 fmt / Clippy / release 构建。DeepSeek 隔离真机验收 8 项场景全部通过（含 `GET /models`、`deepseek-flash` 的 `ask`/`auto`/拒绝/取消/交互 `@`，以及 `deepseek-v4-pro` 思考模式 4 请求 0 确认闭环）。
+- 限制：Gemini / OpenRouter / vLLM / Qwen / Kimi / GLM 仅通过离线回环模拟，未真机联调。记录时尚待提交、推送和创建 PR，最终状态见对应 PR。
 
 ## 计划归并 · 2026-12-21
 
 [PLAN.MD](../PLAN.MD) 统一项目、Agent、权限和配置 TUI 四份计划。各历史条目中的下一步仅表示当时的安排。文档变更随 PR #20 提交，最终状态见 PR。
 
-## 下一步 · 2026-12-21
+## 下一步 · 2026-12-26
 
-- [配置 TUI 计划与难度评估](../PLAN.MD#8-agent-配置-tui)以 PR #20 的 `fa1a4e5` 为开发基线，真实测试统一使用 DeepSeek。下文此前的实测数据只证明当时版本的行为，不能作为 DeepSeek 验收证据。
-- 已核对本机 DeepSeek 模型、端点与 AUTO 绑定一致。待做 D0 正式入口多轮工具兼容验证，再接入管理命令。本次未请求付费推理，未实现 TUI。计划随 [PR #20](https://github.com/WalkerBaoZhi/rush/pull/20) 更新，最终提交及检查见 PR。
+- D0 已完成离线回环与 DeepSeek 真机验收，下一步按[配置 TUI 计划](../PLAN.MD#8-agent-配置-tui)推进 **D1 本地 `@@` 管理分发** → **D8 状态栏模型名称显示** → **D5 只读模型列表发现**。
+- 保留 C1–C5 预算、上下文与恢复验收条件；其他真实提供商端点按后续预设逐一联调。
 
 ## 交互式 @ 入口 · 2026-12-21
 
@@ -180,7 +186,7 @@ Debian WSL2，正式调试二进制，当时使用的测试模型。用 bubblewr
 
 ## 待办
 
-1. 按[近期开发顺序](../PLAN.MD#近期开发顺序)先验证 D0。保留 C1–C5 和[交互编辑验收](../PLAN.MD#v05-验收矩阵)。
+1. 按[近期开发顺序](../PLAN.MD#近期开发顺序)推进 D1 → D8 → D5。保留 C1–C5 和[交互编辑验收](../PLAN.MD#v05-验收矩阵)。
 2. 当前支持简单未引用前缀的行尾补全。历史过滤无法识别全部敏感内容，文件持久化默认关闭。未验证隔离账户登录、SSH、完整脚本兼容性、DeepSeek 多轮调用或通用命令隔离。
 
 [文档索引](README.md) · [开发指南](../AGENTS.md)

@@ -6,6 +6,8 @@ use super::{Control, End};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 
+pub(super) const CALLS: usize = 6;
+
 pub(super) enum Delta<'a> {
     Text(&'a str),
     Start(usize, &'a str, &'a str),

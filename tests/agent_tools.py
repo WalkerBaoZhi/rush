@@ -34,6 +34,17 @@ def calls(*batch):
     return data + event({}, 'tool_calls') + DONE
 
 
+SIGNATURE = dict(google=dict(thought_signature='hidden-signature'))
+DETAILS = [dict(text='hidden-first'), dict(data='hidden-second')]
+REJECT = {
+    'reason_key': event(dict(reasoning_content='fixture-key')),
+    'details_key': event(dict(reasoning_details=[dict(text='fixture-key')])),
+    'oversize': event(dict(reasoning_content='x'*45000))*3,
+    'gap': b'',
+    'bad_event': b'event: error\n\n',
+}
+
+
 def serve(listener, step, responses, task, history, case):
     with listener.accept()[0] as conn, conn.makefile('rb') as stream:
         conn.settimeout(3)
@@ -45,7 +56,11 @@ def serve(listener, step, responses, task, history, case):
         raw = stream.read(int(headers[b'content-length']))
         assert b'fixture-key' not in raw and b'not-final' not in raw
         body = json.loads(raw)
+        if 'temperature' in body:
+            conn.sendall(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+            raise AssertionError('unexpected temperature')
         if body['model'] == 'independent':
+            assert b'hidden-' not in raw
             assert case.startswith('review_') and 'tools' not in body and step == 3
             assert b'authorization' not in headers and len(body['messages']) == 2
             assert '/usr/bin/wc' in body['messages'][1]['content'] and task.encode() not in raw
@@ -65,6 +80,19 @@ def serve(listener, step, responses, task, history, case):
             assistant = messages[offset]
             assert assistant['role'] == 'assistant' and assistant['content'] is None
             assert len(assistant['tool_calls']) == len(turn)
+            first = offset == 2
+            expected = {}
+            if first and case in ('deepseek', 'review_allow'):
+                expected['reasoning_content'] = 'hidden-' + '思'*6000
+            if first and case == 'router':
+                expected['reasoning_details'] = DETAILS
+            extra = SIGNATURE if first and case == 'gemini' else None
+            if ({k: assistant[k] for k in ('reasoning_content', 'reasoning_details') if k in assistant} != expected
+                    or assistant['tool_calls'][0].get('extra_content') != extra):
+                conn.sendall(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+                raise AssertionError((case, 'bad assistant metadata'))
+            for item in assistant['tool_calls'][int(extra is not None):]:
+                assert 'extra_content' not in item
             offset += 1
             for call, (identifier, result) in zip(assistant['tool_calls'], turn):
                 assert call['id'] == identifier
@@ -85,10 +113,24 @@ def run(case, root, listener, env):
     search = ('s', 'search_text', dict(path='test.in', literal='hel'))
     edit = ('e', 'replace_text', dict(path='test.in', old='helo', new='hello'))
     count = ('c', 'run_command', dict(program='/usr/bin/wc', args=['-c'], stdin_file='test.in'))
-    answer = event(dict(content='verified'), 'stop') + DONE
+    answer = event(dict(content='verified', reasoning_content='hidden-answer', tool_calls=[]), 'stop') + DONE
     responses = [calls(read, search), calls(edit), calls(count), answer]
     history = [[('r', '[[1,"helo"]]'), ('s', '[[1,"helo"]]')], [('e', 'replaced')], [('c', '6')]]
+    if case in ('deepseek', 'review_allow'):
+        responses[0] = (event(dict(reasoning_content='hidden-'))
+                        + event(dict(reasoning_content='思', tool_calls=[]))*6000 + responses[0])
+    if case == 'router':
+        responses[0] = b''.join(event(dict(reasoning_details=[d])) for d in DETAILS) + responses[0]
+    if case in ('gemini', 'extra_key'):
+        extra = SIGNATURE if case == 'gemini' else dict(data='fixture-key')
+        responses[0] = responses[0].replace(b'"id": "r"', b'"id": "r", "extra_content": '+json.dumps(extra).encode())
+    if case == 'gap':
+        responses[0] = responses[0].replace(b'"index": 1', b'"index": 3')
+    elif case in REJECT:
+        responses[0] = REJECT[case] + responses[0]
     requests, approvals, status = {
+        **dict.fromkeys(REJECT, (1, 0, 1)), 'extra_key': (1, 0, 1),
+        **dict.fromkeys(('deepseek', 'gemini', 'router'), (4, 6, 0)),
         'review_allow': (4, 0, 0), 'review_deny': (3, 0, 1), 'review_unknown': (3, 0, 1),
         'same_model': (0, 0, 1), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
         'wrong_model': (1, 0, 1), 'wrong_workspace': (1, 0, 1), 'wrong_endpoint': (1, 0, 1),
@@ -170,7 +212,7 @@ def run(case, root, listener, env):
             assert actual == (requests, approvals, status), (case, actual)
             if case == 'untrusted_full':
                 assert '同名确认文件不可信，本次确认不会持久化，下次仍会询问'.encode() in buf, case
-            assert b'fixture-key' not in buf and b'not-final' not in buf
+            assert b'hidden-' not in buf and b'fixture-key' not in buf and b'not-final' not in buf
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
             expected = {'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
@@ -193,7 +235,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
         "provider='openai-chat'\nmodel='fixture'\napi_key_env='TEST_KEY'\n"
         f"base_url='http://127.0.0.1:{sock.getsockname()[1]}/v1'\n")
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, TEST_KEY='fixture-key', PATH='/usr/bin:/bin')
-    for case in ('ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
+    for case in ('deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
                  'key', 'sensitive', 'partial', 'replay', 'duplicate', 'extra', 'escape', 'unlisted', 'executable', 'truncated'):
         run(case, root, sock, env)
 

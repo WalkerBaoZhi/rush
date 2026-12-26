@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 REPO = "WalkerBaoZhi/rush"
+PACKET_LIMIT = 120_000
 STATE = Path.home() / ".local/state/codearts-review"
 REVIEWER = Path.home() / ".local/bin/codearts-review"
 
@@ -32,6 +33,22 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def file_priority(file):
+    # With --no-renames the two paths have equal length, even with Git quoting.
+    # Split at the middle because a filename can itself contain " b/".
+    header = file[:file.index(b"\n")].removeprefix(b"diff --git ")
+    path = header[:len(header) // 2].strip(b'"').removeprefix(b"a/")
+    if path.startswith(b"docs/") or path.lower().endswith((b".md", b".rst", b".txt")):
+        return 2
+    if path.startswith((b"tests/", b"scripts/")) or path.endswith((b"/tests.rs", b"_tests.rs")):
+        return 1
+    if path.startswith((b"src/", b".cargo/", b".github/workflows/")) or path in (
+        b"Cargo.toml", b"Cargo.lock", b"build.rs", b"Makefile",
+    ):
+        return 0
+    return 2
+
+
 def packets(base, tree, brief):
     prefix = (
         f"Rush 目标基线 {base}，候选树 {tree}。按分片独立核查差异，"
@@ -49,11 +66,13 @@ def packets(base, tree, brief):
             "git", "log", "--format=%H %P", base + "..HEAD")
     check(diff and not re.search(rb"^Binary files .* differ$", diff, re.M),
           "空差异或二进制变更，停止并交维护者处理")
+    if len(prefix) + len(diff) <= PACKET_LIMIT:
+        yield prefix + diff
+        return
+    files = re.split(rb"(?m)(?=^diff --git )", diff)
     part = prefix
-    for file in re.split(rb"(?m)(?=^diff --git )", diff):
-        if not file:
-            continue
-        if part != prefix and len(part) + len(file) > 60000:
+    for file in sorted(filter(None, files), key=file_priority):
+        if part != prefix and len(part) + len(file) > PACKET_LIMIT:
             yield part
             part = prefix
         part += file

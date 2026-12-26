@@ -44,24 +44,70 @@ pub struct Editor {
 pub enum Input {
     Line(Vec<u8>),
     Agent(Vec<u8>, Mode),
+    Config(Vec<u8>),
     Cancel,
     CtrlD,
     Eof,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Prefix {
+    Shell,
+    Config,
+    Agent(Mode),
+}
+
+impl Prefix {
+    fn classify(line: &[u8], previous: Self) -> Self {
+        match line {
+            [b'@', b'@', ..] => Self::Config,
+            [b'@', ..] => match previous {
+                Self::Agent(_) => previous,
+                _ => Self::Agent(Mode::Auto),
+            },
+            _ => Self::Shell,
+        }
+    }
+
+    fn submit(self, line: Vec<u8>) -> Input {
+        match self {
+            Self::Agent(mode) => Input::Agent(line[1..].to_vec(), mode),
+            Self::Config => Input::Config(line),
+            Self::Shell => Input::Line(line),
+        }
+    }
+}
+
+pub fn primary_input(line: Vec<u8>) -> Input {
+    Prefix::classify(&line, Prefix::Shell).submit(line)
+}
+
 // 在输入行下方保留一行，光标回到输入行。先换行以便在屏幕底部滚动。
-fn indicator(out: &mut impl Write, mode: Option<Mode>, color: bool) -> io::Result<()> {
+fn indicator(out: &mut impl Write, mode: Prefix, model: &str, color: bool) -> io::Result<()> {
     let (text, style) = match mode {
-        None => ("SHELL MODE", 90),
-        Some(Mode::Auto) => ("AUTO MODE", 34),
-        Some(Mode::Ask) => ("ASK MODE", 33),
-        Some(Mode::Full) => ("FULL MODE", 31),
+        Prefix::Config => ("CONFIG MODE", 35),
+        Prefix::Shell => ("SHELL MODE", 90),
+        Prefix::Agent(Mode::Auto) => ("AUTO MODE", 34),
+        Prefix::Agent(Mode::Ask) => ("ASK MODE", 33),
+        Prefix::Agent(Mode::Full) => ("FULL MODE", 31),
     };
     write!(out, "\r\n\x1b[2K")?;
     if color {
         write!(out, "\x1b[{style}m")?;
     }
-    write!(out, "{:.width$}", text, width = columns().saturating_sub(1))?;
+    let suffix = if matches!(mode, Prefix::Agent(_)) {
+        " - "
+    } else {
+        ""
+    };
+    let mut remaining = columns().saturating_sub(1);
+    for c in text.chars().chain(suffix.chars()).chain(model.chars()) {
+        let Some(rest) = remaining.checked_sub(c.width().unwrap_or(1)) else {
+            break;
+        };
+        write!(out, "{c}")?;
+        remaining = rest;
+    }
     if color {
         write!(out, "\x1b[0m")?;
     }
@@ -85,9 +131,10 @@ impl Editor {
         let _mode = Editing::begin()?;
         let mut out = io::stderr().lock();
         let primary = prompt == "rush> ";
-        let mut mode = None;
+        let mut mode = Prefix::Shell;
+        let mut model = String::new();
         if primary {
-            indicator(&mut out, mode, self.settings.highlight)?;
+            indicator(&mut out, mode, &model, self.settings.highlight)?;
         }
         write!(out, "{prompt}")?;
         let lines = &self.history.lines;
@@ -144,11 +191,11 @@ impl Editor {
             escape.clear();
             let previous = mode;
             match code {
-                _ if backtab && mode.is_some() => {
+                _ if backtab && matches!(mode, Prefix::Agent(_)) => {
                     mode = match mode {
-                        Some(Mode::Auto) => Some(Mode::Ask),
-                        Some(Mode::Ask) => Some(Mode::Full),
-                        _ => Some(Mode::Auto),
+                        Prefix::Agent(Mode::Auto) => Prefix::Agent(Mode::Ask),
+                        Prefix::Agent(Mode::Ask) => Prefix::Agent(Mode::Full),
+                        _ => Prefix::Agent(Mode::Auto),
                     }
                 }
                 27 => {
@@ -160,10 +207,7 @@ impl Editor {
                         write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
                     }
                     writeln!(out)?;
-                    return Ok(match mode {
-                        Some(mode) => Input::Agent(line[1..].to_vec(), mode),
-                        None => Input::Line(line),
-                    });
+                    return Ok(mode.submit(line));
                 }
                 4 if line.is_empty() => {
                     if primary {
@@ -189,7 +233,7 @@ impl Editor {
                     pos = 0;
                 }
                 11 => line.truncate(pos),
-                16 | 14 if mode.is_none() => {
+                16 | 14 if mode == Prefix::Shell => {
                     if index == lines.len() {
                         draft.clone_from(&line);
                     }
@@ -203,7 +247,7 @@ impl Editor {
                         .map_or_else(|| draft.clone(), |s| s.as_bytes().to_vec());
                     pos = line.len();
                 }
-                9 if mode.is_none() && self.settings.completion && pos == line.len() => {
+                9 if mode == Prefix::Shell && self.settings.completion && pos == line.len() => {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         let matches = candidates(text);
                         if let [suffix] = matches.as_slice() {
@@ -212,7 +256,7 @@ impl Editor {
                         } else if !matches.is_empty() {
                             writeln!(out, "\n\x1b[2K{}", matches.join("  "))?;
                             if primary {
-                                indicator(&mut out, mode, self.settings.highlight)?;
+                                indicator(&mut out, mode, &model, self.settings.highlight)?;
                             }
                         }
                     }
@@ -224,13 +268,15 @@ impl Editor {
                 _ => continue,
             }
             if primary {
-                if line.starts_with(b"@") {
-                    mode.get_or_insert(Mode::Auto);
-                } else {
-                    mode = None;
-                }
+                mode = Prefix::classify(&line, mode);
                 if previous != mode {
-                    indicator(&mut out, mode, self.settings.highlight)?;
+                    if !matches!(mode, Prefix::Agent(_)) {
+                        model.clear();
+                    } else if !matches!(previous, Prefix::Agent(_)) {
+                        model = crate::agent::summary()
+                            .map_or_else(|| "Not configured".into(), |cfg| cfg.model);
+                    }
+                    indicator(&mut out, mode, &model, self.settings.highlight)?;
                 }
             }
             // 显示替换字符时仍按原始字节提交，避免无效 UTF-8 隐藏后续输入。
@@ -244,7 +290,7 @@ impl Editor {
                 &mut out,
                 &text,
                 display_pos,
-                self.settings.highlight && mode.is_none(),
+                self.settings.highlight && mode == Prefix::Shell,
                 prompt,
             )?;
         }
@@ -274,7 +320,7 @@ fn columns() -> usize {
         ws_ypixel: 0,
     };
     // SAFETY: TIOCGWINSZ 只写入有效的 winsize，fd 2 是当前终端输出。
-    if unsafe { nix::libc::ioctl(2, nix::libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 8 {
+    if unsafe { nix::libc::ioctl(2, nix::libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
         usize::from(size.ws_col)
     } else {
         80
@@ -288,7 +334,7 @@ fn redraw(
     color: bool,
     prompt: &str,
 ) -> io::Result<()> {
-    let width = columns() - 8;
+    let width = columns().saturating_sub(8);
     let mut start = pos;
     let mut cursor = 0;
     for (i, c) in text.get(..pos).unwrap_or_default().char_indices().rev() {

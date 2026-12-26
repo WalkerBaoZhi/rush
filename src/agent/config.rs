@@ -108,6 +108,51 @@ fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
 }
 
 fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, &'static str> {
+    let (mut config, name) = fields(text)?;
+    if let Some(name) = name {
+        let key = lookup(&name)
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or("api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符")?;
+        config.api_key = Some(key);
+    }
+    Ok(config)
+}
+
+pub(crate) struct Summary {
+    pub model: String,
+    pub endpoint: &'static str,
+    pub mode: super::Mode,
+}
+
+pub(crate) fn summary() -> Option<Summary> {
+    use unicode_width::UnicodeWidthChar;
+    let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
+    let (text, _) = read(&path).ok()?;
+    let (cfg, _) = fields(&text).ok()?;
+    // escape_debug 也识别 Unicode 格式控制符，保留普通引号与反斜杠。
+    let model = cfg
+        .model
+        .chars()
+        .map(|c| {
+            if c.width().unwrap_or_default() == 0 || c.escape_debug().nth(1) == Some('u') {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Some(Summary {
+        model,
+        endpoint: if cfg.base_url.scheme_str() == Some("http") {
+            "HTTP (loopback)"
+        } else {
+            "HTTPS"
+        },
+        mode: cfg.permissions.mode,
+    })
+}
+
+fn fields(text: &str) -> Result<(Config, Option<String>), &'static str> {
     let table = text
         .parse::<toml::Table>()
         .map_err(|_| "TOML 格式无效，请检查引号和重复字段")?;
@@ -134,22 +179,20 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
         field("base_url").ok_or("缺少端点")?,
         model,
     )?;
-    let api_key = match field("api_key_env") {
+    let key_name = match field("api_key_env") {
         None if local && !table.contains_key("api_key_env") => None,
-        Some(name) if valid_name(name) => {
-            let key = lookup(name)
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
-                .ok_or("api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符")?;
-            Some(key)
-        }
+        Some(name) if valid_name(name) => Some(name.to_owned()),
         _ => return Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
     };
-    Ok(Config {
-        permissions,
-        model: model.to_owned(),
-        base_url,
-        api_key,
-    })
+    Ok((
+        Config {
+            permissions,
+            model: model.to_owned(),
+            base_url,
+            api_key: None,
+        },
+        key_name,
+    ))
 }
 
 pub(super) fn valid_name(name: &str) -> bool {

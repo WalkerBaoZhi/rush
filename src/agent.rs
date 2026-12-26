@@ -3,6 +3,7 @@ mod permissions;
 pub(crate) use permissions::Mode;
 mod chat;
 mod config;
+pub(crate) use config::summary;
 mod output;
 mod sse;
 

@@ -70,6 +70,12 @@ fn erase(
 ) -> Result<(), &'static str> {
     match source {
         Source::File(slot) => {
+            if matches!(
+                fstatat(dir, slot.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW),
+                Err(nix::errno::Errno::ENOENT)
+            ) {
+                return Ok(());
+            }
             let _handle = checked(dir, slot)?;
             unlinkat(dir, slot.as_str(), UnlinkatFlags::NoRemoveDir).map_err(|_| BAD)?;
             if !matches!(
@@ -127,18 +133,27 @@ impl Snapshot {
             .ok_or(INVALID)?;
         provider.remove("api_key_env");
         provider.insert("credential".into(), reference.into());
-        self.publish_draft(Some(data), vault, ring, write)
+        match self.publish_draft(&name, Some(data), vault, ring, write)? {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
     }
     pub(in crate::agent::config) fn publish_draft(
-        self,
+        &self,
+        name: &str,
         data: Option<&[u8]>,
         vault: &mut Vault,
         ring: &dyn Keyring,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
-    ) -> Result<(), &'static str> {
-        // 即使草稿来自内部调用，也要先校验实例名才能构造文件名。
-        let (cfg, source) = select(&self.draft)?;
-        let name = &cfg.permissions.instance;
+    ) -> Result<Option<&'static str>, &'static str> {
+        select(&self.draft)?;
+        let provider = self
+            .draft
+            .get("providers")
+            .and_then(|v| v.get(name))
+            .and_then(Value::as_table)
+            .ok_or(INVALID)?;
+        let (cfg, source) = super::super::resolve(name, provider, Some("pending"), None)?;
         if self.metadata.is_none() {
             super::super::walk(&self.path, true).map_err(|_| FAILED)?;
         }
@@ -186,16 +201,21 @@ impl Snapshot {
         })();
         if !published && data.is_some() {
             erase(&source, &dir, &mut pending, ring).map_err(|_| "配置未替换，新凭据清理失败")?;
-        } else if published {
-            vault.adopt(pending);
-            if saved.is_ok()
-                && let Some(old) = old
-                && old != source
-            {
-                erase(&old, &dir, vault, ring).map_err(|_| "配置已替换，旧凭据清理失败")?;
-            }
         }
-        saved
+        if !published {
+            return saved.map(|_| None);
+        }
+        vault.adopt(pending);
+        if saved.is_err() {
+            return Ok(Some("配置已替换，目录同步失败，持久性未知，旧凭据可能残留"));
+        }
+        if let Some(old) = old
+            && old != source
+            && erase(&old, &dir, vault, ring).is_err()
+        {
+            return Ok(Some("配置已替换，旧凭据清理失败，可能残留"));
+        }
+        Ok(None)
     }
 
     pub(in crate::agent::config) fn remove_provider(
@@ -230,37 +250,42 @@ impl Snapshot {
         })
     }
 
-    // 只撤销原快照选中的实例。远程实例保留失效引用，不能退化为匿名请求。
-    #[cfg(test)]
-    pub(crate) fn disconnect(
-        mut self,
+    pub(in crate::agent::config) fn disconnect(
+        &mut self,
+        name: &str,
         vault: &mut Vault,
         ring: &dyn Keyring,
-    ) -> Result<(), &'static str> {
-        let dir = lock(&self.path)?;
-        self.verify(&dir)?;
-        let original = document(&self.original)?;
-        let (_, source) = select(&original)?;
+    ) -> Result<Option<&'static str>, &'static str> {
+        let (mut draft, _) = Self::normalize(&self.original)?;
+        let provider = draft
+            .get("providers")
+            .and_then(|v| v.get(name))
+            .and_then(Value::as_table)
+            .ok_or(INVALID)?;
+        let local = super::super::address(provider)?.1;
+        let source = Source::parse(provider, name, local)?;
         if matches!(source, Source::Env(_)) {
-            let name = original
-                .get("agent")
-                .and_then(|v| v.get("provider"))
-                .and_then(Value::as_str)
-                .unwrap_or("default");
-            if let Some(provider) = self
-                .draft
+            if !local {
+                return Err("远程实例不能匿名访问");
+            }
+            super::super::selection::freeze(&mut draft)?;
+            draft
                 .get_mut("providers")
                 .and_then(|v| v.get_mut(name))
                 .and_then(Value::as_table_mut)
-            {
-                if !super::super::address(provider)?.1 {
-                    return Err("远程实例不能匿名访问，请先在草稿中移除此实例并选择其他提供商");
-                }
-                provider.remove("api_key_env");
-            }
-            return self.commit(&dir, |f, b| f.write_all(b), &mut false);
+                .ok_or(INVALID)?
+                .remove("api_key_env");
+            super::super::selection::forget(&mut draft, name);
+            self.draft = draft;
+            return self.publish_draft(name, None, vault, ring, |f, b| f.write_all(b));
         }
-        erase(&source, &dir, vault, ring)
+        let dir = lock(&self.path)?;
+        self.verify(&dir)?;
+        erase(&source, &dir, vault, ring).map_err(|error| match error {
+            CHOOSE => CHOOSE,
+            _ => "解除认证失败，凭据可能残留或删除未持久化",
+        })?;
+        Ok(None)
     }
 }
 

@@ -44,6 +44,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
+@@connect [实例]（@@login）添加连接或轮换认证，@@disconnect [实例]（@@logout）本地解除认证。
 @@providers（别名 @@provider）本地浏览，show 实例 查看详情，use 实例 [模型ID] 切换默认，remove 实例 确认删除。
 交互主提示符 @@onboard 初始化或编辑提供商，确认后联网验证并保存。
 增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
@@ -262,9 +263,16 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
     match line {
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
         cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),
+        cmd if matches!(
+            cmd.split(|b| *b == b' ').next(),
+            Some(b"@@connect" | b"@@login" | b"@@disconnect" | b"@@logout")
+        ) =>
+        {
+            return Ok(session.connection(cmd, enhanced));
+        }
         b"@@onboard" => return Ok(session.onboard(enhanced)),
         cmd if cmd.starts_with(b"@@model") => {
             let words = std::str::from_utf8(cmd)

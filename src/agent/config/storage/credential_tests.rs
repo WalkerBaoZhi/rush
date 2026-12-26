@@ -64,7 +64,9 @@ fn auto_and_rollback() {
         .rotate(Store::Keyring, b"fifth", &mut vault, &ring)
         .unwrap();
     assert_eq!(fs::read_dir(&f.0).unwrap().count(), 2);
-    f.snapshot().disconnect(&mut vault, &ring).unwrap();
+    f.snapshot()
+        .disconnect("default", &mut vault, &ring)
+        .unwrap();
     assert!(ring.1.borrow().is_empty());
 }
 
@@ -126,14 +128,20 @@ fn file_atomic_and_private() {
     fs::write(&other, b"other").unwrap();
     symlink(&other, &path).unwrap();
     assert!(read().is_err());
-    assert!(f.snapshot().disconnect(&mut vault, &ring).is_err());
+    assert!(
+        f.snapshot()
+            .disconnect("default", &mut vault, &ring)
+            .is_err()
+    );
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(read().is_err());
     fs::remove_dir(&path).unwrap();
     fs::write(&path, b"selected").unwrap();
     mode(&path, 0o600);
-    f.snapshot().disconnect(&mut vault, &ring).unwrap();
+    f.snapshot()
+        .disconnect("default", &mut vault, &ring)
+        .unwrap();
     assert!(!path.exists() && fs::read(other).unwrap() == b"other");
 }
 
@@ -144,7 +152,7 @@ fn session_driver() {
     let ring = credentials::System;
     assert!(!ring.available());
     let load = || Snapshot::load().unwrap();
-    load().disconnect(&mut shell.vault, &ring).unwrap();
+    load().disconnect("demo", &mut shell.vault, &ring).unwrap();
     assert!(!fs::read_to_string(load().path).unwrap().contains("D4_ENV"));
     assert!(std::env::var("D4_ENV").is_ok_and(|v| v == "preserved"));
     load()
@@ -183,7 +191,7 @@ fn session_driver() {
     assert_eq!(shell.status, 0);
     shell.switch(None).unwrap();
     fs::write(&path, original).unwrap();
-    load().disconnect(&mut shell.vault, &ring).unwrap();
+    load().disconnect("demo", &mut shell.vault, &ring).unwrap();
     assert!(shell.vault.prepare().unwrap().is_none());
 }
 
@@ -289,4 +297,86 @@ fn removal_commits_before_erasing_managed_slots() {
         assert!(!present(&vault));
         assert!(f.snapshot().draft["providers"].get("spare").is_none());
     }
+}
+
+#[test]
+fn reconnect_invalidates_full_consent_and_stale_disconnect_cannot_erase() {
+    let f = tests::Fixture::new();
+    let marker = || {
+        super::super::load_at(&f.path(), |_| Some("fixture".into()), None)
+            .unwrap()
+            .permissions
+            .consent
+            .clone()
+            .unwrap()
+    };
+    fs::write(marker(), b"").unwrap();
+    let mut vault = Vault::default();
+    let ring = Fake(true, RefCell::default());
+    f.snapshot()
+        .rotate(Store::File, b"replacement", &mut vault, &ring)
+        .unwrap();
+    assert!(!marker().exists());
+    let mut stale = f.snapshot();
+    let text = fs::read_to_string(f.path()).unwrap();
+    fs::write(f.path(), format!("{text}\n")).unwrap();
+    assert_eq!(
+        stale.disconnect("default", &mut vault, &ring),
+        Err(CONFLICT)
+    );
+    assert!(!marker().exists());
+    f.snapshot()
+        .disconnect("default", &mut vault, &ring)
+        .unwrap();
+    assert!(super::super::load_at(&f.path(), |_| None, None).is_err());
+}
+
+#[test]
+fn rotate_secondary_ring_slot_then_disconnect() {
+    let f = tests::Fixture::new();
+    let mut vault = Vault::default();
+    let ring = Fake(true, RefCell::default());
+    let mut draft = f.snapshot().draft;
+    let mut spare = draft["providers"]["default"].as_table().unwrap().clone();
+    spare.remove("api_key_env");
+    let old = "a".repeat(32);
+    let new = "b".repeat(32);
+    let old_slot = format!("credential-spare-{old}");
+    let new_slot = format!("credential-spare-{new}");
+    ring.put(&old_slot, b"old").unwrap();
+    spare.insert("credential".into(), format!("keyring:{old}").into());
+    draft["providers"]
+        .as_table_mut()
+        .unwrap()
+        .insert("spare".into(), spare.into());
+    let before = encode(&draft).unwrap();
+    fs::write(f.path(), &before).unwrap();
+    let mut pending = f.snapshot();
+    pending.draft["providers"]["spare"]["credential"] = format!("keyring:{new}").into();
+    assert_eq!(
+        pending.publish_draft("spare", Some(b"new"), &mut vault, &ring, |_, _| {
+            assert_eq!(ring.1.borrow().len(), 2);
+            Err(io::Error::other("injected"))
+        }),
+        Err(FAILED)
+    );
+    assert_eq!(fs::read_to_string(f.path()).unwrap(), before);
+    assert!(ring.get(&old_slot).unwrap().is_some());
+    assert!(ring.get(&new_slot).unwrap().is_none());
+    assert_eq!(
+        pending.publish_draft("spare", Some(b"new"), &mut vault, &ring, |f, b| f
+            .write_all(b)),
+        Ok(None)
+    );
+    assert!(ring.get(&old_slot).unwrap().is_none());
+    assert!(ring.get(&new_slot).unwrap().is_some());
+    let mut saved = f.snapshot();
+    assert_eq!(saved.draft["agent"], draft["agent"]);
+    assert_eq!(
+        saved.draft["providers"]["default"],
+        draft["providers"]["default"]
+    );
+    assert_eq!(saved.disconnect("spare", &mut vault, &ring), Ok(None));
+    assert!(ring.1.borrow().is_empty());
+    assert_eq!(saved.draft, f.snapshot().draft);
 }

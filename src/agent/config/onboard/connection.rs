@@ -151,7 +151,7 @@ impl Wizard<'_> {
             &System,
             |f, b| f.write_all(b),
         )?;
-        self.finish_connection(&snapshot, &name, warning)?;
+        self.finish_connection(&snapshot, &name, warning, true)?;
         println!("配置已保存");
         Ok(())
     }
@@ -185,7 +185,7 @@ impl Wizard<'_> {
         confirm("确认解除认证？")?;
         foreground()?;
         let warning = snapshot.disconnect(name, &mut self.session.vault, &System)?;
-        self.finish_connection(snapshot, name, warning)?;
+        self.finish_connection(snapshot, name, warning, matches!(source, Source::Env(_)))?;
         println!("已解除 {name} 的认证");
         Ok(())
     }
@@ -195,6 +195,7 @@ impl Wizard<'_> {
         snapshot: &Snapshot,
         name: &str,
         warning: Option<&'static str>,
+        rewritten: bool,
     ) -> Result<()> {
         let keep = self
             .session
@@ -206,11 +207,7 @@ impl Wizard<'_> {
             eprintln!("rush: {e}");
         }
         if let Some(mut view) = keep {
-            let saved = Snapshot::load()?;
-            if saved.draft != snapshot.draft {
-                return Err(selection::RETRY.into());
-            }
-            view.stamp = saved.stamp();
+            view.stamp = snapshot.connection_stamp(rewritten)?;
             self.session.selection = Some(view);
         }
         if warning.is_some() {

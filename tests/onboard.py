@@ -47,7 +47,8 @@ def check_onboard(shell, history):
 
         def begin(method=6, edit=False, name=b'local', endpoint=url, command=b'@@onboard'):
             menu = b'Esc' if enhanced else prompt
-            assert b'DeepSeek' in run(command+b'\n', menu)
+            if command is not None:
+                assert b'DeepSeek' in run(command+b'\n', menu)
 
             def pick(n, stop):
                 if not enhanced:
@@ -176,6 +177,13 @@ def check_onboard(shell, history):
             root = Path.cwd() / f'd11-{enhanced}'
             cfg = root / 'rush/config.toml'
             menu = b'Esc' if enhanced else prompt
+
+            def choose(query, number, stop):
+                if not enhanced:
+                    return run(f'{number}\n'.encode(), stop)
+                for ch in query:
+                    run(ch.encode(), menu)
+                return run(b'\n', stop)
             with shell('xterm' if enhanced else 'dumb', root) as run:
                 run()
                 saved = termios.tcgetattr(run.fd)
@@ -230,7 +238,7 @@ def check_onboard(shell, history):
                 status(1)
                 assert not select.select([sock], [], [], 0)[0]
                 run(b'@@connect local\n', menu)
-                run(b'5\n' if not enhanced else '会话临时\n'.encode(), b' > ')
+                choose('会话临时', 5, b' > ')
                 assert not termios.tcgetattr(run.fd)[3] & termios.ECHO
                 assert key not in run(key+b'\n', prompt)
                 request(key)
@@ -249,17 +257,17 @@ def check_onboard(shell, history):
                 status(0)
 
                 before = cfg.read_bytes()
-                new = '新建'.encode() if enhanced else b'1'
                 run(b'@@connect\n', menu)
-                run(new+b'\n', menu)
-                run('自定义\n'.encode() if enhanced else b'2\n', prompt)
+                choose('新建', 1, menu)
+                choose('自定义', 2, prompt)
                 assert '实例已存在'.encode() in run(b'local\n')
                 status(1)
                 assert cfg.read_bytes() == before
                 assert not select.select([sock], [], [], 0)[0]
 
                 run(b'@@connect\n', menu)
-                begin(name=b'second', command=new)
+                assert b'DeepSeek' in choose('新建', 1, menu)
+                begin(name=b'second', command=None)
                 request()
                 select_model()
                 run(b'yes\n')
@@ -270,14 +278,13 @@ def check_onboard(shell, history):
                 assert data['providers']['local'] == local
 
                 run(b'@@connect\n', menu)
-                run('更新\n'.encode() if enhanced else b'2\n', menu)
-                second = b'second\n' if enhanced else b'2\n'
-                run(second, menu)
-                run('环境变量\n'.encode() if enhanced else b'1\n', prompt)
+                choose('更新', 2, menu)
+                choose('second', 2, menu)
+                choose('环境变量', 1, prompt)
                 run(b'D6_ENV\n', prompt)
                 request(b'fixture-env', body=b'{"data":[{"id":"first"},{"id":"replacement"}]}')
                 assert '原默认模型不在列表中'.encode() in run(prompt=menu)
-                run(b'replacement\n' if enhanced else b'2\n', prompt)
+                choose('replacement', 2, prompt)
                 run(b'yes\n')
                 status(0)
                 data = tomllib.loads(cfg.read_text())
@@ -286,7 +293,7 @@ def check_onboard(shell, history):
                 assert data['providers']['local'] == local
 
                 run(b'@@disconnect\n', menu)
-                run(second, prompt)
+                choose('second', 2, prompt)
                 run(b'yes\n')
                 status(0)
                 disconnected = tomllib.loads(cfg.read_text())
@@ -334,6 +341,54 @@ def check_onboard(shell, history):
             status(0)
             assert b'first' in run(b'@@models --current\n')
             assert not select.select([sock], [], [], 0)[0]
+
+        # Both transactions start without an explicit trust table.
+        for disconnect in (True, False):
+            auth = 'api_key_env="D6_ENV"' if disconnect else ''
+            cfg.write_text(f'''version=2
+[agent]
+provider="default"
+model="chosen"
+[providers.default]
+protocol="openai-chat"
+base_url="{url}"
+{auth}
+[providers.spare]
+protocol="openai-chat"
+base_url="{url}"
+[permissions]
+mode="auto"
+[permissions.auto]
+workspace="{Path.cwd()}"
+endpoint="{url}"
+model="chosen"
+deny=["run_command"]
+''')
+            with shell('dumb', root) as run:
+                run()
+                saved = termios.tcgetattr(run.fd)
+                expected = tomllib.loads(cfg.read_text())
+                assert 'trust' not in expected['permissions']
+                request(command=b'@@models --session spare/first\n')
+                run()
+                status(0)
+                if disconnect:
+                    run(b'@@disconnect default\n', prompt)
+                    del expected['providers']['default']['api_key_env']
+                else:
+                    run(b'@@connect default\n', prompt)
+                    run(b'1\n', prompt)
+                    run(b'D6_ENV\n', prompt)
+                    request(b'fixture-env')
+                    run(prompt=prompt)
+                    expected['providers']['default']['api_key_env'] = 'D6_ENV'
+                result = run(b'yes\n')
+                expected['permissions']['trust'] = {}
+                assert tomllib.loads(cfg.read_text()) == expected
+                assert '配置已变更'.encode() not in result, result
+                status(0)
+                current = run(b'@@models --current\n')
+                assert b'spare' in current and b'first' in current, current
 
         enhanced = False
         unsafe = Path.cwd() / 'd6-unsafe'

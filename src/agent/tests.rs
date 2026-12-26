@@ -250,7 +250,8 @@ fn loopback(url: &str) -> config::Config {
 fn buffered_credential_prefix_precedes_one_done_then_terminates() {
     let runtime = runtime().unwrap();
     let mut config = loopback("http://127.0.0.1");
-    config.api_key = Some("fixture-key".into());
+    let key = String::from("fixture-key");
+    config.api_key = Some(key);
     let mut chat =
         chat::Chat::new(&runtime, config, reqwest::Client::builder(), &chat::LIMITS).unwrap();
     let body = concat!(

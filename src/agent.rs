@@ -2,7 +2,7 @@
 mod permissions;
 pub(crate) use permissions::Mode;
 mod chat;
-mod models;
+pub(crate) mod models;
 pub(crate) use models::{current_model, models};
 mod config;
 pub(crate) use config::{Summary, credentials, selection, summary};

@@ -45,7 +45,8 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
-基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置，@@models 联网查看模型列表。
+基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置，@@models（别名 @@model）联网选模型。
+@@models ID 持久切换，--session ID 临时切换，--reset 恢复默认，--current 查看当前模型，--refresh 刷新列表。
 交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
 配置: $XDG_CONFIG_HOME/rush/config（默认 ~/.config/rush/config）。
@@ -189,12 +190,14 @@ fn read_commands() -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
-                if let Err(e) = session.refresh_selection() {
+                if !matches!(line.as_slice(), b"@@models --reset" | b"@@model --reset")
+                    && let Err(e) = session.refresh_selection()
+                {
                     eprintln!("rush: {e}");
                     session.status = 1;
                     continue;
                 }
-                session.status = management(&line, &mut session)?;
+                session.status = management(&line, &mut session, editor.is_some())?;
                 continue;
             }
             editor::Input::Agent(task, mode) => {
@@ -251,24 +254,51 @@ fn read_commands() -> io::Result<u8> {
     Ok(session.status)
 }
 
-fn management(line: &[u8], session: &mut shell::Session) -> io::Result<u8> {
+fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::Result<u8> {
     match line {
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表"
+            "@@ / @@help  本地帮助\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
-        b"@@models" | b"@@model" | b"@@models --refresh" | b"@@model --refresh" => {
-            return session.models();
-        }
-        b"@@models --current" | b"@@model --current" => {
-            return agent::current_model(session.selection.as_ref());
-        }
         cmd if cmd.starts_with(b"@@model") => {
-            writeln!(
-                io::stderr(),
-                "rush: @@models 仅支持只读查看、--current 或 --refresh，请查看 @@help"
-            )?;
-            return Ok(2);
+            let words = std::str::from_utf8(cmd)
+                .unwrap_or_default()
+                .splitn(4, ' ')
+                .collect::<Vec<_>>();
+            let ["@@models" | "@@model", args @ ..] = words.as_slice() else {
+                eprintln!("rush: 不支持此管理命令或参数，请查看 @@help");
+                return Ok(2);
+            };
+            let valid = |id: &str| {
+                agent::models::valid_id(id)
+                    && !id.starts_with('-')
+                    && !id.contains(['>', '<', '|', ';', '&', '$'])
+            };
+            let (id, temporary) = match args {
+                [] | ["--refresh"] => (None, false),
+                ["--current"] => return agent::current_model(session.selection.as_ref()),
+                ["--reset"] => {
+                    if session.selection.take().is_some() {
+                        println!("已清除会话临时覆盖，恢复持久默认")
+                    } else {
+                        println!("没有会话临时覆盖")
+                    }
+                    session.preview = None;
+                    return Ok(0);
+                }
+                [id] if valid(id) => (Some(*id), false),
+                ["--session", id] if valid(id) => (Some(*id), true),
+                _ => {
+                    eprintln!("rush: @@models 参数无效，请查看 @@help（--current 查看当前模型）");
+                    return Ok(2);
+                }
+            };
+            return Ok(session
+                .manage_models(id, temporary, enhanced)
+                .unwrap_or_else(|e| {
+                    eprintln!("rush: {e}");
+                    1
+                }));
         }
         b"@@status" => match agent::summary(session.selection.as_ref()) {
             Some(cfg) => writeln!(

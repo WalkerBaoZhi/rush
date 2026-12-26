@@ -1,5 +1,6 @@
 """Run under the isolated HOME and PATH from tests/shell.rs."""
 import fcntl
+import re
 import struct
 import subprocess
 import json
@@ -244,8 +245,15 @@ with socket.socket() as sock:
             run()
             run(b'probe kept\n')
             before = history.read_bytes()
-            for cmd in (b'@@', b'@@help'):
-                assert b'@@status' in run(cmd+b'\n')
+            assert b'@@status' in run(b'@@help\n')
+            if term == 'xterm':
+                data = run(b'@@\n', b'Esc')
+                assert b'\x1b[35mCONFIG MODE' in data.split(b'@@\x1b[8C')[-1]
+                assert b'> @@help' in data and b'CONFIG MODE' in data
+                assert b'fixture' in run(b'\x1b[B\n')
+            else:
+                data = run(b'@@\n')
+                assert b'@@status' in data and b'\x1b' not in data
             assert b'fixture' in run(b'@@status\n')
             for cmd in (b'@@unknown', b'@@status $HOME >marker', b'@@sk-secret'):
                 data = run(cmd+b'\n')
@@ -326,6 +334,20 @@ with socket.socket() as sock:
         data = run(b'@@status\n')
         assert b'CONFIG MODE' in data and b'\x1b[35m' not in data
         assert b'sk-hidden-value' not in data and b'127.0.0.1' not in data
+        data = run(b'@@\n', b'Esc')
+        assert b'CONFIG MODE' in data and b'> @@help' in data and not re.search(rb'\x1b\[[0-9;]*m', data)
+        fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 4, 20, 0, 0))
+        os.kill(run.pid, signal.SIGWINCH)
+        data = run(prompt=b'Esc')
+        assert b'> @@help' in data and b'@@models' not in data
+        data = run(b'\x1b[F', b'Esc')
+        assert b'> @@models --refres' in data and b'--refresh' not in data
+        for char in '中文'*8+'\u202e':
+            data = run(char.encode(), b'Esc')
+            assert '\u202e'.encode() not in data
+        assert ('/ '+'中文'*4+'\r').encode() in data
+        assert '无匹配项'.encode() in data
+        run(b'\x1b')
     assert not select.select([sock], [], [], 0)[0]
 
 check_models(shell, cfg, history)

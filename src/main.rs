@@ -44,7 +44,8 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
-交互主提示符 @@ 或 @@help 查看本地帮助，@@status 查看脱敏配置，@@models 联网查看模型列表。
+增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
+基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置，@@models 联网查看模型列表。
 交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
 配置: $XDG_CONFIG_HOME/rush/config（默认 ~/.config/rush/config）。
@@ -184,6 +185,10 @@ fn read_commands() -> io::Result<u8> {
             }
             editor::Input::Agent(task, mode) => {
                 session.agent(&task, mode);
+                continue;
+            }
+            editor::Input::Dismiss => {
+                session.status = 0;
                 continue;
             }
             editor::Input::Cancel => {

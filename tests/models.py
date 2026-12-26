@@ -60,7 +60,36 @@ def check_models(shell, cfg, history):
                 assert b'api_key_env' in run(b'@@models\n')
                 status(1)
                 configure()
-                for cmd in (b'@@', b'@@help'):
+                if term == 'xterm':
+                    modes = termios.tcgetattr(run.fd)
+                    for keys, expected in [
+                        (b'\x1b[F\x1b[A', b'local-id'),
+                        (b'\x1b[6~\x1b[5~\x1b[B', '配置可用'.encode()),
+                        (b'\x1b[F\x1b[H\t', '配置可用'.encode()),
+                        (b'\x1b[Z\x1b[Z', b'local-id'),
+                        (b'STaT', '配置可用'.encode()),
+                        ('当前错\x7f'.encode(), b'local-id'),
+                    ]:
+                        before = history.read_bytes()
+                        run(b'@@\n', b'Esc')
+                        assert expected in run(keys+b'\n')
+                        assert history.read_bytes() == before
+                        assert termios.tcgetattr(run.fd) == modes
+                        status(0)
+                    for key, code in [(b'\x1b', 0), (b'\x03', 130), (b'\x04', 0)]:
+                        run(b'@@\n', b'Esc')
+                        for byte in b'xyz\n':
+                            data = run(bytes([byte]), b'Esc')
+                        assert '无匹配项'.encode() in data
+                        assert len(list(Path(f'/proc/{run.pid}/task').iterdir())) == 1
+                        for _ in range(3):
+                            data = run(b'\x7f', b'Esc')
+                        assert b'> @@help' in data
+                        run(key)
+                        status(code)
+                        assert termios.tcgetattr(run.fd) == modes
+                    assert b'AFTER_OK\r\n' in run(b'/bin/echo AFTER_OK\n')
+                for cmd in ((b'@@', b'@@help') if term == 'dumb' else (b'@@help',)):
                     help_text = run(cmd+b'\n')
                     assert all(x in help_text for x in
                                (b'@@models --refresh', b'@@models --current', b'@@model '))
@@ -85,6 +114,16 @@ def check_models(shell, cfg, history):
                                        env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent)))
                     assert p.returncode == 127
                 assert not select.select([sock], [], [], 0)[0]
+                if term == 'xterm':
+                    for steps, label in [([b'\x1b[F'], b'> @@models --refresh'),
+                                         ([b'\t', b'\t'], b'> @@models  ')]:
+                        run(b'@@\n', b'Esc')
+                        for step in steps:
+                            data = run(step, b'Esc')
+                        assert label in data
+                        assert not select.select([sock], [], [], 0)[0]
+                        reply(start(''), b'{}', 500)
+                        status(1)
                 for path, cmd in zip(('/', '/v1', '/v1/chat/completions', '/v1/models'),
                                      ('@@models', '@@model', '@@models --refresh', '@@model --refresh')):
                     configure(path)

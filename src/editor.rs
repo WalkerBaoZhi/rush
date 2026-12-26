@@ -13,7 +13,15 @@ use std::path::Path;
 use std::{env, fs, io};
 use unicode_width::UnicodeWidthChar;
 
-struct Editing(Termios);
+pub(crate) mod menu;
+// D4/D6 接入前仅由隔离测试调用。
+#[allow(dead_code)]
+pub(crate) mod secret;
+
+struct Editing {
+    saved: Option<Termios>,
+    action: SetArg,
+}
 
 impl Editing {
     fn begin() -> io::Result<Self> {
@@ -24,13 +32,37 @@ impl Editing {
             .remove(LocalFlags::ECHO | LocalFlags::ICANON);
         mode.control_chars[C::VMIN as usize] = 1;
         mode.control_chars[C::VTIME as usize] = 0;
-        termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &mode)?;
-        Ok(Self(saved))
+        Self::apply(saved, &mode, SetArg::TCSANOW)
+    }
+
+    fn apply(saved: Termios, mode: &Termios, action: SetArg) -> io::Result<Self> {
+        let guard = Self {
+            saved: Some(saved),
+            action,
+        };
+        termios::tcsetattr(io::stdin(), action, mode)?;
+        Ok(guard)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(saved) = &self.saved {
+            loop {
+                match termios::tcsetattr(io::stdin(), self.action, saved) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+            self.saved = None;
+        }
+        Ok(())
     }
 }
 impl Drop for Editing {
     fn drop(&mut self) {
-        if let Err(e) = termios::tcsetattr(io::stdin(), SetArg::TCSANOW, &self.0) {
+        if let Err(e) = self.finish() {
             eprintln!("rush: 退出编辑模式: {e}");
         }
     }
@@ -46,6 +78,7 @@ pub enum Input {
     Agent(Vec<u8>, Mode),
     Config(Vec<u8>),
     Cancel,
+    Dismiss,
     CtrlD,
     Eof,
 }
@@ -128,7 +161,7 @@ impl Editor {
         session: &mut Session,
         prompt: &str,
     ) -> io::Result<Input> {
-        let _mode = Editing::begin()?;
+        let mut editing = Editing::begin()?;
         let mut out = io::stderr().lock();
         let primary = prompt == "rush> ";
         let mut mode = Prefix::Shell;
@@ -207,6 +240,16 @@ impl Editor {
                         write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
                     }
                     writeln!(out)?;
+                    if primary && line == b"@@" {
+                        let choice = menu::management(
+                            reader,
+                            &mut out,
+                            self.settings.highlight,
+                            &mut session.jobs,
+                        );
+                        editing.finish()?;
+                        return choice;
+                    }
                     return Ok(mode.submit(line));
                 }
                 4 if line.is_empty() => {
@@ -313,6 +356,10 @@ fn right(line: &[u8], pos: usize) -> usize {
 }
 
 fn columns() -> usize {
+    dimensions().0
+}
+
+fn dimensions() -> (usize, usize) {
     let mut size = nix::libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -320,10 +367,21 @@ fn columns() -> usize {
         ws_ypixel: 0,
     };
     // SAFETY: TIOCGWINSZ 只写入有效的 winsize，fd 2 是当前终端输出。
-    if unsafe { nix::libc::ioctl(2, nix::libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0 {
-        usize::from(size.ws_col)
+    if unsafe { nix::libc::ioctl(2, nix::libc::TIOCGWINSZ, &mut size) } == 0 {
+        (
+            if size.ws_col == 0 {
+                80
+            } else {
+                size.ws_col.into()
+            },
+            if size.ws_row == 0 {
+                24
+            } else {
+                size.ws_row.into()
+            },
+        )
     } else {
-        80
+        (80, 24)
     }
 }
 

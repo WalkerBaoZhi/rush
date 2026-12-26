@@ -107,6 +107,18 @@ fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
         .map_err(|_| io::Error::other("请使用 UTF-8 编码"))
 }
 
+pub(super) fn discovery(online: bool) -> Result<Config, String> {
+    let path = location("XDG_CONFIG_HOME", ".config", "config.toml").ok_or("配置目录不可用")?;
+    let (text, _) =
+        read(&path).map_err(|e| format!("配置读取失败，请检查文件是否存在和权限，{e}"))?;
+    if online {
+        parse(&text, |name| env::var(name).ok())
+    } else {
+        fields(&text).map(|(cfg, _)| cfg)
+    }
+    .map_err(|reason| format!("配置无效，{reason}"))
+}
+
 fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, &'static str> {
     let (mut config, name) = fields(text)?;
     if let Some(name) = name {

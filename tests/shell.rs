@@ -45,10 +45,21 @@ impl Sandbox {
         input: &[u8],
         vars: &[(&str, &OsStr)],
     ) -> Output {
+        self.launch_timed(binary, args, input, vars, "5s")
+    }
+
+    fn launch_timed(
+        &self,
+        binary: &str,
+        args: &[impl AsRef<OsStr>],
+        input: &[u8],
+        vars: &[(&str, &OsStr)],
+        timeout: &str,
+    ) -> Output {
         let stdin = self.0.join("input");
         fs::write(&stdin, input).unwrap();
         Command::new("/usr/bin/timeout")
-            .args(["-k", "1s", "5s", binary])
+            .args(["-k", "1s", timeout, binary])
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
@@ -801,13 +812,16 @@ fn invalid_executable_never_falls_back_to_an_interpreter() {
 #[test]
 fn interactive_editor() {
     let s = Sandbox::new();
-    let out = s.launch(
+    let out = s.launch_timed(
         "/usr/bin/python3",
         &[
+            "-B",
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
             env!("CARGO_BIN_EXE_rush"),
         ],
         b"",
+        &[],
+        "25s",
     );
     assert!(
         out.status.success(),

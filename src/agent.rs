@@ -1,7 +1,9 @@
-//! 仅由显式 -a 入口调用。模型事件不能回到 Shell 解析器。
+//! 显式 Agent 与只读模型发现。模型事件不能回到 Shell 解析器。
 mod permissions;
 pub(crate) use permissions::Mode;
 mod chat;
+mod models;
+pub(crate) use models::{current_model, models};
 mod config;
 pub(crate) use config::summary;
 mod output;

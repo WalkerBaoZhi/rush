@@ -180,22 +180,41 @@ impl Provider for Chat<'_> {
         &mut self,
         task: &str,
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>> {
-        let mut response = self.send(
+        let response = self.send(
             serde_json::json!({
                 "model":self.config.model,"stream":true,
                 "messages":[{"role":"user","content":task}]
             }),
             None,
         )?;
+        Ok(Box::new(self.events(response)))
+    }
+}
+
+impl Chat<'_> {
+    pub(super) fn events(
+        &mut self,
+        mut response: reqwest::Response,
+    ) -> impl Iterator<Item = io::Result<Event>> + '_ {
         let mut decoder = Decoder::default();
         let mut bytes = None;
         // SSE 事件可在凭据的任意位置分段。只暂存与凭据前缀匹配的尾部。
         let mut pending = String::new();
-        let mut done = false;
-        Ok(Box::new(std::iter::from_fn(move || {
+        enum State {
+            Reading,
+            PendingDone,
+            Finished,
+        }
+        let mut state = State::Reading;
+        std::iter::from_fn(move || {
             loop {
-                if done {
-                    return Some(Ok(Event::Done));
+                match state {
+                    State::Finished => return None,
+                    State::PendingDone => {
+                        state = State::Finished;
+                        return Some(Ok(Event::Done));
+                    }
+                    State::Reading => {}
                 }
                 if let Some(chunk) = &mut bytes {
                     for byte in chunk {
@@ -222,8 +241,12 @@ impl Provider for Chat<'_> {
                                     return Some(Ok(Event::Text(output)));
                                 }
                             }
-                            Ok(Some(Event::Done)) if !pending.is_empty() => {
-                                done = true;
+                            Ok(Some(Event::Done)) => {
+                                if pending.is_empty() {
+                                    state = State::Finished;
+                                    return Some(Ok(Event::Done));
+                                }
+                                state = State::PendingDone;
                                 return Some(Ok(Event::Text(std::mem::take(&mut pending))));
                             }
                             other => return other.transpose(),
@@ -236,6 +259,6 @@ impl Provider for Chat<'_> {
                     Err(e) => return Some(Err(e)),
                 }
             }
-        })))
+        })
     }
 }

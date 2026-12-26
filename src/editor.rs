@@ -464,7 +464,30 @@ fn redraw(
     if color && style != 0 {
         render.push_str("\x1b[0m");
     }
-    write!(out, "{render}\r\x1b[{}C", prompt.len() + cursor)
+    render.push_str(&format!("\r\x1b[{}C", prompt.len() + cursor));
+    out.write_all(render.as_bytes())
+}
+
+#[test]
+fn empty_redraw_writes_prompt_and_cursor_together() {
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl Write for Writes {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut out = Writes::default();
+    redraw(&mut out, "", 0, false, "rush> ").unwrap();
+    assert!(!out.0.iter().any(|part| part.ends_with(b"rush> ")));
+    assert_eq!(out.0, [b"\r\x1b[2Krush> \r\x1b[6C"]);
 }
 
 fn candidates(text: &str) -> Vec<String> {

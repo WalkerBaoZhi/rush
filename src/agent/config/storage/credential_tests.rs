@@ -154,7 +154,14 @@ fn session_driver() {
     let original = fs::read_to_string(&path).unwrap();
     fs::write(&path, original.replace("127.0.0.1", "127.0.0.2")).unwrap();
     assert!(shell.vault.prepare().is_err());
-    fs::write(&path, original).unwrap();
+    fs::write(&path, &original).unwrap();
+    // 持久默认值换到另一个实例，只有会话覆盖可到达测试监听器。
+    let mut pending = load();
+    pending.draft["agent"]["provider"] = "offline".into();
+    pending.save().unwrap();
+    shell
+        .switch(Some(("demo".into(), "session-model".into())))
+        .unwrap();
     shell.agent(b"chat", crate::agent::Mode::Ask);
     assert_eq!(shell.status, 1);
     assert_eq!(shell.models().unwrap(), 0);
@@ -165,6 +172,8 @@ fn session_driver() {
     assert_eq!(shell.status, 0);
     shell.execute(b"/usr/bin/python3 inspect_fds.py", false);
     assert_eq!(shell.status, 0);
+    shell.switch(None).unwrap();
+    fs::write(&path, original).unwrap();
     load().disconnect(&mut shell.vault, &ring).unwrap();
     assert!(shell.vault.prepare().unwrap().is_none());
 }
@@ -180,4 +189,24 @@ fn private_pipe() {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn d9_managed_rotation_cannot_inherit_single_target() {
+    let f = tests::Fixture::new();
+    let mut snapshot = f.snapshot();
+    snapshot.draft["permissions"]["auto"]["workspace"] =
+        Value::from(std::env::current_dir().unwrap().to_str().unwrap());
+    fs::write(f.path(), encode(&snapshot.draft).unwrap()).unwrap();
+    assert!(select(&f.snapshot().draft).unwrap().0.permissions.bound);
+    f.snapshot()
+        .rotate(
+            Store::File,
+            b"fixture",
+            &mut Vault::default(),
+            &Fake::default(),
+        )
+        .unwrap();
+    let cfg = select(&f.snapshot().draft).unwrap().0;
+    assert!(!cfg.permissions.bound && cfg.permissions.trust.is_some());
 }

@@ -23,7 +23,7 @@ const MAX_ITEMS: usize = 1024;
 const INVALID: &str = "模型列表格式无效";
 const LARGE: &str = "模型列表响应过大（上限 1 MiB）";
 
-fn visible(id: &str) -> bool {
+pub(super) fn visible(id: &str) -> bool {
     !id.trim().is_empty()
         && id.chars().all(|c| {
             (c == ' ' || !c.is_whitespace())
@@ -50,8 +50,16 @@ fn current(cfg: &Config) -> Result<String, String> {
     Ok(format!("当前模型：{}\n", cfg.model))
 }
 
-pub(crate) fn current_model() -> io::Result<u8> {
-    match config::discovery(false, None).and_then(|cfg| current(&cfg)) {
+pub(crate) fn current_model(view: Option<&config::selection::View>) -> io::Result<u8> {
+    match config::selection::local(view)
+        .map_err(|e| format!("配置无效，{e}"))
+        .and_then(|(cfg, _)| {
+            Ok(format!(
+                "{}提供商 {}\n",
+                current(&cfg)?,
+                cfg.permissions.instance
+            ))
+        }) {
         Ok(line) => {
             write!(io::stdout(), "{line}")?;
             Ok(0)
@@ -206,11 +214,14 @@ async fn fetch(cfg: &Config) -> Result<String, Failure> {
     render(&body, cfg).map_err(Failure::Error)
 }
 
-pub(crate) fn models(delivery: Option<config::credentials::Delivery>) -> io::Result<u8> {
-    let cfg = match config::discovery(true, delivery) {
+pub(crate) fn models(
+    delivery: Option<config::credentials::Delivery>,
+    view: &config::selection::View,
+) -> io::Result<u8> {
+    let cfg = match config::load(delivery, Some(view)) {
         Ok(cfg) => cfg,
         Err(e) => {
-            writeln!(output::stderr()?, "rush: {e}")?;
+            writeln!(output::stderr()?, "rush: 配置不可用，{e}")?;
             return Ok(1);
         }
     };

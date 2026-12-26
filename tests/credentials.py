@@ -1,4 +1,5 @@
 """D4 private session delivery with only an isolated loopback listener."""
+import json
 import os
 from pathlib import Path
 import socket
@@ -15,6 +16,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as server:
     directory.mkdir()
     config = directory / 'config.toml'
     config.write_text("version=2\n[agent]\nprovider='demo'\nmodel='local'\n"
+                      "[providers.offline]\nprotocol='openai-chat'\nbase_url='http://127.0.0.1:1'\napi_key_env='MISSING'\n"
                       "[providers.demo]\nprotocol='openai-chat'\napi_key_env='D4_ENV'\n"
                       f"base_url='http://127.0.0.1:{server.getsockname()[1]}'\n")
     (root / 'inspect_fds.py').write_text(
@@ -34,7 +36,10 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as server:
                     headers = dict(line.strip().split(b': ', 1)
                                    for line in iter(stream.readline, b'\r\n'))
                     assert headers[b'authorization'] == b' '.join([b'Bearer', value])
-                    assert value not in stream.read(int(headers.get(b'content-length', 0)))
+                    request = stream.read(int(headers.get(b'content-length', 0)))
+                    assert value not in request
+                    if method == b'POST':
+                        assert json.loads(request)['model'] == 'session-model'
                 tasks = Path(f'/proc/{proc.pid}/task')
                 children = [pid for task in tasks.iterdir()
                             for pid in (task/'children').read_text().split()]
@@ -42,7 +47,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as server:
                 child = Path('/proc') / children[0]
                 for path in [child, tasks.parent]:
                     for name in ['cmdline', 'environ']:
-                        assert value not in (path/name).read_bytes()
+                        data = (path/name).read_bytes()
+                        assert value not in data and b'session-model' not in data
                     stdio = {os.readlink(path/'fd'/str(i)) for i in range(3)}
                     for fd in (path/'fd').iterdir():
                         if int(fd.name) > 2:

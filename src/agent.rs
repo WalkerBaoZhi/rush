@@ -5,7 +5,7 @@ mod chat;
 mod models;
 pub(crate) use models::{current_model, models};
 mod config;
-pub(crate) use config::{credentials, summary};
+pub(crate) use config::{Summary, credentials, selection, summary};
 mod output;
 mod sse;
 
@@ -83,15 +83,16 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
-    foreground(task, mode, None)
+    foreground(task, mode, None, None)
 }
 
 pub(crate) fn foreground(
     task: &str,
     mode: Option<Mode>,
     delivery: Option<credentials::Delivery>,
+    view: Option<selection::View>,
 ) -> io::Result<u8> {
-    let mut config = match config::load(delivery) {
+    let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
         Err(error) => {
             writeln!(io::stderr(), "rush: 模型不可用，{error}")?;
@@ -99,7 +100,11 @@ pub(crate) fn foreground(
         }
     };
     if let Some(mode) = mode {
-        config.permissions.mode = mode;
+        config.permissions.mode = if view.is_some_and(|v| v.ask) {
+            Mode::Ask
+        } else {
+            mode
+        };
         config.permissions.consent = None;
     }
     run_task(task, config, &chat::LIMITS)
@@ -131,7 +136,11 @@ fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io
             deadline: Some(deadline),
         };
         let mut stdout = output::stdout(&runtime, deadline)?;
-        if provider.contains_key(task) {
+        if provider.contains_key(task)
+            || provider.contains_key(&model)
+            || provider.contains_key(&permissions.raw_endpoint)
+            || provider.contains_key(&permissions.instance)
+        {
             return Ok(End::ToolRejected);
         }
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {

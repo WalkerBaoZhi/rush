@@ -131,11 +131,20 @@ fn read_commands() -> io::Result<u8> {
         } else {
             "> "
         };
+        session.preview = None;
         let input = if let Some(editor) = &editor {
             editor.read(&mut reader, &mut session, prompt)?
         } else {
             let mut hung_up = false;
             if interactive {
+                if continuation == Continuation::Complete {
+                    session.preview = Some(
+                        session
+                            .selection
+                            .clone()
+                            .unwrap_or_else(agent::selection::View::current),
+                    );
+                }
                 write!(io::stderr(), "{prompt}")?;
                 io::stderr().flush()?;
                 loop {
@@ -180,6 +189,11 @@ fn read_commands() -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
+                if let Err(e) = session.refresh_selection() {
+                    eprintln!("rush: {e}");
+                    session.status = 1;
+                    continue;
+                }
                 session.status = management(&line, &mut session)?;
                 continue;
             }
@@ -246,7 +260,9 @@ fn management(line: &[u8], session: &mut shell::Session) -> io::Result<u8> {
         b"@@models" | b"@@model" | b"@@models --refresh" | b"@@model --refresh" => {
             return session.models();
         }
-        b"@@models --current" | b"@@model --current" => return agent::current_model(),
+        b"@@models --current" | b"@@model --current" => {
+            return agent::current_model(session.selection.as_ref());
+        }
         cmd if cmd.starts_with(b"@@model") => {
             writeln!(
                 io::stderr(),
@@ -254,7 +270,7 @@ fn management(line: &[u8], session: &mut shell::Session) -> io::Result<u8> {
             )?;
             return Ok(2);
         }
-        b"@@status" => match agent::summary() {
+        b"@@status" => match agent::summary(session.selection.as_ref()) {
             Some(cfg) => writeln!(
                 io::stdout(),
                 "配置可用（未验证密钥）{}\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}\n认证 {}",

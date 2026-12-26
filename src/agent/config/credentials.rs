@@ -1,6 +1,6 @@
 //! 仅 v2 引用。随机版本号让配置替换前后的两个值可以同时存在。
-use super::{fields, read, storage, valid_name};
-use crate::paths::location;
+use super::{selection, storage, valid_name};
+
 use nix::libc;
 use std::{
     collections::HashMap,
@@ -15,7 +15,7 @@ pub(super) const CHOOSE: &str =
     "系统密钥环不可用，请显式选择环境变量、独立 0600 文件或会话临时凭据";
 const ENV_ERROR: &str = "api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符";
 
-pub(super) enum Source {
+pub(in crate::agent) enum Source {
     Anonymous,
     Env(String),
     File(String),
@@ -63,7 +63,7 @@ impl Source {
     pub(super) fn resolve(
         self,
         path: &Path,
-        endpoint: &http::Uri,
+        endpoint: &str,
         lookup: impl FnOnce(&str) -> Option<String>,
         delivery: Option<Delivery>,
     ) -> Result<Option<String>, &'static str> {
@@ -81,7 +81,7 @@ impl Source {
             Self::Keyring(slot) => System.get(&slot)?.ok_or(BAD)?,
             Self::Session(slot) => {
                 let Delivery(expected, target, pipe) = delivery.ok_or("当前会话没有该临时凭据")?;
-                if expected != slot || &target != endpoint {
+                if expected != slot || target != endpoint {
                     return Err(BAD);
                 }
                 read_value(pipe)?
@@ -189,20 +189,20 @@ impl Drop for Page {
 }
 
 #[derive(Default)]
-pub(crate) struct Vault(HashMap<String, (http::Uri, Page)>);
-pub(crate) struct Delivery(String, http::Uri, io::PipeReader);
+pub(crate) struct Vault(HashMap<String, (String, Page)>);
+pub(crate) struct Delivery(String, String, io::PipeReader);
 impl Vault {
     pub(super) fn insert(
         &mut self,
         slot: &str,
-        endpoint: &http::Uri,
+        endpoint: &str,
         data: &[u8],
     ) -> Result<(), &'static str> {
         if !valid(data) || self.0.contains_key(slot) {
             return Err(BAD);
         }
         self.0
-            .insert(slot.into(), (endpoint.clone(), Page::new(data)?));
+            .insert(slot.into(), (endpoint.to_owned(), Page::new(data)?));
         Ok(())
     }
     pub(super) fn remove(&mut self, slot: &str) -> Result<(), &'static str> {
@@ -213,18 +213,21 @@ impl Vault {
             Ok(())
         }
     }
+    #[cfg(test)]
     pub(crate) fn prepare(&self) -> io::Result<Option<Delivery>> {
+        self.prepare_for(&selection::View::current())
+    }
+    pub(crate) fn prepare_for(&self, view: &selection::View) -> io::Result<Option<Delivery>> {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
-            .ok_or_else(|| io::Error::other(BAD))?;
-        let (text, _) = read(&path)?;
-        let (cfg, Source::Session(slot)) = fields(&text).map_err(io::Error::other)? else {
+        let (cfg, Source::Session(slot)) =
+            selection::local(Some(view)).map_err(io::Error::other)?
+        else {
             return Ok(None);
         };
         let (target, page) = self.0.get(&slot).ok_or_else(|| io::Error::other(BAD))?;
-        if target != &cfg.base_url {
+        if target != &cfg.permissions.raw_endpoint {
             return Err(io::Error::other("临时凭据与端点不匹配"));
         }
         // 写入量不超过 Linux PIPE_BUF，fork 前关闭写端。两端均 CLOEXEC。

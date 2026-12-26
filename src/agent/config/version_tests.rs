@@ -120,3 +120,48 @@ fn managed_reference() {
         assert!(fields(&text.replace(reference, &format!("credential='{invalid}'"))).is_err());
     }
 }
+
+#[test]
+fn d9_empty_registry_revokes_legacy_auto() {
+    let text = format!(
+        "{MULTI}[permissions.auto]\nworkspace={:?}\nendpoint='http://127.0.0.1/v1'\nmodel='fixture'\nallow=['replace_text']\nsend_results=['replace_text']\n",
+        std::env::current_dir().unwrap()
+    );
+    assert!(fields(&text).unwrap().0.permissions.bound);
+    assert!(
+        !fields(&(text + "[permissions.trust]\n"))
+            .unwrap()
+            .0
+            .permissions
+            .bound
+    );
+}
+
+#[test]
+fn d9_same_model_and_endpoint_separate_accounts_and_instances() {
+    let slot = "0123456789abcdef0123456789abcdef";
+    let provider =
+        format!("protocol='openai-chat'\nbase_url='http://127.0.0.1'\ncredential='session:{slot}'");
+    let text = format!(
+        "version=2\n[agent]\nprovider='one'\nmodel='same'\n[providers.one]\n{provider}\n[providers.two]\n{provider}\n[permissions.auto]\nworkspace={:?}\nendpoint='http://127.0.0.1'\nmodel='same'\nallow=['replace_text']\nsend_results=['read_file']\n",
+        std::env::current_dir().unwrap()
+    );
+    let table = document(&text).unwrap();
+    let (id, grant) = selection::binding(
+        "one",
+        table["providers"]["one"].as_table().unwrap(),
+        "same",
+        table.get("permissions"),
+    )
+    .unwrap();
+    let registered = format!("{text}[permissions.trust]\n{id}='{grant}'\n");
+    assert!(fields(&registered).unwrap().0.permissions.bound);
+    for changed in [
+        registered.replacen("provider='one'", "provider='two'", 1),
+        registered.replacen(slot, &"a".repeat(32), 1),
+        registered.replacen("session:", "file:", 1),
+        registered.replacen("127.0.0.1'", "127.0.0.1/'", 1),
+    ] {
+        assert!(!fields(&changed).unwrap().0.permissions.bound);
+    }
+}

@@ -1,4 +1,4 @@
-//! 仅独立的 -a 进程创建运行时。该路径不会再进入 Shell 的 fork 执行器。
+//! 仅独立前台进程创建运行时。该路径不会再进入 Shell 的 fork 执行器。
 use super::{Event, Provider, config::Config, sse::Decoder};
 use reqwest::{Client, ClientBuilder, StatusCode, header};
 use std::io::{self, Write};
@@ -33,6 +33,41 @@ fn network(error: reqwest::Error) -> io::Error {
     }
 }
 
+pub(super) fn client(builder: ClientBuilder, limits: &Limits) -> io::Result<Client> {
+    builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(limits.connect)
+        .read_timeout(limits.idle)
+        .timeout(limits.total)
+        .build()
+        .map_err(network)
+}
+
+pub(super) enum Endpoint {
+    Chat,
+    Models,
+}
+
+pub(super) fn endpoint_url(config: &Config, endpoint: Endpoint) -> io::Result<reqwest::Url> {
+    let base = config.base_url.to_string();
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    let raw = match endpoint {
+        Endpoint::Models => format!("{}/models", base.strip_suffix("/models").unwrap_or(base)),
+        Endpoint::Chat => format!("{base}/chat/completions"),
+    };
+    let url = reqwest::Url::parse(&raw).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // 两种 URL 解析器对非常规数字主机名的解释可能不同。
+    let host = config.base_url.host().ok_or(io::ErrorKind::InvalidInput)?;
+    // 方括号内的 IPv6 已在配置层验证，URL 会规范化零段。
+    if !host.starts_with('[') && !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(url)
+}
+
 impl<'a> Chat<'a> {
     pub(super) fn new(
         runtime: &'a Runtime,
@@ -42,15 +77,7 @@ impl<'a> Chat<'a> {
     ) -> io::Result<Self> {
         let guard = runtime.enter();
         let interrupt = signal(SignalKind::interrupt())?;
-        let client = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(limits.connect)
-            .read_timeout(limits.idle)
-            .timeout(limits.total)
-            .build()
-            .map_err(network)?;
+        let client = client(builder, limits)?;
         drop(guard);
         Ok(Self {
             config,
@@ -70,31 +97,12 @@ impl<'a> Chat<'a> {
         })
     }
 
-    fn url(&self) -> io::Result<reqwest::Url> {
-        let base = self.config.base_url.to_string();
-        let base = base.trim_end_matches('/');
-        let suffix = "/chat/completions";
-        let raw = format!("{}{suffix}", base.strip_suffix(suffix).unwrap_or(base));
-        let url = reqwest::Url::parse(&raw).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // 两种 URL 解析器对非常规数字主机名的解释可能不同。
-        let host = self
-            .config
-            .base_url
-            .host()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        // 方括号内的 IPv6 已在配置层验证，URL 会规范化零段。
-        if !host.starts_with('[') && !url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(url)
-    }
-
     fn send(
         &mut self,
         body: serde_json::Value,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<reqwest::Response> {
-        let url = self.url()?;
+        let url = endpoint_url(&self.config, Endpoint::Chat)?;
         writeln!(
             super::output::stderr()?,
             "rush: 请求模型端点 {}",
@@ -130,7 +138,7 @@ impl<'a> Chat<'a> {
     }
 
     pub(super) fn endpoint(&self) -> io::Result<String> {
-        Ok(self.url()?.to_string())
+        Ok(endpoint_url(&self.config, Endpoint::Chat)?.to_string())
     }
 
     pub(super) fn contains_key(&self, text: &str) -> bool {

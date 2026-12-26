@@ -13,6 +13,7 @@ import time
 import termios
 from pathlib import Path
 from contextlib import contextmanager
+from models import check_models
 
 home = Path.cwd()
 config = home / 'config/rush/config'
@@ -32,11 +33,11 @@ def shell(term='xterm'):
                           XDG_STATE_HOME=str(home / 'state'))
         os.execv(sys.argv[1], [sys.argv[1]])
 
-    def run(keys=b'', prompt=b'rush> '):
+    def run(keys=b'', prompt=b'rush> ', timeout=1):
         if keys:
             os.write(fd, keys)
         data = b''
-        end = time.monotonic() + 1
+        end = time.monotonic() + timeout
         while not data.endswith(prompt):
             assert select.select([fd], [], [], max(0, end-time.monotonic()))[0], data
             data += os.read(fd, 4096)
@@ -246,7 +247,7 @@ with socket.socket() as sock:
             for cmd in (b'@@', b'@@help'):
                 assert b'@@status' in run(cmd+b'\n')
             assert b'fixture' in run(b'@@status\n')
-            for cmd in (b'@@unknown', b'@@models', b'@@status $HOME >marker', b'@@sk-secret'):
+            for cmd in (b'@@unknown', b'@@status $HOME >marker', b'@@sk-secret'):
                 data = run(cmd+b'\n')
                 assert b'@@help' in data and b'sk-secret' not in data.split(b'\r\n')[-2]
             assert history.read_bytes() == before and not Path('marker').exists()
@@ -326,3 +327,5 @@ with socket.socket() as sock:
         assert b'CONFIG MODE' in data and b'\x1b[35m' not in data
         assert b'sk-hidden-value' not in data and b'127.0.0.1' not in data
     assert not select.select([sock], [], [], 0)[0]
+
+check_models(shell, cfg, history)

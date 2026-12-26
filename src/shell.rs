@@ -20,7 +20,21 @@ pub struct Session {
     pub jobs: Jobs,
 }
 
+enum Stage {
+    Command(SimpleCommand),
+    Models,
+}
+
 impl Session {
+    pub fn models(&mut self) -> io::Result<u8> {
+        self.jobs.cancelled = false;
+        if let Err(error) = self.launch(std::iter::once(Stage::Models), false) {
+            writeln!(io::stderr(), "rush: 无法启动模型列表查询，{error}")?;
+            return Ok(1);
+        }
+        Ok(self.status)
+    }
+
     // 以独立前台作业运行同一二进制，沿用终端交接和信号处理。任务不经 Shell 解析。
     pub fn agent(&mut self, task: &[u8], mode: crate::agent::Mode) {
         use crate::{agent::Mode, word::Word};
@@ -86,6 +100,14 @@ impl Session {
     }
 
     fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
+        self.launch(commands.into_iter().map(Stage::Command), background)
+    }
+
+    fn launch(
+        &mut self,
+        commands: impl ExactSizeIterator<Item = Stage>,
+        background: bool,
+    ) -> io::Result<Outcome> {
         let count = commands.len();
         let mut input = None;
         let mut job = Job::default();
@@ -94,7 +116,13 @@ impl Session {
         let (mut gate, release) = io::pipe()?;
         // 收齐子进程的就绪通知再交出终端，避免首次 Ctrl+C 被继承的处理器吞掉。
         let (mut ready, preparing) = io::pipe()?;
-        for (index, cmd) in commands.into_iter().enumerate() {
+        for (index, stage) in commands.enumerate() {
+            // 内部作业只能由管理入口构造，Shell argv 无法触发。
+            let models = matches!(stage, Stage::Models);
+            let cmd = match stage {
+                Stage::Command(cmd) => cmd,
+                Stage::Models => SimpleCommand::default(),
+            };
             let argv: Vec<_> = cmd
                 .words
                 .into_iter()
@@ -112,7 +140,9 @@ impl Session {
                     return Err(e);
                 }
             };
-            if builtin && count == 1 && !background {
+            if models {
+                job.name = "@@models".into();
+            } else if builtin && count == 1 && !background {
                 let (code, exit) = self.run_stage(streams, cmd.redirects, &argv, true);
                 self.status = code;
                 return Ok(if exit {
@@ -148,6 +178,9 @@ impl Session {
                             return Err(io::Error::other("作业启动同步失败"));
                         }
                         drop(gate);
+                        if models {
+                            return crate::agent::models();
+                        }
                         Ok(self.run_stage(streams, cmd.redirects, &argv, false).0)
                     })();
                     let code = result.unwrap_or_else(|e| {

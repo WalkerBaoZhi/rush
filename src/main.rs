@@ -44,6 +44,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
+交互主提示符 @@ 或 @@help 查看本地帮助，@@status 查看脱敏配置。
 交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
 配置: $XDG_CONFIG_HOME/rush/config（默认 ~/.config/rush/config）。
@@ -169,17 +170,18 @@ fn read_commands() -> io::Result<u8> {
                 if line.last() == Some(&b'\n') {
                     line.pop();
                 }
-                if interactive
-                    && continuation == Continuation::Complete
-                    && let Some(task) = line.strip_prefix(b"@")
-                {
-                    editor::Input::Agent(task.to_vec(), agent::Mode::Auto)
+                if interactive && continuation == Continuation::Complete {
+                    editor::primary_input(line)
                 } else {
                     editor::Input::Line(line)
                 }
             }
         };
         match input {
+            editor::Input::Config(line) => {
+                session.status = management(&line)?;
+                continue;
+            }
             editor::Input::Agent(task, mode) => {
                 session.agent(&task, mode);
                 continue;
@@ -228,4 +230,31 @@ fn read_commands() -> io::Result<u8> {
         pending.clear();
     }
     Ok(session.status)
+}
+
+fn management(line: &[u8]) -> io::Result<u8> {
+    match line {
+        b"@@" | b"@@help" => writeln!(
+            io::stdout(),
+            "@@ / @@help  本地帮助\n@@status     查看本地配置摘要（不验证密钥）"
+        )?,
+        b"@@status" => match agent::summary() {
+            Some(cfg) => writeln!(
+                io::stdout(),
+                "配置可用（未验证密钥）\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}",
+                cfg.model,
+                cfg.endpoint,
+                cfg.mode
+            )?,
+            None => writeln!(
+                io::stdout(),
+                "Not configured：请检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
+            )?,
+        },
+        _ => {
+            writeln!(io::stderr(), "rush: 不支持此管理命令或参数，请查看 @@help")?;
+            return Ok(2);
+        }
+    }
+    Ok(0)
 }

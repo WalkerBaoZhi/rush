@@ -1,4 +1,7 @@
 """Run under the isolated HOME and PATH from tests/shell.rs."""
+import fcntl
+import struct
+import subprocess
 import json
 import socket
 import os
@@ -206,6 +209,7 @@ with socket.socket() as sock:
                 assert stream.readline().startswith(b'POST /v1/chat/completions ')
                 headers = dict(line.lower().split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
                 body = json.loads(stream.read(int(headers[b'content-length'])))
+                assert body['model'] == 'fixture'
                 assert body['messages'] == [dict(role='user', content=task)]
                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n'
                              b'data: {"choices":[{"index":0,"delta":{"content":"agent_ok"},"finish_reason":"stop"}]}\n\n'
@@ -231,3 +235,94 @@ with socket.socket() as sock:
         assert b'result:130' in run(b'probe $?\n')
         assert task not in history.read_text()
         assert not select.select([sock], [], [], 0)[0]
+
+    cfg = config.parent / 'config.toml'
+    original = cfg.read_text()
+    for term in ('xterm', 'dumb'):
+        with shell(term) as run:
+            run()
+            run(b'probe kept\n')
+            before = history.read_bytes()
+            for cmd in (b'@@', b'@@help'):
+                assert b'@@status' in run(cmd+b'\n')
+            assert b'fixture' in run(b'@@status\n')
+            for cmd in (b'@@unknown', b'@@models', b'@@status $HOME >marker', b'@@sk-secret'):
+                data = run(cmd+b'\n')
+                assert b'@@help' in data and b'sk-secret' not in data.split(b'\r\n')[-2]
+            assert history.read_bytes() == before and not Path('marker').exists()
+            assert b'result:2' in run(b'probe $?\n')
+            if term == 'xterm':
+                run(b'@@help\n')
+                assert b'result:0' in run(b'\x1b[A\n')
+            run(b'probe "first\n', b'\r\n> ')
+            assert b'result:first\r\n@@foo' in run(b'@@foo"\n')
+            assert not select.select([sock], [], [], 0)[0]
+
+    for name in ('@@foo', '@foo'):
+        (home / name).symlink_to(probe)
+    for term in ('xterm', 'dumb'):
+        with shell(term) as run:
+            run()
+            for name in (b'@@foo', b'@foo'):
+                run(b'probe first &&\n', b'\r\n> ')
+                assert b'result:second' in run(name+b' second\n')
+            if term == 'dumb':
+                run(b'@@', b'@@')
+                run(b'\x03')
+                assert b'result:130' in run(b'probe $?\n')
+            run(b'no-such-program\n')
+            assert b'result:127' in run(b'probe $?\n')
+    script = b'@@foo double\n@foo single\n'
+    for args, stdin in [(['-c', '@@foo double && @foo single'], b''), ([], script)]:
+        result = subprocess.run([sys.argv[1], *args], input=stdin, capture_output=True,
+                                env=dict(os.environ, XDG_CONFIG_HOME=str(home/'config')), timeout=3)
+        assert (result.returncode, result.stdout, result.stderr) == (0, b'result:double\nresult:single\n', b''), result
+
+    cfg.write_text(original + 'api_key_env="UNSET_FIXTURE_KEY"\n')
+    with shell() as run:
+        run()
+        data = run(b'@@\x1b[Z\x7f\x1b[Z\x1b[Z\x7f\n')
+        assert b'\x1b[35mCONFIG MODE' in data
+        data = data.split(b'CONFIG MODE')[1]
+        for label in (b'AUTO MODE - fixture', b'ASK MODE - fixture', b'FULL MODE - fixture', b'SHELL MODE'):
+            assert label in data, data
+            data = data.split(label, 1)[1]
+        assert b'fixture' in run(b'@@status\n')
+        run(b'@@', b'\x1b[8C')
+        run(b'\x03')
+        assert b'result:130' in run(b'probe $?\n')
+        for bad in ('missing', 'broken', 'unsafe', 'link', 'oversized', 'binary'):
+            cfg.unlink(missing_ok=True)
+            if bad == 'broken':
+                cfg.write_text('model="private')
+            elif bad == 'unsafe':
+                cfg.write_text(original)
+                cfg.chmod(0o666)
+            elif bad == 'link':
+                (home/'other').write_text(original)
+                cfg.symlink_to(home/'other')
+            elif bad == 'oversized':
+                cfg.write_text(original+'#' * 65537)
+            elif bad == 'binary':
+                cfg.write_bytes(b'\xff')
+            data = run(b'@@status\n')
+            assert b'AUTO MODE - Not configured' in data and b'private' not in data
+            assert b'result:0' in run(b'probe $?\n')
+        cfg.write_text(original.replace('fixture', r'bad\u001b[31m'))
+        data = run(b'@@status\n')
+        assert b'Not configured' in data and b'\x1b[31m' not in data
+        cfg.write_text(original.replace('fixture', '新\u202e\u200b模型'))
+        data = run(b'@@status\n')
+        assert '新��模型'.encode() in data and '\u202e'.encode() not in data
+        cfg.write_text(original.replace('fixture', '中文'*50))
+        fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 18, 0, 0))
+        assert 'AUTO MODE - 中文\x1b[0m'.encode() in run(b'@\x7f\n')
+
+    os.environ.update(NO_COLOR='1', FIXTURE_SECRET='sk-hidden-value')
+    cfg.write_text(original + 'api_key_env="FIXTURE_SECRET"\n')
+    with shell() as run:
+        run()
+        data = run(b'@@status\n')
+        assert b'CONFIG MODE' in data and b'\x1b[35m' not in data
+        assert b'sk-hidden-value' not in data and b'127.0.0.1' not in data
+    assert not select.select([sock], [], [], 0)[0]

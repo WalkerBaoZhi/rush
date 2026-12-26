@@ -18,11 +18,13 @@ pub enum Outcome {
 pub struct Session {
     pub status: u8,
     pub jobs: Jobs,
+    pub vault: crate::agent::credentials::Vault,
 }
 
 enum Stage {
     Command(SimpleCommand),
     Models,
+    Agent(SimpleCommand),
 }
 
 impl Session {
@@ -62,7 +64,7 @@ impl Session {
             redirects: vec![],
         };
         self.jobs.cancelled = false;
-        if let Err(error) = self.pipeline(vec![command], false) {
+        if let Err(error) = self.launch(std::iter::once(Stage::Agent(command)), false) {
             eprintln!("rush: 启动 Agent 失败，{error}");
             self.status = 1;
         }
@@ -119,8 +121,13 @@ impl Session {
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
             let models = matches!(stage, Stage::Models);
+            let delivery = if matches!(stage, Stage::Command(_)) {
+                None
+            } else {
+                self.vault.prepare()?
+            };
             let cmd = match stage {
-                Stage::Command(cmd) => cmd,
+                Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
                 Stage::Models => SimpleCommand::default(),
             };
             let argv: Vec<_> = cmd
@@ -179,7 +186,14 @@ impl Session {
                         }
                         drop(gate);
                         if models {
-                            return crate::agent::models();
+                            return crate::agent::models(delivery);
+                        }
+                        if let Some(pipe) = delivery {
+                            // 会话凭据只经匿名管道进入当前任务，复用 -a 的参数验证。
+                            let args = argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
+                            return crate::run(args, |task, mode| {
+                                crate::agent::foreground(task, mode, Some(pipe))
+                            });
                         }
                         Ok(self.run_stage(streams, cmd.redirects, &argv, false).0)
                     })();
@@ -212,6 +226,7 @@ impl Session {
             job.terminate();
             return Err(e);
         }
+        drop(ready);
         self.status = self.jobs.launch(job, background, release);
         Ok(Outcome::Continue)
     }

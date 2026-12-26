@@ -45,10 +45,18 @@ def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subproce
               "[providers.alt]\nprotocol='openai-chat'\nbase_url='http://127.0.0.1'\n"
               "api_key_env='UNSET'\n[providers.chosen]\nprotocol='openai-chat'\n"
               if multi else "provider='openai-chat'\nmodel='fixture'\n")
-    config.write_text(header +
-                      f"base_url='{scheme}://{host}{path}'\napi_key_env='TEST_KEY'\n")
+    reference = "api_key_env='TEST_KEY'"
+    child_env = env.copy()
+    if multi == 'file':
+        version = '1' * 32
+        reference = f"credential='file:{version}'"
+        slot = config.parent / f'credential-chosen-{version}'
+        slot.touch(mode=0o600)
+        slot.write_text(child_env.pop('TEST_KEY'))
+        header = header.replace("api_key_env='UNSET'", reference)
+    config.write_text(header + f"base_url='{scheme}://{host}{path}'\n{reference}\n")
     expected = "deadline" if command else TASK
-    proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=env,
+    proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=child_env,
                             stdin=subprocess.DEVNULL, stdout=stdout,
                             stderr=subprocess.STDOUT if merged else subprocess.PIPE)
     try:
@@ -254,6 +262,12 @@ def exercise():
         assert result.returncode == 1 and not result.stdout
         assert "模型请求失败".encode() in result.stderr
 
+    with task(multi="file") as (proc, conn):
+        conn.sendall(HEAD + FIRST + END)
+        check(proc, 0, "首".encode())
+    with task(multi="file") as (proc, conn):
+        conn.sendall(HEAD + event(dict(content="fake-")) + event(dict(content="secret")) + END)
+        check(proc, 1)
     with task(multi=True) as (proc, conn):
         conn.sendall(HEAD + FIRST + END)
         check(proc, 0, "首".encode())

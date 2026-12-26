@@ -189,12 +189,43 @@ impl Provider for Chat<'_> {
         )?;
         let mut decoder = Decoder::default();
         let mut bytes = None;
+        // SSE 事件可在凭据的任意位置分段。只暂存与凭据前缀匹配的尾部。
+        let mut pending = String::new();
+        let mut done = false;
         Ok(Box::new(std::iter::from_fn(move || {
             loop {
+                if done {
+                    return Some(Ok(Event::Done));
+                }
                 if let Some(chunk) = &mut bytes {
                     for byte in chunk {
                         match decoder.push(byte) {
                             Ok(None) => {}
+                            Ok(Some(Event::Text(text))) if self.config.api_key.is_some() => {
+                                pending.push_str(&text);
+                                if self.contains_key(&pending) {
+                                    return Some(Err(io::ErrorKind::InvalidData.into()));
+                                }
+                                let key = self
+                                    .config
+                                    .api_key
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .as_bytes();
+                                let keep = (1..=key.len().min(pending.len()))
+                                    .rev()
+                                    .find(|&n| pending.as_bytes().ends_with(&key[..n]))
+                                    .unwrap_or(0);
+                                let tail = pending.split_off(pending.len() - keep);
+                                let output = std::mem::replace(&mut pending, tail);
+                                if !output.is_empty() {
+                                    return Some(Ok(Event::Text(output)));
+                                }
+                            }
+                            Ok(Some(Event::Done)) if !pending.is_empty() => {
+                                done = true;
+                                return Some(Ok(Event::Text(std::mem::take(&mut pending))));
+                            }
                             other => return other.transpose(),
                         }
                     }

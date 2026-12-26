@@ -85,7 +85,7 @@ fn v2_file_checks_precede_authentication() {
     fs::create_dir(&dir).unwrap();
     let path = dir.join("config.toml");
     let rejected = |reason: &str| {
-        let Err(error) = load_at(&path, |_| panic!("unexpected lookup")) else {
+        let Err(error) = load_at(&path, |_| panic!("unexpected lookup"), None) else {
             panic!("unsafe config accepted")
         };
         assert!(
@@ -106,4 +106,17 @@ fn v2_file_checks_precede_authentication() {
     symlink("original", &path).unwrap();
     rejected("符号链接");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn managed_reference() {
+    let reference = "credential = 'file:0123456789abcdef0123456789abcdef'";
+    let text = MULTI.replace("api_key_env = \"SELECTED\"", reference);
+    assert!(fields(&text).is_ok());
+    assert!(
+        fields(&text.replace(reference, &format!("{reference}\napi_key_env='OTHER'"))).is_err()
+    );
+    for invalid in ["file:../x", "auto:123", "session:", "file:", "env:BAD-NAME"] {
+        assert!(fields(&text.replace(reference, &format!("credential='{invalid}'"))).is_err());
+    }
 }

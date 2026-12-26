@@ -78,6 +78,27 @@ def check_models(shell, cfg, history):
                     assert not select.select([sock], [], [], 0)[0]
                 assert b'api_key_env' in run(b'@@models\n')
                 status(1)
+                if multi:
+                    version = '2' * 32
+                    for kind in ('session', 'keyring', 'file'):
+                        configure(key=None, multi=True)
+                        with cfg.open('a') as out:
+                            out.write(f'credential="{kind}:{version}"\n')
+                        assert b'office' in run(b'@@status\n')
+                        assert b'local-id' in run(b'@@models --current\n')
+                        assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
+                        assert not select.select([sock], [], [], 0)[0]
+                    slot = cfg.parent / f'credential-office-{version}'
+                    slot.touch(mode=0o600)
+                    slot.write_text(token)
+                    os.utime(slot, (1, 1))
+                    assert token.encode() not in run(b'@@status\n')
+                    assert b'local-id' in run(b'@@models --current\n')
+                    assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
+                    assert slot.stat().st_atime_ns == 10**9
+                    for cmd in ('@@models', '@@models --refresh'):
+                        assert 'listed' in reply(start(cmd), b'{"data":[{"id":"listed"}]}')
+                    slot.unlink()
                 configure(multi=multi)
                 if term == 'xterm':
                     modes = termios.tcgetattr(run.fd)

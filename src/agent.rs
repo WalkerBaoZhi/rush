@@ -5,7 +5,7 @@ mod chat;
 mod models;
 pub(crate) use models::{current_model, models};
 mod config;
-pub(crate) use config::summary;
+pub(crate) use config::{credentials, summary};
 mod output;
 mod sse;
 
@@ -83,7 +83,15 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
-    let mut config = match config::load() {
+    foreground(task, mode, None)
+}
+
+pub(crate) fn foreground(
+    task: &str,
+    mode: Option<Mode>,
+    delivery: Option<credentials::Delivery>,
+) -> io::Result<u8> {
+    let mut config = match config::load(delivery) {
         Ok(config) => config,
         Err(error) => {
             writeln!(io::stderr(), "rush: 模型不可用，{error}")?;

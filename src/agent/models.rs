@@ -1,6 +1,6 @@
-//! 只读列表发现。联网路径仅在已接管终端的 fork 子进程中运行。
+//! 列表发现与目标校验。联网路径仅在已接管终端的 fork 子进程中运行。
 use super::{
-    chat,
+    Control, approval, chat,
     config::{self, Config},
     output, runtime,
 };
@@ -55,9 +55,19 @@ pub(crate) fn current_model(view: Option<&config::selection::View>) -> io::Resul
         .map_err(|e| format!("配置无效，{e}"))
         .and_then(|(cfg, _)| {
             Ok(format!(
-                "{}提供商 {}\n",
+                "{}提供商 {}（{}{}）\n",
                 current(&cfg)?,
-                cfg.permissions.instance
+                cfg.permissions.instance,
+                if view.is_some() {
+                    "会话临时覆盖"
+                } else {
+                    "持久默认"
+                },
+                if view.is_some_and(|v| v.ask) || cfg.permissions.needs_review() {
+                    "，仅人工审批"
+                } else {
+                    ""
+                }
             ))
         }) {
         Ok(line) => {
@@ -115,7 +125,17 @@ fn read_items<'de, D: Deserializer<'de>>(d: D) -> Result<Items, D::Error> {
     d.deserialize_seq(Entries)
 }
 
-fn render(body: &[u8], cfg: &Config) -> Result<String, String> {
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.len() <= 512 && visible(id) && !id.contains(char::is_whitespace)
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct Listing {
+    pub ids: Vec<String>,
+    pub partial: bool,
+}
+
+fn parse(body: &[u8], cfg: &Config) -> Result<Listing, String> {
     let text = std::str::from_utf8(body).map_err(|_| INVALID)?;
     if !text.trim_start().starts_with('{') {
         return Err(INVALID.into());
@@ -123,31 +143,67 @@ fn render(body: &[u8], cfg: &Config) -> Result<String, String> {
     let page: Page = serde_json::from_str(text).map_err(|_| INVALID)?;
     let mut partial = page.has_more || page.data.partial;
     let mut seen = HashSet::new();
-    let mut result = current(cfg)?;
-    for id in &page.data.ids {
-        let id = id.as_str();
-        if !visible(id) || cfg.api_key.as_ref().is_some_and(|key| id.contains(key)) {
+    let mut ids = Vec::new();
+    for id in page.data.ids {
+        if !valid_id(&id) || cfg.api_key.as_ref().is_some_and(|key| id.contains(key)) {
             partial = true;
-            continue;
-        }
-        if seen.insert(id) && id != cfg.model {
-            result.push_str("  ");
-            result.push_str(id);
-            result.push('\n');
+        } else if seen.insert(id.clone()) {
+            ids.push(id);
         }
     }
-    if seen.is_empty() {
-        result.push_str("可用模型列表为空\n");
-    } else if !seen.contains(cfg.model.as_str()) {
-        result.push_str("当前模型未出现在返回列表中\n");
+    Ok(Listing { ids, partial })
+}
+
+impl Listing {
+    fn render(&self, cfg: &Config) -> Result<String, String> {
+        let mut result = current(cfg)?;
+        for id in &self.ids {
+            if id != &cfg.model {
+                result.push_str(&format!("  {id}\n"));
+            }
+        }
+        if self.ids.is_empty() {
+            result.push_str("可用模型列表为空\n");
+        } else if !self.ids.contains(&cfg.model) {
+            result.push_str("当前模型未出现在返回列表中\n");
+        }
+        if self.partial {
+            result.push_str("列表不完整，存在分页、截断或无效条目\n");
+        }
+        Ok(result)
     }
-    if partial {
-        result.push_str("列表不完整，存在分页、截断或无效条目\n");
+
+    pub(crate) fn receive(mut file: std::fs::File) -> io::Result<Self> {
+        use std::io::{Read, Seek};
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+        let list: Self = serde_json::from_slice(&bytes)?;
+        if bytes.len() > MAX_BYTES
+            || list.ids.len() > MAX_ITEMS
+            || !list.ids.iter().all(|id| valid_id(id))
+        {
+            return Err(io::Error::other(INVALID));
+        }
+        Ok(list)
     }
-    Ok(result)
+}
+
+fn confirm(cfg: &Config, reason: &str) -> bool {
+    let ctl = Control {
+        cancelled: &|| false,
+        now: &Instant::now,
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    };
+    let preview = format!(
+        "{reason}，无法在线校验模型是否存在，仍切换到 {} / {:?}？",
+        cfg.permissions.instance, cfg.model
+    );
+    approval::confirm(&ctl, 0, &preview) == Some(true)
 }
 
 enum Failure {
+    Unsupported(u16),
     Timeout,
     Cancelled,
     Error(String),
@@ -175,7 +231,7 @@ fn network(e: reqwest::Error) -> Failure {
     Failure::Error("模型列表连接或传输失败，请检查端点".into())
 }
 
-async fn fetch(cfg: &Config) -> Result<String, Failure> {
+async fn fetch(cfg: &Config) -> Result<Listing, Failure> {
     let client = chat::client(reqwest::Client::builder(), &LIMITS)
         .map_err(|_| Failure::Error("无法初始化网络客户端".into()))?;
     let url = chat::endpoint_url(cfg, chat::Endpoint::Models)
@@ -193,7 +249,7 @@ async fn fetch(cfg: &Config) -> Result<String, Failure> {
             300..=399 => "拒绝重定向",
             401 | 403 => "认证或权限失败，请检查凭据",
             429 => "请求限流，请稍后重试",
-            404 | 405 | 501 => "提供商不支持模型列表接口",
+            404 | 405 | 501 => return Err(Failure::Unsupported(code)),
             _ => "模型列表请求失败",
         };
         return Err(Failure::Error(format!("HTTP {code}，{reason}")));
@@ -211,12 +267,22 @@ async fn fetch(cfg: &Config) -> Result<String, Failure> {
         }
         body.extend_from_slice(&chunk);
     }
-    render(&body, cfg).map_err(Failure::Error)
+    parse(&body, cfg).map_err(Failure::Error)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Query<'a> {
+    Verify,
+    List {
+        file: &'a std::fs::File,
+        enhanced: bool,
+    },
 }
 
 pub(crate) fn models(
     delivery: Option<config::credentials::Delivery>,
     view: &config::selection::View,
+    query: Query<'_>,
 ) -> io::Result<u8> {
     let cfg = match config::load(delivery, Some(view)) {
         Ok(cfg) => cfg,
@@ -225,6 +291,14 @@ pub(crate) fn models(
             return Ok(1);
         }
     };
+    current(&cfg).map_err(io::Error::other)?;
+    if cfg
+        .api_key
+        .as_ref()
+        .is_some_and(|key| cfg.permissions.instance.contains(key))
+    {
+        return Err(io::Error::other("提供商名称无法安全显示"));
+    }
     let deadline = Instant::now() + LIMITS.total;
     let rt = runtime()?;
     let mut out = output::stdout(&rt, deadline)?;
@@ -237,23 +311,72 @@ pub(crate) fn models(
                 result = fetch(&cfg) => result,
             }
         })
-        .and_then(|text| {
+        .and_then(|page| {
+            let Query::List { file, enhanced } = query else {
+                return Ok(page);
+            };
+            serde_json::to_writer(file, &page)
+                .map_err(|_| Failure::Error("无法传递模型列表".into()))?;
+            if enhanced && !page.ids.is_empty() {
+                return Ok(page);
+            }
+            let text = page.render(&cfg).map_err(Failure::Error)?;
             out.write_all(text.as_bytes())
                 .and_then(|_| out.flush())
                 .map_err(|e| match e.kind() {
                     io::ErrorKind::TimedOut => Failure::Timeout,
                     io::ErrorKind::Interrupted => Failure::Cancelled,
                     _ => Failure::Error("模型列表输出失败".into()),
-                })
+                })?;
+            Ok(page)
         });
     drop(out);
     rt.shutdown_background();
-    let (code, message) = match result {
-        Ok(()) => return Ok(0),
-        Err(Failure::Timeout) => (124, "模型列表请求超时".into()),
-        Err(Failure::Cancelled) => (130, "模型列表查询已取消".into()),
-        Err(Failure::Error(e)) => (1, e),
+    crate::terminal::signals(true)?;
+    let reason = match result {
+        Ok(page) if matches!(query, Query::List { .. }) || page.ids.contains(&cfg.model) => {
+            return Ok(0);
+        }
+        Ok(page) if page.partial => "列表不完整".to_string(),
+        Ok(page) => {
+            let query = cfg.model.to_lowercase();
+            let near = page
+                .ids
+                .iter()
+                .filter(|id| {
+                    id.to_lowercase().contains(&query) || query.contains(&id.to_lowercase())
+                })
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>();
+            let hint = if near.is_empty() {
+                String::new()
+            } else {
+                format!("，近似项 {}", near.join("、"))
+            };
+            return Err(io::Error::other(format!("没有此模型{hint}")));
+        }
+        Err(Failure::Unsupported(code)) => format!("HTTP {code}，提供商不支持模型列表接口"),
+        Err(Failure::Timeout) => {
+            writeln!(output::stderr()?, "rush: 模型列表请求超时")?;
+            return Ok(124);
+        }
+        Err(Failure::Cancelled) => {
+            writeln!(output::stderr()?, "rush: 模型列表查询已取消")?;
+            return Ok(130);
+        }
+        Err(Failure::Error(e)) => {
+            writeln!(output::stderr()?, "rush: {e}")?;
+            return Ok(1);
+        }
     };
-    let _ = writeln!(output::stderr()?, "rush: {message}");
-    Ok(code)
+    if matches!(query, Query::Verify) {
+        if confirm(&cfg, &reason) {
+            return Ok(0);
+        }
+        writeln!(output::stderr()?, "rush: {reason}，未确认，已取消切换")?;
+    } else {
+        writeln!(output::stderr()?, "rush: {reason}")?;
+    }
+    Ok(1)
 }

@@ -110,6 +110,39 @@ pub(in crate::agent) fn local(view: Option<&View>) -> Result<(Config, Source), &
 }
 
 impl View {
+    pub(crate) fn resolve(
+        &self,
+        id: &str,
+        listed: Option<&Self>,
+    ) -> Result<(String, String), &'static str> {
+        let snapshot = Snapshot::load()?;
+        if snapshot.stamp() != self.stamp {
+            return Err(RETRY);
+        }
+        let (cfg, _) = effective(snapshot.draft.clone(), Some(self))?;
+        // 仅用同一配置、同一实例的发现结果消歧，切换仍须重新在线校验。
+        let listed = listed.is_some_and(|previous| {
+            let instance = previous
+                .target
+                .as_ref()
+                .map(|t| t.0.as_str())
+                .or_else(|| snapshot.draft.get("agent")?.get("provider")?.as_str());
+            previous.stamp == self.stamp && instance == Some(cfg.permissions.instance.as_str())
+        });
+        if !listed
+            && id != cfg.model
+            && let Some((name, model)) = id.split_once('/')
+            && snapshot
+                .draft
+                .get("providers")
+                .and_then(|v| v.get(name))
+                .is_some()
+        {
+            return Ok((name.into(), model.into()));
+        }
+        Ok((cfg.permissions.instance.clone(), id.into()))
+    }
+
     pub(crate) fn current() -> Self {
         let stamp = location("XDG_CONFIG_HOME", ".config", "config.toml")
             .and_then(|p| read(&p).ok())
@@ -179,6 +212,7 @@ fn preview_field(value: impl std::fmt::Debug) -> String {
 pub(crate) struct Switch {
     before: Snapshot,
     candidate: View,
+    persistent: bool,
 }
 impl Switch {
     pub(crate) fn new(
@@ -197,9 +231,22 @@ impl Switch {
         };
         candidate.check()?;
         effective(before.draft.clone(), Some(&candidate))?;
-        Ok(Self { before, candidate })
+        Ok(Self {
+            before,
+            candidate,
+            persistent: false,
+        })
     }
-    fn grants(&self) -> Result<Table, &'static str> {
+    pub(crate) fn candidate(&self) -> &View {
+        &self.candidate
+    }
+
+    pub(crate) fn persist(mut self) -> Self {
+        self.persistent = true;
+        self
+    }
+
+    fn grants(&self, remember: bool) -> Result<Table, &'static str> {
         let mut table = self.before.draft.clone();
         let (default, _) = select(&table)?;
         let (cfg, _) = effective(table.clone(), Some(&self.candidate))?;
@@ -221,8 +268,10 @@ impl Switch {
             let (k, v) = record(&default)?;
             records.insert(k, v.into());
         }
-        let (k, v) = record(&cfg)?;
-        records.insert(k, v.into());
+        if remember {
+            let (k, v) = record(&cfg)?;
+            records.insert(k, v.into());
+        }
         table
             .get_mut("permissions")
             .and_then(Value::as_table_mut)
@@ -230,12 +279,40 @@ impl Switch {
             .insert("trust".into(), records.into());
         Ok(table)
     }
+    // 父子进程分别重建预期配置。旧单目标授权只留给原目标。
+    fn draft(&self, remember: bool) -> Result<Table, &'static str> {
+        let mut table = if remember
+            || (self.persistent
+                && self
+                    .before
+                    .draft
+                    .get("permissions")
+                    .and_then(|p| p.get("auto"))
+                    .is_some())
+        {
+            self.grants(remember)?
+        } else {
+            self.before.draft.clone()
+        };
+        if self.persistent {
+            let (name, model) = self.candidate.target.as_ref().ok_or(INVALID)?;
+            let agent = table
+                .get_mut("agent")
+                .and_then(Value::as_table_mut)
+                .ok_or(INVALID)?;
+            agent.insert("provider".into(), name.clone().into());
+            agent.insert("model".into(), model.clone().into());
+        }
+        Ok(table)
+    }
+
     pub(crate) fn review(&self, mut reply: io::PipeWriter) -> Result<(), &'static str> {
         let mut candidate = self.candidate.clone();
         if !candidate.fresh() {
             return Err(RETRY);
         }
         let (cfg, source) = effective(self.before.draft.clone(), Some(&self.candidate))?;
+        let mut remember = false;
         let r = &cfg.permissions.auto;
         if self.candidate.target.is_some() && cfg.permissions.needs_review() {
             let name = &cfg.permissions.instance;
@@ -291,22 +368,23 @@ impl Switch {
                 deadline: Some(Instant::now() + Duration::from_secs(60)),
             };
             match approval::challenge(&ctl, 0, &preview, true) {
-                Some(approval::Answer::Yes) => {
-                    let mut pending = Snapshot::load()?;
-                    if pending.stamp() != candidate.stamp {
-                        return Err(RETRY);
-                    }
-                    pending.draft = self.grants()?;
-                    pending.save()?;
-                    let saved = Snapshot::load()?;
-                    if saved.draft != pending.draft {
-                        return Err(RETRY);
-                    }
-                    candidate.stamp = saved.stamp();
-                }
+                Some(approval::Answer::Yes) => remember = true,
                 Some(approval::Answer::Ask) => candidate.ask = true,
                 _ => return Err("已取消切换"),
             }
+        }
+        if remember || self.persistent {
+            let mut pending = Snapshot::load()?;
+            if pending.stamp() != candidate.stamp {
+                return Err(RETRY);
+            }
+            pending.draft = self.draft(remember)?;
+            pending.save()?;
+            let saved = Snapshot::load()?;
+            if saved.draft != pending.draft {
+                return Err(RETRY);
+            }
+            candidate.stamp = saved.stamp();
         }
         candidate.send(&mut reply).map_err(|_| INVALID)
     }
@@ -320,11 +398,22 @@ impl Switch {
             return Err(RETRY);
         }
         let (cfg, _) = effective(current.draft.clone(), Some(&v))?;
+        if self.persistent {
+            let (original, _) = effective(self.before.draft.clone(), Some(&self.candidate))?;
+            let review = original.permissions.needs_review();
+            if v.stamp == self.candidate.stamp
+                || (v.ask && !review)
+                || current.draft != self.draft(review && !v.ask)?
+            {
+                return Err(RETRY);
+            }
+            return Ok(None);
+        }
         if v.stamp != self.candidate.stamp
             && (v.ask
                 || v.target.is_none()
                 || !cfg.permissions.bound
-                || current.draft != self.grants()?)
+                || current.draft != self.grants(true)?)
         {
             return Err(RETRY);
         }

@@ -1,3 +1,4 @@
+use crate::agent::models::{Listing, Query, valid_id};
 use crate::agent::selection::{RETRY, Switch, View};
 use crate::executor::Streams;
 use crate::jobs::{Job, Jobs};
@@ -18,6 +19,7 @@ pub enum Outcome {
 #[derive(Default)]
 pub struct Session {
     pub status: u8,
+    listing: Option<(View, Listing)>,
     pub jobs: Jobs,
     pub selection: Option<View>,
     pub preview: Option<View>,
@@ -27,7 +29,7 @@ pub struct Session {
 enum Stage<'a> {
     Switch(&'a Switch, io::PipeWriter),
     Command(SimpleCommand),
-    Models,
+    Models(&'a View, Query<'a>),
     Agent(SimpleCommand),
 }
 
@@ -44,11 +46,13 @@ impl Session {
         }
         Ok(())
     }
-    // 内部接口，D7 才开放命令分发。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn switch(&mut self, target: Option<(String, String)>) -> io::Result<()> {
         self.refresh_selection()?;
         let plan = Switch::new(target, self.selection.as_ref()).map_err(io::Error::other)?;
+        self.apply_switch(plan)
+    }
+    fn apply_switch(&mut self, plan: Switch) -> io::Result<()> {
         let (reader, writer) = io::pipe()?;
         self.jobs.cancelled = false;
         self.launch(std::iter::once(Stage::Switch(&plan, writer)), false)?;
@@ -60,13 +64,77 @@ impl Session {
         Ok(())
     }
 
-    pub fn models(&mut self) -> io::Result<u8> {
+    pub fn manage_models(
+        &mut self,
+        id: Option<&str>,
+        temporary: bool,
+        enhanced: bool,
+    ) -> io::Result<u8> {
+        use nix::sys::memfd::{MFdFlags, memfd_create};
         self.jobs.cancelled = false;
-        if let Err(error) = self.launch(std::iter::once(Stage::Models), false) {
-            writeln!(io::stderr(), "rush: 无法启动模型列表查询，{error}")?;
-            return Ok(1);
+        self.status = 1;
+        let view = self.selection.clone().unwrap_or_else(View::current);
+        let ((provider, model), plan) = if let Some(id) = id {
+            let listed = self
+                .listing
+                .as_ref()
+                .filter(|(_, l)| l.ids.iter().any(|m| m == id))
+                .map(|(v, _)| v);
+            let target = view.resolve(id, listed).map_err(io::Error::other)?;
+            if !valid_id(&target.1) {
+                eprintln!("rush: 模型 ID 无效");
+                return Ok(2);
+            }
+            let plan = Switch::new(Some(target.clone()), Some(&view)).map_err(io::Error::other)?;
+            self.launch(
+                std::iter::once(Stage::Models(plan.candidate(), Query::Verify)),
+                false,
+            )?;
+            if self.status != 0 {
+                return Ok(self.status);
+            }
+            (target, plan)
+        } else {
+            // 列表可能大于管道容量。匿名文件只传过滤后的 ID，父进程在子进程退出后限长读取。
+            let file = std::fs::File::from(memfd_create("rush-models", MFdFlags::MFD_CLOEXEC)?);
+            self.launch(
+                std::iter::once(Stage::Models(
+                    &view,
+                    Query::List {
+                        file: &file,
+                        enhanced,
+                    },
+                )),
+                false,
+            )?;
+            if self.status != 0 {
+                return Ok(self.status);
+            }
+            if !view.fresh() {
+                return Err(io::Error::other(RETRY));
+            }
+            let page = Listing::receive(file)?;
+            let (_, page) = self.listing.insert((view.clone(), page));
+            if !enhanced || page.ids.is_empty() {
+                return Ok(0);
+            }
+            let cfg = crate::agent::summary(Some(&view)).ok_or_else(|| io::Error::other(RETRY))?;
+            let Some(model) = crate::editor::menu::model(&cfg.model, page, &mut self.jobs)? else {
+                return Ok(if self.jobs.cancelled { 130 } else { 0 });
+            };
+            let target = (cfg.instance.ok_or_else(|| io::Error::other(RETRY))?, model);
+            let plan = Switch::new(Some(target.clone()), Some(&view)).map_err(io::Error::other)?;
+            (target, plan)
+        };
+        let plan = if temporary { plan } else { plan.persist() };
+        if let Err(e) = self.apply_switch(plan) {
+            if self.status == 130 {
+                return Ok(130);
+            }
+            return Err(e);
         }
-        Ok(self.status)
+        println!("已切换到 {provider} / {model}");
+        Ok(0)
     }
 
     // 以独立前台作业运行同一二进制，沿用终端交接和信号处理。任务不经 Shell 解析。
@@ -152,15 +220,20 @@ impl Session {
         let (mut ready, preparing) = io::pipe()?;
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
-            let models = matches!(stage, Stage::Models);
+            let mut query = None;
             let mut review = None;
             let mut channel = None;
             let mut delivery = None;
-            if matches!(stage, Stage::Agent(_) | Stage::Models) {
+            if matches!(stage, Stage::Agent(_) | Stage::Models(..)) {
                 self.refresh_selection()?;
-                let view = if models { None } else { self.preview.take() }
-                    .or_else(|| self.selection.clone())
-                    .unwrap_or_else(View::current);
+                let view = if let Stage::Models(v, list) = &stage {
+                    query = Some(*list);
+                    Some((*v).clone())
+                } else {
+                    self.preview.take()
+                }
+                .or_else(|| self.selection.clone())
+                .unwrap_or_else(View::current);
                 if !view.fresh() {
                     return Err(io::Error::other(RETRY));
                 }
@@ -169,7 +242,7 @@ impl Session {
             }
             let cmd = match stage {
                 Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
-                Stage::Models => SimpleCommand::default(),
+                Stage::Models(..) => SimpleCommand::default(),
                 Stage::Switch(plan, pipe) => {
                     review = Some((plan, pipe));
                     SimpleCommand::default()
@@ -194,7 +267,7 @@ impl Session {
             };
             if review.is_some() {
                 job.name = "模型授权复核".into();
-            } else if models {
+            } else if query.is_some() {
                 job.name = "@@models".into();
             } else if builtin && count == 1 && !background {
                 let (code, exit) = self.run_stage(streams, cmd.redirects, &argv, true);
@@ -238,8 +311,8 @@ impl Session {
                         }
                         if let Some(pipe) = channel {
                             let view = View::receive(pipe)?;
-                            if models {
-                                return crate::agent::models(delivery, &view);
+                            if let Some(query) = query {
+                                return crate::agent::models(delivery, &view, query);
                             }
                             let args = argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
                             return crate::run(args, |task, mode| {

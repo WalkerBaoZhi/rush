@@ -8,7 +8,10 @@ use unicode_width::UnicodeWidthChar;
 const COMMANDS: &[(&str, &str)] = &[
     ("@@help", "本地帮助"),
     ("@@status", "查看本地配置摘要"),
-    ("@@models", "联网查看模型列表"),
+    (
+        "@@models",
+        "联网选择，ID 持久切换，--session ID 临时切换，--reset 恢复默认",
+    ),
     ("@@models --current", "本地查看当前模型"),
     ("@@models --refresh", "联网刷新模型列表"),
 ];
@@ -26,6 +29,43 @@ pub(super) fn management(
             Choice::Interrupt => Input::Cancel,
         },
     )
+}
+
+pub(crate) fn model(
+    current: &str,
+    page: &crate::agent::models::Listing,
+    jobs: &mut Jobs,
+) -> io::Result<Option<String>> {
+    let mut items = vec![(current, "当前模型")];
+    items.extend(
+        page.ids
+            .iter()
+            .filter(|m| *m != current)
+            .map(|m| (m.as_str(), "")),
+    );
+    let title = if page.partial {
+        "列表不完整 · 选择持久模型"
+    } else {
+        "选择持久模型"
+    };
+    let mut editing = super::Editing::begin()?;
+    let choice = select(
+        &mut std::fs::File::open("/dev/tty")?,
+        &mut io::stderr().lock(),
+        title,
+        &items,
+        false,
+        jobs,
+    )?;
+    editing.finish()?;
+    match choice {
+        Choice::Item(i) if i != 0 => Ok(items.get(i).map(|(m, _)| m.to_string())),
+        Choice::Interrupt => {
+            jobs.cancelled = true;
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(crate) enum Choice {

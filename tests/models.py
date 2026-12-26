@@ -1,8 +1,10 @@
-"""D5 in the isolated editor PTY fixture."""
+"""D5 and D7 in the isolated editor PTY fixture."""
 import json
 import os
 from pathlib import Path
+import re
 import select
+import tomllib
 import socket
 import ssl
 import subprocess
@@ -45,11 +47,17 @@ def check_models(shell, cfg, history):
             assert len(list(Path(f'/proc/{run.pid}/task').iterdir())) == 1
             return conn
 
-        def reply(conn, body, code=200):
+        def send(conn, body, code=200):
             with conn:
                 conn.sendall(f'HTTP/1.1 {code} Test\r\nLocation: /other\r\n'
                              f'Content-Length: {len(body)}\r\n\r\n'.encode()+body)
-            data = run().decode()
+
+        def reply(conn, body, code=200, keys=None):
+            send(conn, body, code)
+            if keys is not None:
+                data = (run(prompt=b'Esc')+run(keys)).decode()
+            else:
+                data = run().decode()
             assert all(x not in data.lower() for x in (token, 'authorization', 'private'))
             return data
 
@@ -97,7 +105,7 @@ def check_models(shell, cfg, history):
                     assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
                     assert slot.stat().st_atime_ns == 10**9
                     for cmd in ('@@models', '@@models --refresh'):
-                        assert 'listed' in reply(start(cmd), b'{"data":[{"id":"listed"}]}')
+                        assert 'listed' in reply(start(cmd), b'{"data":[{"id":"listed"}]}', keys=b'\x1b')
                     slot.unlink()
                 configure(multi=multi)
                 if term == 'xterm':
@@ -134,8 +142,40 @@ def check_models(shell, cfg, history):
                     assert all(x in help_text for x in
                                (b'@@models --refresh', b'@@models --current', b'@@model '))
                 run(b'@@status\n')
-                for arg in ('other-id', '--session x', '--reset', '--unknown', '>marker',
-                            '--current extra', '--refresh $D5_KEY'):
+                if term == 'xterm':
+                    for key, code in [(b'\x1b', 0), (b'\x04', 0), (b'\x03', 130), (b'\n', 0),
+                                      (b'neW\n', 0)]:
+                        old = cfg.stat().st_ino
+                        reply(start('@@model --refresh'), b'{"data":[{"id":"new"}]}', keys=key)
+                        status(code)
+                        assert termios.tcgetattr(run.fd) == modes
+                        assert (old == cfg.stat().st_ino) == (key != b'neW\n')
+                    assert b'new' in run(b'@@status\n')
+                    configure(multi=multi)
+                run(b'@@model --reset\n')
+                status(0)
+                original = cfg.read_bytes()
+                for args in ('--session vendor/model', 'vendor/model'):
+                    previous_history = history.read_bytes()
+                    assert 'vendor/model' in reply(start('@@models '+args), b'{"data":[{"id":"vendor/model"}]}')
+                    assert previous_history == history.read_bytes()
+                    status(0)
+                    info = run(b'@@models --current\n')
+                    assert b'vendor/model' in info
+                    if args.startswith('--'):
+                        assert '会话临时覆盖'.encode() in info and original == cfg.read_bytes()
+                    else:
+                        assert '持久默认'.encode() in info
+                        assert tomllib.loads(cfg.read_text())['agent']['model'] == 'vendor/model'
+                        if not multi:
+                            assert any(p.read_bytes() == original for p in cfg.parent.glob('config.toml.v1.*.bak'))
+                    assert b'vendor/model' in run(b'@@status\n')
+                    if term == 'xterm':
+                        assert b'AUTO MODE - vendor/model' in run(b'@\x7f\n')
+                configure(multi=multi)
+                for arg in ('extra id', '--session', '--reset x', '--unknown', '>marker',
+                            '--current extra', '--refresh $D5_KEY', '--session --current',
+                            '--current --session model', '--reset --session', 'bad\u202e', '--session  '):
                     before = history.read_bytes()
                     data = run(f'@@models {arg}\n'.encode()).split(b'rush: ')[-1]
                     assert '--current'.encode() in data and arg.encode() not in data
@@ -172,7 +212,8 @@ def check_models(shell, cfg, history):
                            'bad\r\n', 'bad\u202e', 'bad\u200b', 'Authorization: Bearer']
                     body = json.dumps(dict(data=[dict(id=i) for i in ids], has_more=True)).encode()
                     url = '/v1/models' if path != '/' else '/models'
-                    data = reply(start(cmd, url), body).split('当前模型：', 1)[1]
+                    data = reply(start(cmd, url), body, keys=b'\x04' if term == 'xterm' else None)
+                    data = data[data.index("列表不完整 · "):] if term == "xterm" else data.split("当前模型：", 1)[1]
                     assert data.index('local-id') < data.index('second')
                     assert data.count('second') == data.count('local-id') == 1
                     assert 'bad' not in data and '不完整' in data
@@ -194,6 +235,101 @@ def check_models(shell, cfg, history):
 
         with shell('dumb') as run:
             run()
+            configure(multi=True)
+            # Same name as a declared provider, but the current catalog contains the full ID.
+            slash = b'{"data":[{"id":"other/model"}]}'
+            reply(start(), slash)
+            reply(start('@@model --session other/model'), slash)
+            status(0)
+            info = run(b'@@model --current\n')
+            assert b'office' in info and b'other/model' in info
+            for _ in range(2):
+                run(b'@@models --reset\n')
+                status(0)
+            assert b'local-id' in run(b'@@model --current\n')
+            assert not select.select([sock], [], [], 0)[0]
+
+            def answer(choice, reason):
+                data = b''
+                while not (match := re.search(rb'yes 0 [a-f0-9]{8}', data)):
+                    assert select.select([run.fd], [], [], 2)[0], data
+                    data += os.read(run.fd, 4096)
+                assert reason.encode() in data and token.encode() not in data
+                keys = match.group().replace(b'yes', choice) if choice != b'cancel' else choice
+                return run(keys+b'\n')
+
+            found = b'{"data":[{"id":"next"}]}'
+            original = cfg.read_bytes()
+            miss = reply(start('@@models NEXT'), found)
+            assert '没有此模型' in miss and 'next' in miss
+            status(1)
+            for code in (401, 403, 429, 302):
+                assert str(code) in reply(start('@@models next'), b'private', code)
+                status(1)
+            for code in (200, 404, 405, 501):
+                send(start('@@models next'), b'{"data":[],"has_more":true}', code)
+                answer(b'cancel', '列表不完整' if code == 200 else '不支持')
+                status(1)
+            assert original == cfg.read_bytes()
+            truncated = json.dumps(dict(data=[dict(id=str(i)) for i in range(1025)])).encode()
+            send(start('@@models --session 1024'), truncated)
+            answer(b'yes', '不完整')
+            status(0)
+            assert b'1024' in run(b'@@models --current\n')
+            run(b'@@models --reset\n')
+            send(start('@@models --session next'), b'{}', 404)
+            answer(b'yes', '无法在线校验')
+            status(0)
+            assert b'next' in run(b'@@models --current\n')
+            run(b'@@models --reset\n')
+            conn = start('@@models next')
+            cfg.write_bytes(original+b'# race\n')
+            assert '重试' in reply(conn, found)
+            status(1)
+            assert cfg.read_bytes() == original+b'# race\n'
+
+            rules = f"""[permissions]
+mode="auto"
+[permissions.auto]
+workspace="{Path.cwd()}"
+endpoint="http://{host}"
+model="local-id"
+allow=["replace_text"]
+[permissions.auto.reviewer]
+model="judge"
+endpoint="http://{host}"
+policy="check"
+actions=["run_command"]
+"""
+            for temporary in (False, True):
+                for choice in (b'cancel', b'ask', b'yes'):
+                    configure(multi=True)
+                    text = cfg.read_text().replace('http://127.0.0.1"', f'http://{host}/target"')
+                    text = text.replace('MISSING', 'D5_KEY')+rules
+                    cfg.write_text(text)
+                    assert '独立审查器'.encode() in run(b'@@model judge\n')
+                    status(1)
+                    assert not select.select([sock], [], [], 0)[0]
+                    cmd = '@@models '+('--session ' if temporary else '')+'other/next'
+                    send(start(cmd, '/target/models'), found)
+                    answer(choice, '信任并记住')
+                    status(int(choice == b'cancel'))
+                    info = run(b'@@models --current\n')
+                    saved = tomllib.loads(cfg.read_text())
+                    if choice == b'cancel':
+                        assert cfg.read_text() == text and b'local-id' in info
+                        continue
+                    assert b'other' in info and b'next' in info
+                    assert ('仅人工审批'.encode() in info) == (choice == b'ask')
+                    if temporary:
+                        assert saved['agent'] == dict(provider='office', model='local-id')
+                        if choice == b'ask':
+                            assert cfg.read_text() == text
+                        run(b'@@models --reset\n')
+                    else:
+                        assert saved['agent'] == dict(provider='other', model='next')
+                    if choice == b'yes' or not temporary:
+                        assert len(saved['permissions']['trust']) == (2 if choice == b'yes' else 1)
             configure(key=None)
             data = reply(start(authenticated=False), b'{"data":[{"id":"one"}],"has_more":true}')
             assert '不完整' in data and '当前模型未出现' in data
@@ -222,10 +358,12 @@ def check_models(shell, cfg, history):
             data = reply(start(), body)
             assert '不完整' in data and '  1023\r\n' in data and '  1024\r\n' not in data
             status(0)
-            with start() as conn:
+            before = cfg.read_bytes()
+            with start('@@models --session next') as conn:
                 assert '超时'.encode() in run(timeout=8)
                 assert conn.recv(1) == b''
             status(124)
+            assert before == cfg.read_bytes() and b'local-id' in run(b'@@model --current\n')
             with start() as conn:
                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n')
                 for _ in range(9):

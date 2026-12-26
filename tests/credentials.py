@@ -26,9 +26,10 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as server:
     proc = subprocess.Popen([sys.argv[1], '--ignored', '--nocapture', '--test-threads=1',
                              'credential_tests::session_driver'], cwd=root,
                             env=dict(XDG_CONFIG_HOME=tmp, D4_ENV='preserved'),
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
     try:
-        for method in [b'POST', b'GET']:
+        for i, method in enumerate([b'GET', b'GET', b'POST', b'GET']):
             with server.accept()[0] as conn:
                 conn.settimeout(3)
                 with conn.makefile('rb') as stream:
@@ -61,6 +62,10 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as server:
                 else:
                     mime = b'application/json'
                     body = b'{"data":[{"id":"listed"}]}'
+                    if i == 0:
+                        body = b'{"data":[],"has_more":true}'
+                    elif i == 1:
+                        body = b'{"data":[{"id":"session-model"}]}'
                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: ' + mime +
                              b'\r\nConnection: close\r\n\r\n' + body)
         out, err = proc.communicate(timeout=5)

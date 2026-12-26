@@ -22,15 +22,20 @@ pub(super) struct Config {
     pub(super) api_key: Option<String>,
 }
 
-pub(super) fn load() -> Result<Config, String> {
+pub(super) fn load(delivery: Option<Delivery>) -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
         .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
-    load_at(&path, |name| env::var(name).ok())
+    load_at(&path, |name| env::var(name).ok(), delivery)
 }
 
-fn load_at(path: &Path, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, String> {
+fn load_at(
+    path: &Path,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    delivery: Option<Delivery>,
+) -> Result<Config, String> {
     let (text, meta) = read(path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
-    let mut cfg = parse(&text, lookup).map_err(|error| format!("{path:?} 中{error}"))?;
+    let mut cfg = authenticate(&text, path, lookup, delivery)
+        .map_err(|error| format!("{path:?} 中{error}"))?;
     if cfg.permissions.mode == super::Mode::Full {
         let snapshot = format!(
             "{}:{}:{}:{}:{}",
@@ -120,30 +125,50 @@ fn read_at(dir: &File) -> io::Result<(String, std::fs::Metadata)> {
         .map_err(|_| io::Error::other("请使用 UTF-8 编码"))
 }
 
-pub(super) fn discovery(online: bool) -> Result<Config, String> {
+pub(super) fn discovery(online: bool, delivery: Option<Delivery>) -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml").ok_or("配置目录不可用")?;
     let (text, _) =
         read(&path).map_err(|e| format!("配置读取失败，请检查文件是否存在和权限，{e}"))?;
     if online {
-        parse(&text, |name| env::var(name).ok())
+        authenticate(&text, &path, |name| env::var(name).ok(), delivery)
     } else {
         fields(&text).map(|(cfg, _)| cfg)
     }
     .map_err(|reason| format!("配置无效，{reason}"))
 }
 
+#[allow(dead_code)]
+pub(crate) mod credentials;
+use credentials::{Delivery, Source};
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        if let Some(value) = &mut self.api_key {
+            credentials::wipe(value);
+        }
+    }
+}
+
+#[cfg(test)]
 fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, &'static str> {
-    let (mut config, name) = fields(text)?;
-    if let Some(name) = name {
-        let key = lookup(&name)
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
-                .ok_or("api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符")?;
-        config.api_key = Some(key);
+    authenticate(text, Path::new("/unused"), lookup, None)
+}
+
+fn authenticate(
+    text: &str,
+    path: &Path,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    delivery: Option<Delivery>,
+) -> Result<Config, &'static str> {
+    let (mut config, source) = fields(text)?;
+    if let Some(value) = source.resolve(path, &config.base_url, lookup, delivery)? {
+        config.api_key.replace(value);
     }
     Ok(config)
 }
 
 pub(crate) struct Summary {
+    pub auth: &'static str,
     pub instance: Option<String>,
     pub model: String,
     pub endpoint: &'static str,
@@ -155,7 +180,7 @@ pub(crate) fn summary() -> Option<Summary> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
     let (text, _) = read(&path).ok()?;
     let table = document(&text).ok()?;
-    let (cfg, _) = select(&table).ok()?;
+    let (cfg, source) = select(&table).ok()?;
     // escape_debug 也识别 Unicode 格式控制符，保留普通引号与反斜杠。
     let model = cfg
         .model
@@ -169,6 +194,7 @@ pub(crate) fn summary() -> Option<Summary> {
         })
         .collect();
     Some(Summary {
+        auth: source.label(),
         instance: table
             .get("agent")
             .and_then(|a| a.get("provider"))
@@ -189,11 +215,11 @@ fn document(text: &str) -> Result<toml::Table, &'static str> {
         .map_err(|_| "TOML 格式无效，请检查引号和重复字段")
 }
 
-fn fields(text: &str) -> Result<(Config, Option<String>), &'static str> {
+fn fields(text: &str) -> Result<(Config, Source), &'static str> {
     select(&document(text)?)
 }
 
-fn select(table: &toml::Table) -> Result<(Config, Option<String>), &'static str> {
+fn select(table: &toml::Table) -> Result<(Config, Source), &'static str> {
     let Some(version) = table.get("version") else {
         return legacy(table);
     };
@@ -215,7 +241,7 @@ fn select(table: &toml::Table) -> Result<(Config, Option<String>), &'static str>
         (
             "credentials",
             "store",
-            &["auto", "env", "keyring", "file"][..],
+            &["auto", "env", "keyring", "file", "session"][..],
         ),
         ("ui", "language", &["auto", "zh-CN", "en"][..]),
     ] {
@@ -252,7 +278,10 @@ fn select(table: &toml::Table) -> Result<(Config, Option<String>), &'static str>
             return Err("提供商实例名无效");
         }
         let provider = value.as_table().ok_or("提供商实例须为表")?;
-        allowed(provider, &["protocol", "base_url", "api_key_env"])?;
+        allowed(
+            provider,
+            &["protocol", "base_url", "api_key_env", "credential"],
+        )?;
         if provider.get("protocol").and_then(toml::Value::as_str) != Some("openai-chat") {
             return Err("仅支持 openai-chat 协议");
         }
@@ -260,10 +289,11 @@ fn select(table: &toml::Table) -> Result<(Config, Option<String>), &'static str>
             selected_table = Some(provider);
         } else {
             let (_, local) = address(provider)?;
-            credential_name(provider, local)?;
+            Source::parse(provider, name, local)?;
         }
     }
     resolve(
+        selected,
         selected_table.ok_or("默认提供商实例不存在")?,
         agent.get("model").and_then(toml::Value::as_str),
         table.get("permissions"),
@@ -277,7 +307,7 @@ fn allowed(table: &toml::Table, keys: &[&str]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn legacy(table: &toml::Table) -> Result<(Config, Option<String>), &'static str> {
+fn legacy(table: &toml::Table) -> Result<(Config, Source), &'static str> {
     if table.keys().any(|k| {
         !matches!(
             k.as_str(),
@@ -290,14 +320,15 @@ fn legacy(table: &toml::Table) -> Result<(Config, Option<String>), &'static str>
     if field("provider") != Some("openai-chat") {
         return Err("请设置 provider = \"openai-chat\"");
     }
-    resolve(table, field("model"), table.get("permissions"))
+    resolve("default", table, field("model"), table.get("permissions"))
 }
 
 fn resolve(
+    instance: &str,
     table: &toml::Table,
     model: Option<&str>,
     rules: Option<&toml::Value>,
-) -> Result<(Config, Option<String>), &'static str> {
+) -> Result<(Config, Source), &'static str> {
     let model = model
         .filter(|v| !v.trim().is_empty() && !v.contains(char::is_control))
         .ok_or("model 必须是非空白且不含控制字符的字符串")?;
@@ -310,7 +341,7 @@ fn resolve(
             .ok_or("缺少端点")?,
         model,
     )?;
-    let key_name = credential_name(table, local)?.map(str::to_owned);
+    let key_name = Source::parse(table, instance, local)?;
     Ok((
         Config {
             permissions,
@@ -328,14 +359,6 @@ fn address(table: &toml::Table) -> Result<(Uri, bool), &'static str> {
         .and_then(toml::Value::as_str)
         .and_then(endpoint)
         .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")
-}
-
-fn credential_name(table: &toml::Table, local: bool) -> Result<Option<&str>, &'static str> {
-    match table.get("api_key_env") {
-        None if local => Ok(None),
-        Some(toml::Value::String(name)) if valid_name(name) => Ok(Some(name)),
-        _ => Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
-    }
 }
 
 pub(super) fn valid_name(name: &str) -> bool {

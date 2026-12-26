@@ -10,6 +10,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
+pub(crate) mod managed;
+pub(super) use managed::read_value;
+
 pub(crate) struct Snapshot {
     path: PathBuf,
     original: String,
@@ -68,15 +71,25 @@ impl Snapshot {
         &self,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<(), &'static str> {
-        let data = encode(&self.draft)?;
         let dir = lock(&self.path)?;
-        self.verify(&dir)?;
-        let mut temp = Temporary::create(&dir).map_err(|_| FAILED)?;
+        self.commit(&dir, write, &mut false)
+    }
+
+    fn commit(
+        &self,
+        dir: &File,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        published: &mut bool,
+    ) -> Result<(), &'static str> {
+        let data = encode(&self.draft)?;
+
+        self.verify(dir)?;
+        let mut temp = Temporary::create(dir).map_err(|_| FAILED)?;
         write(&mut temp.file, data.as_bytes())
             .and_then(|_| temp.file.sync_all())
             .map_err(|_| FAILED)?;
         if self.legacy {
-            let mut backup = Temporary::create(&dir).map_err(|_| FAILED)?;
+            let mut backup = Temporary::create(dir).map_err(|_| FAILED)?;
             backup
                 .file
                 .write_all(self.original.as_bytes())
@@ -86,9 +99,9 @@ impl Snapshot {
             backup.verify()?;
             let name = format!("config.toml.v1{}.bak", backup.name);
             linkat(
-                &dir,
+                dir,
                 backup.name.as_str(),
-                &dir,
+                dir,
                 name.as_str(),
                 AtFlags::empty(),
             )
@@ -97,9 +110,10 @@ impl Snapshot {
             dir.sync_all().map_err(|_| FAILED)?;
         }
         temp.verify()?;
-        self.verify(&dir)?;
-        renameat(&dir, temp.name.as_str(), &dir, "config.toml").map_err(|_| FAILED)?;
+        self.verify(dir)?;
+        renameat(dir, temp.name.as_str(), dir, "config.toml").map_err(|_| FAILED)?;
         temp.published = true;
+        *published = true;
         // rename 是提交点，此后的故障不能报告为原文件仍在。
         dir.sync_all()
             .map_err(|_| "配置已替换，目录同步失败，持久性未知")
@@ -131,7 +145,21 @@ impl Snapshot {
     }
 }
 
-fn lock(path: &Path) -> Result<File, &'static str> {
+struct DirectoryLock(File);
+impl std::ops::Deref for DirectoryLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // fork 后直到 exec，子进程可短暂持有同一打开文件描述。显式解锁避免延长事务。
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> Result<DirectoryLock, &'static str> {
     let handle = directory(path).map_err(|_| "配置目录不安全或不可用")?;
     let dir = openat(
         &handle,
@@ -142,7 +170,7 @@ fn lock(path: &Path) -> Result<File, &'static str> {
     .map(File::from)
     .map_err(|_| FAILED)?;
     dir.try_lock().map_err(|_| "配置目录锁冲突或不可用")?;
-    Ok(dir)
+    Ok(DirectoryLock(dir))
 }
 
 struct Temporary<'a> {
@@ -288,14 +316,14 @@ actions=["run_command"]
 policy='''"check \"quotes\"\nline two"'''
 "#;
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "rush-d3-{}-{:?}",
                 std::process::id(),
@@ -306,13 +334,13 @@ policy='''"check \"quotes\"\nline two"'''
             fs::write(fixture.path(), OLD).unwrap();
             fixture
         }
-        fn path(&self) -> PathBuf {
+        pub(super) fn path(&self) -> PathBuf {
             self.0.join("config.toml")
         }
-        fn snapshot(&self) -> Snapshot {
+        pub(super) fn snapshot(&self) -> Snapshot {
             Snapshot::open(self.path()).unwrap()
         }
-        fn clean(&self) {
+        pub(super) fn clean(&self) {
             assert!(fs::read_dir(&self.0).unwrap().all(|item| {
                 !item
                     .unwrap()
@@ -327,10 +355,11 @@ policy='''"check \"quotes\"\nline two"'''
     fn migrate_and_update() {
         let f = Fixture::new();
         let marker = || {
-            super::super::load_at(&f.path(), |_| Some("fixture".into()))
+            super::super::load_at(&f.path(), |_| Some("fixture".into()), None)
                 .unwrap()
                 .permissions
                 .consent
+                .clone()
                 .unwrap()
         };
         let old = marker();
@@ -354,7 +383,7 @@ policy='''"check \"quotes\"\nline two"'''
         assert!(
             cfg.model == "测试"
                 && cfg.base_url == "http://127.0.0.1/v1"
-                && key.as_deref() == Some("FIXTURE")
+                && matches!(key,super::super::Source::Env(name) if name=="FIXTURE")
         );
         assert_eq!(snapshot.save(), Err(CONFLICT));
         updated.draft.insert(
@@ -375,7 +404,10 @@ policy='''"check \"quotes\"\nline two"'''
         let snap = f.snapshot();
         let guard = lock(&f.path()).unwrap();
         assert!(snap.save().is_err());
+        let inherited = guard.try_clone().unwrap();
         drop(guard);
+        assert!(lock(&f.path()).is_ok());
+        drop(inherited);
         let external = format!("{OLD}# newer");
         fs::write(f.path(), &external).unwrap();
         assert_eq!(snap.save(), Err(CONFLICT));
@@ -432,3 +464,6 @@ policy='''"check \"quotes\"\nline two"'''
         f.clean();
     }
 }
+
+#[cfg(test)]
+mod credential_tests;

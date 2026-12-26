@@ -51,7 +51,7 @@ fn current(cfg: &Config) -> Result<String, String> {
 }
 
 pub(crate) fn current_model() -> io::Result<u8> {
-    match config::discovery(false).and_then(|cfg| current(&cfg)) {
+    match config::discovery(false, None).and_then(|cfg| current(&cfg)) {
         Ok(line) => {
             write!(io::stdout(), "{line}")?;
             Ok(0)
@@ -206,8 +206,8 @@ async fn fetch(cfg: &Config) -> Result<String, Failure> {
     render(&body, cfg).map_err(Failure::Error)
 }
 
-pub(crate) fn models() -> io::Result<u8> {
-    let cfg = match config::discovery(true) {
+pub(crate) fn models(delivery: Option<config::credentials::Delivery>) -> io::Result<u8> {
+    let cfg = match config::discovery(true, delivery) {
         Ok(cfg) => cfg,
         Err(e) => {
             writeln!(output::stderr()?, "rush: {e}")?;

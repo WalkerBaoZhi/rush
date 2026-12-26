@@ -180,21 +180,75 @@ impl Provider for Chat<'_> {
         &mut self,
         task: &str,
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>> {
-        let mut response = self.send(
+        let response = self.send(
             serde_json::json!({
                 "model":self.config.model,"stream":true,
                 "messages":[{"role":"user","content":task}]
             }),
             None,
         )?;
+        Ok(Box::new(self.events(response)))
+    }
+}
+
+impl Chat<'_> {
+    pub(super) fn events(
+        &mut self,
+        mut response: reqwest::Response,
+    ) -> impl Iterator<Item = io::Result<Event>> + '_ {
         let mut decoder = Decoder::default();
         let mut bytes = None;
-        Ok(Box::new(std::iter::from_fn(move || {
+        // SSE 事件可在凭据的任意位置分段。只暂存与凭据前缀匹配的尾部。
+        let mut pending = String::new();
+        enum State {
+            Reading,
+            PendingDone,
+            Finished,
+        }
+        let mut state = State::Reading;
+        std::iter::from_fn(move || {
             loop {
+                match state {
+                    State::Finished => return None,
+                    State::PendingDone => {
+                        state = State::Finished;
+                        return Some(Ok(Event::Done));
+                    }
+                    State::Reading => {}
+                }
                 if let Some(chunk) = &mut bytes {
                     for byte in chunk {
                         match decoder.push(byte) {
                             Ok(None) => {}
+                            Ok(Some(Event::Text(text))) if self.config.api_key.is_some() => {
+                                pending.push_str(&text);
+                                if self.contains_key(&pending) {
+                                    return Some(Err(io::ErrorKind::InvalidData.into()));
+                                }
+                                let key = self
+                                    .config
+                                    .api_key
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .as_bytes();
+                                let keep = (1..=key.len().min(pending.len()))
+                                    .rev()
+                                    .find(|&n| pending.as_bytes().ends_with(&key[..n]))
+                                    .unwrap_or(0);
+                                let tail = pending.split_off(pending.len() - keep);
+                                let output = std::mem::replace(&mut pending, tail);
+                                if !output.is_empty() {
+                                    return Some(Ok(Event::Text(output)));
+                                }
+                            }
+                            Ok(Some(Event::Done)) => {
+                                if pending.is_empty() {
+                                    state = State::Finished;
+                                    return Some(Ok(Event::Done));
+                                }
+                                state = State::PendingDone;
+                                return Some(Ok(Event::Text(std::mem::take(&mut pending))));
+                            }
                             other => return other.transpose(),
                         }
                     }
@@ -205,6 +259,6 @@ impl Provider for Chat<'_> {
                     Err(e) => return Some(Err(e)),
                 }
             }
-        })))
+        })
     }
 }

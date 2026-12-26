@@ -247,6 +247,25 @@ fn loopback(url: &str) -> config::Config {
 }
 
 #[test]
+fn buffered_credential_prefix_precedes_one_done_then_terminates() {
+    let runtime = runtime().unwrap();
+    let mut config = loopback("http://127.0.0.1");
+    let key = String::from("fixture-key");
+    config.api_key = Some(key);
+    let mut chat =
+        chat::Chat::new(&runtime, config, reqwest::Client::builder(), &chat::LIMITS).unwrap();
+    let body = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"content":"fix"},"finish_reason":"stop"}]}"#,
+        "\n\ndata: [DONE]\n\n",
+    );
+    let mut events = chat.events(http::Response::new(body).into());
+    assert!(matches!(events.next(), Some(Ok(Event::Text(text))) if text == "fix"));
+    assert!(matches!(events.next(), Some(Ok(Event::Done))));
+    assert!(events.next().is_none());
+    assert!(events.next().is_none());
+}
+
+#[test]
 fn tls_requires_a_trusted_certificate() {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};

@@ -19,9 +19,13 @@ def check_models(shell, cfg, history):
         sock.settimeout(2)
         host = '127.0.0.1:%d' % sock.getsockname()[1]
 
-        def configure(path='', scheme='http', key='D5_KEY'):
-            cfg.write_text(f'provider="openai-chat"\nmodel="local-id"\n'
-                           f'base_url="{scheme}://{host}{path}"\napi_key_env="{key}"\n')
+        def configure(path='', scheme='http', key='D5_KEY', multi=False):
+            header = ('version=2\n[agent]\nprovider="office"\nmodel="local-id"\n'
+                      '[providers.other]\nprotocol="openai-chat"\nbase_url="http://127.0.0.1"\n'
+                      'api_key_env="MISSING"\n[providers.office]\nprotocol="openai-chat"\n'
+                      if multi else 'provider="openai-chat"\nmodel="local-id"\n')
+            reference = f'api_key_env="{key}"\n' if key else ''
+            cfg.write_text(header + f'base_url="{scheme}://{host}{path}"\n' + reference)
 
         def status(code):
             assert f'result:{code}\r\n'.encode() in run(b'probe $?\n')
@@ -49,17 +53,32 @@ def check_models(shell, cfg, history):
             assert all(x not in data.lower() for x in (token, 'authorization', 'private'))
             return data
 
-        for term in ('dumb', 'xterm'):
-            configure(key='MISSING')
+        for term, multi in [('dumb', False), ('xterm', False), ('xterm', True)]:
+            configure(key='MISSING', multi=multi)
             with shell(term) as run:
                 run()
+                if multi:
+                    before = cfg.stat(), cfg.read_bytes()
+                    info = run(b'@@status\n')
+                    assert all(item in info for item in (b'office', b'local-id', b'HTTP (loopback)', b'Ask'))
+                    assert host.encode() not in info and b'MISSING' not in info
+                    assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
                 for alias in ('@@models', '@@model'):
                     data = run((alias+' --current\n').encode())
                     assert b'local-id' in data, data
                     status(0)
+                if multi:
+                    for args, stdin in [(['/bin/echo', 'ok'], b''), (['-c', '/bin/echo ok'], b''),
+                                        ([], b'/bin/echo ok\n')]:
+                        proc = subprocess.run([sys.argv[1], *args], input=stdin, capture_output=True,
+                                              env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent)),
+                                              timeout=3)
+                        assert (proc.returncode, proc.stdout, proc.stderr) == (0, b'ok\n', b'')
+                    assert before[0].st_ctime_ns == cfg.stat().st_ctime_ns and before[1] == cfg.read_bytes()
+                    assert not select.select([sock], [], [], 0)[0]
                 assert b'api_key_env' in run(b'@@models\n')
                 status(1)
-                configure()
+                configure(multi=multi)
                 if term == 'xterm':
                     modes = termios.tcgetattr(run.fd)
                     for keys, expected in [
@@ -126,7 +145,7 @@ def check_models(shell, cfg, history):
                         status(1)
                 for path, cmd in zip(('/', '/v1', '/v1/chat/completions', '/v1/models'),
                                      ('@@models', '@@model', '@@models --refresh', '@@model --refresh')):
-                    configure(path)
+                    configure(path, multi=multi)
                     before = history.read_bytes(), cfg.read_bytes()
                     ids = ['second', 'local-id', 'second', '', token, 'bad\x1b[31m',
                            'bad\r\n', 'bad\u202e', 'bad\u200b', 'Authorization: Bearer']
@@ -138,7 +157,7 @@ def check_models(shell, cfg, history):
                     assert 'bad' not in data and '不完整' in data
                     assert before == (history.read_bytes(), cfg.read_bytes())
                     status(0)
-                configure()
+                configure(multi=multi)
                 modes = termios.tcgetattr(run.fd)
                 for partial in (b'', b'HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{'):
                     with start() as conn:
@@ -154,7 +173,7 @@ def check_models(shell, cfg, history):
 
         with shell('dumb') as run:
             run()
-            cfg.write_text(cfg.read_text().split('api_key_env')[0])
+            configure(key=None)
             data = reply(start(authenticated=False), b'{"data":[{"id":"one"}],"has_more":true}')
             assert '不完整' in data and '当前模型未出现' in data
             status(0)

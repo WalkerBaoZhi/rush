@@ -204,7 +204,13 @@ with socket.socket() as sock:
     with shell() as run:
         run()
         task = "请原样解释 $HOME | probe 'hello"
-        for keys, mode in [(b'', b'auto'), (b'\x1b[Z', b'ask')]:
+        target = config.parent / 'config.toml'
+        saved = target.read_text()
+        multi = ('version=2\n[agent]\nprovider="local"\nmodel="fixture"\n'
+                 '[providers.local]\nprotocol="openai-chat"\n' + saved.split('\n', 2)[2])
+        for keys, mode, contents in [(b'', b'auto', saved), (b'\x1b[Z', b'ask', saved),
+                                      (b'', b'auto', multi)]:
+            target.write_text(contents)
             os.write(run.fd, b'@' + task.encode() + keys + b'\n')
             with sock.accept()[0] as conn, conn.makefile('rb') as stream:
                 conn.settimeout(2)
@@ -219,6 +225,7 @@ with socket.socket() as sock:
             data = run()
             assert b'agent_ok' in data and b'SHELL MODE' in data and mode in data, data
             assert b'result:0' in run(b'probe $?\n')
+        target.write_text(saved)
         assert b'agent_ok' not in run(b'\x1b[A\n')
         os.write(run.fd, b'@stop\x1b[Z\x1b[Z\n')
         data = b''

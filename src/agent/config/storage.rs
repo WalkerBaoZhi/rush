@@ -1,0 +1,434 @@
+//! 只保存已存在的用户配置。快照不持锁，不解析任何环境变量引用。
+use super::{MAX_BYTES, directory, document, read, read_at, select};
+use crate::paths::location;
+use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+use nix::sys::stat::{Mode, fchmod, fstatat};
+use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
+use std::fs::{File, Metadata};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use toml::{Table, Value};
+
+pub(crate) struct Snapshot {
+    path: PathBuf,
+    original: String,
+    metadata: Metadata,
+    legacy: bool,
+    pub(crate) draft: Table,
+}
+
+const CONFLICT: &str = "配置并发冲突，请重新加载";
+const INVALID: &str = "新配置无法等价保存为合法 v2";
+const FAILED: &str = "配置写入失败，原文件未替换";
+
+impl Snapshot {
+    pub(crate) fn load() -> Result<Self, &'static str> {
+        Self::open(location("XDG_CONFIG_HOME", ".config", "config.toml").ok_or("配置目录不可用")?)
+    }
+
+    fn open(path: PathBuf) -> Result<Self, &'static str> {
+        let (original, metadata) = read(&path).map_err(|_| "无法安全读取配置")?;
+        let mut draft = document(&original)?;
+        select(&draft)?;
+        let legacy = !draft.contains_key("version");
+        if legacy {
+            let protocol = draft.remove("provider").ok_or(INVALID)?;
+            let model = draft.remove("model").ok_or(INVALID)?;
+            let rules = draft.remove("permissions");
+            draft.insert("protocol".into(), protocol);
+            let agent = Table::from_iter([
+                ("provider".into(), Value::from("default")),
+                ("model".into(), model),
+            ]);
+            let providers = Table::from_iter([("default".into(), Value::Table(draft))]);
+            draft = Table::from_iter([
+                ("version".into(), Value::Integer(2)),
+                ("agent".into(), agent.into()),
+                ("providers".into(), providers.into()),
+            ]);
+            if let Some(rules) = rules {
+                draft.insert("permissions".into(), rules);
+            }
+        }
+        Ok(Self {
+            path,
+            original,
+            metadata,
+            legacy,
+            draft,
+        })
+    }
+
+    pub(crate) fn save(&self) -> Result<(), &'static str> {
+        self.persist(|file, data| file.write_all(data))
+    }
+
+    fn persist(
+        &self,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<(), &'static str> {
+        let data = encode(&self.draft)?;
+        let dir = lock(&self.path)?;
+        self.verify(&dir)?;
+        let mut temp = Temporary::create(&dir).map_err(|_| FAILED)?;
+        write(&mut temp.file, data.as_bytes())
+            .and_then(|_| temp.file.sync_all())
+            .map_err(|_| FAILED)?;
+        if self.legacy {
+            let mut backup = Temporary::create(&dir).map_err(|_| FAILED)?;
+            backup
+                .file
+                .write_all(self.original.as_bytes())
+                .and_then(|_| backup.file.sync_all())
+                .map_err(|_| FAILED)?;
+            // linkat 原子发布完整备份，已有同名文件（包括链接）绝不替换。
+            backup.verify()?;
+            let name = format!("config.toml.v1{}.bak", backup.name);
+            linkat(
+                &dir,
+                backup.name.as_str(),
+                &dir,
+                name.as_str(),
+                AtFlags::empty(),
+            )
+            .map_err(|_| FAILED)?;
+            drop(backup);
+            dir.sync_all().map_err(|_| FAILED)?;
+        }
+        temp.verify()?;
+        self.verify(&dir)?;
+        renameat(&dir, temp.name.as_str(), &dir, "config.toml").map_err(|_| FAILED)?;
+        temp.published = true;
+        // rename 是提交点，此后的故障不能报告为原文件仍在。
+        dir.sync_all()
+            .map_err(|_| "配置已替换，目录同步失败，持久性未知")
+    }
+
+    fn verify(&self, dir: &File) -> Result<(), &'static str> {
+        let current = directory(&self.path)
+            .and_then(|d| d.metadata())
+            .map_err(|_| CONFLICT)?;
+        let locked = dir.metadata().map_err(|_| CONFLICT)?;
+        if (current.dev(), current.ino()) != (locked.dev(), locked.ino()) {
+            return Err(CONFLICT);
+        }
+        let (text, meta) = read_at(dir).map_err(|_| CONFLICT)?;
+        let stamp = |m: &Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        if stamp(&meta) != stamp(&self.metadata) || text != self.original {
+            return Err(CONFLICT);
+        }
+        Ok(())
+    }
+}
+
+fn lock(path: &Path) -> Result<File, &'static str> {
+    let handle = directory(path).map_err(|_| "配置目录不安全或不可用")?;
+    let dir = openat(
+        &handle,
+        ".",
+        OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| FAILED)?;
+    dir.try_lock().map_err(|_| "配置目录锁冲突或不可用")?;
+    Ok(dir)
+}
+
+struct Temporary<'a> {
+    dir: &'a File,
+    name: String,
+    file: File,
+    published: bool,
+}
+
+impl<'a> Temporary<'a> {
+    fn verify(&self) -> Result<(), &'static str> {
+        let meta = self.file.metadata().map_err(|_| FAILED)?;
+        let entry = fstatat(self.dir, self.name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map_err(|_| FAILED)?;
+        if meta.ino() != entry.st_ino
+            || meta.dev() != entry.st_dev
+            || meta.nlink() != 1
+            || meta.uid() != nix::unistd::geteuid().as_raw()
+            || meta.mode() & 0o7777 != 0o600
+        {
+            return Err(CONFLICT);
+        }
+        Ok(())
+    }
+
+    fn create(dir: &'a File) -> io::Result<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other(FAILED))?;
+        let name = format!(".rush-{:032x}", u128::from_ne_bytes(bytes));
+        let flags =
+            OFlag::O_EXCL | OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        let file = File::from(openat(dir, name.as_str(), flags, mode)?);
+        let temp = Self {
+            dir,
+            name,
+            file,
+            published: false,
+        };
+        fchmod(&temp.file, mode)?;
+        Ok(temp)
+    }
+}
+
+impl Drop for Temporary<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = unlinkat(self.dir, self.name.as_str(), UnlinkatFlags::NoRemoveDir);
+        }
+    }
+}
+
+// toml 仅启用 parse。只编码已验证的配置类型，字符串用两种格式共有的转义。
+fn encode(table: &Table) -> Result<String, &'static str> {
+    if !table.contains_key("version") {
+        return Err(INVALID);
+    }
+    select(table)?;
+    let mut out = String::new();
+    section(table, "", &mut out)?;
+    if out.len() as u64 > MAX_BYTES || document(&out)? != *table {
+        return Err(INVALID);
+    }
+    Ok(out)
+}
+
+fn section(table: &Table, path: &str, out: &mut String) -> Result<(), &'static str> {
+    for (key, value) in table {
+        if !value.is_table() {
+            out.push_str(key);
+            out.push_str(" = ");
+            scalar(value, out)?;
+            out.push('\n');
+        }
+    }
+    for (key, value) in table {
+        if let Some(child) = value.as_table() {
+            let name = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            out.push_str(&format!("\n[{name}]\n"));
+            section(child, &name, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn scalar(value: &Value, out: &mut String) -> Result<(), &'static str> {
+    match value {
+        Value::String(s) => out.push_str(
+            &serde_json::to_string(s)
+                .map_err(|_| INVALID)?
+                .replace('\u{7f}', "\\u007f"),
+        ),
+        Value::Integer(n) => out.push_str(&n.to_string()),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                scalar(item, out)?;
+            }
+            out.push(']');
+        }
+        _ => return Err(INVALID),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const OLD: &str = r#"# migration fixture
+provider="openai-chat"
+base_url="http://127.0.0.1/v1"
+model="测试"
+api_key_env="FIXTURE"
+[permissions]
+mode="full"
+[permissions.auto]
+workspace="/tmp"
+endpoint="http://127.0.0.1/v1"
+model="测试"
+allow=["read_file"]
+commands=[["/usr/bin/wc","-c"]]
+deny=["replace_text"]
+send_results=["read_file"]
+fallback="deny"
+[permissions.auto.reviewer]
+model="independent"
+endpoint="https://review.invalid"
+api_key_env="REVIEW"
+actions=["run_command"]
+policy='''"check \"quotes\"\nline two"'''
+"#;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "rush-d3-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            let fixture = Self(dir);
+            fs::write(fixture.path(), OLD).unwrap();
+            fixture
+        }
+        fn path(&self) -> PathBuf {
+            self.0.join("config.toml")
+        }
+        fn snapshot(&self) -> Snapshot {
+            Snapshot::open(self.path()).unwrap()
+        }
+        fn clean(&self) {
+            assert!(fs::read_dir(&self.0).unwrap().all(|item| {
+                !item
+                    .unwrap()
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b".rush-")
+            }));
+        }
+    }
+
+    #[test]
+    fn migrate_and_update() {
+        let f = Fixture::new();
+        let marker = || {
+            super::super::load_at(&f.path(), |_| Some("fixture".into()))
+                .unwrap()
+                .permissions
+                .consent
+                .unwrap()
+        };
+        let old = marker();
+        fs::write(&old, b"").unwrap();
+        let snapshot = f.snapshot();
+        snapshot.save().unwrap();
+        assert!(!marker().exists());
+        let backup = fs::read_dir(&f.0)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "bak"))
+            .unwrap();
+        assert!(fs::read(&backup).unwrap() == OLD.as_bytes());
+        for file in [&backup, &f.path()] {
+            assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        let mut updated = f.snapshot();
+        assert!(!updated.legacy && updated.draft == snapshot.draft);
+        assert!(updated.draft.get("permissions") == document(OLD).unwrap().get("permissions"));
+        let (cfg, key) = select(&updated.draft).unwrap();
+        assert!(
+            cfg.model == "测试"
+                && cfg.base_url == "http://127.0.0.1/v1"
+                && key.as_deref() == Some("FIXTURE")
+        );
+        assert_eq!(snapshot.save(), Err(CONFLICT));
+        updated.draft.insert(
+            "ui".into(),
+            Value::Table(Table::from_iter([("language".into(), Value::from("en"))])),
+        );
+        updated.save().unwrap();
+        assert!(updated.draft == f.snapshot().draft);
+        fs::write(f.path(), format!("{OLD}# another")).unwrap();
+        f.snapshot().save().unwrap();
+        assert!(fs::read(&backup).unwrap() == OLD.as_bytes());
+        f.clean();
+    }
+
+    #[test]
+    fn refuse_stale_or_locked() {
+        let f = Fixture::new();
+        let snap = f.snapshot();
+        let guard = lock(&f.path()).unwrap();
+        assert!(snap.save().is_err());
+        drop(guard);
+        let external = format!("{OLD}# newer");
+        fs::write(f.path(), &external).unwrap();
+        assert_eq!(snap.save(), Err(CONFLICT));
+        assert!(fs::read_to_string(f.path()).unwrap() == external);
+        let snap = f.snapshot();
+        let other = f.0.join("other");
+        fs::write(&other, &external).unwrap();
+        fs::rename(other, f.path()).unwrap();
+        assert_eq!(snap.save(), Err(CONFLICT));
+        assert!(fs::read_to_string(f.path()).unwrap() == external);
+        f.clean();
+    }
+
+    #[test]
+    fn recheck_after_writing_v2_temp() {
+        let f = Fixture::new();
+        f.snapshot().save().unwrap();
+        let snapshot = f.snapshot();
+        let outside = format!("{}# external edit", snapshot.original);
+        let result = snapshot.persist(|file, data| {
+            file.write_all(data)?;
+            fs::write(f.path(), &outside)
+        });
+        assert_eq!(result, Err(CONFLICT));
+        assert!(fs::read_to_string(f.path()).unwrap() == outside);
+        f.clean();
+    }
+
+    #[test]
+    fn failed_saves_leave_original() {
+        let f = Fixture::new();
+        let mut snap = f.snapshot();
+        assert_eq!(
+            snap.persist(|file, data| {
+                file.write_all(&data[..5])?;
+                Err(io::ErrorKind::StorageFull.into())
+            }),
+            Err(FAILED)
+        );
+        snap.draft.insert("unexpected".into(), true.into());
+        assert!(snap.save().is_err());
+        let mut snap = f.snapshot();
+        snap.draft["agent"]["model"] = "a".repeat(MAX_BYTES as usize).into();
+        assert!(snap.save().is_err());
+        let snap = f.snapshot();
+        fs::set_permissions(&f.0, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(snap.save().is_err());
+        fs::set_permissions(&f.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let other = f.0.join("other");
+        fs::rename(f.path(), &other).unwrap();
+        symlink(other, f.path()).unwrap();
+        assert!(snap.save().is_err());
+        assert!(f.path().is_symlink() && fs::read_to_string(f.path()).unwrap() == OLD);
+        f.clean();
+    }
+}

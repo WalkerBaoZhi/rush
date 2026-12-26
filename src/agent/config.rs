@@ -25,9 +25,12 @@ pub(super) struct Config {
 pub(super) fn load() -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
         .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
-    let (text, meta) = read(&path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
-    let mut cfg =
-        parse(&text, |name| env::var(name).ok()).map_err(|error| format!("{path:?} 中{error}"))?;
+    load_at(&path, |name| env::var(name).ok())
+}
+
+fn load_at(path: &Path, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, String> {
+    let (text, meta) = read(path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
+    let mut cfg = parse(&text, lookup).map_err(|error| format!("{path:?} 中{error}"))?;
     if cfg.permissions.mode == super::Mode::Full {
         let snapshot = format!(
             "{}:{}:{}:{}:{}",
@@ -45,6 +48,10 @@ pub(super) fn load() -> Result<Config, String> {
 }
 
 fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
+    read_at(&directory(path)?)
+}
+
+fn directory(path: &Path) -> io::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("配置路径无效"))?;
@@ -80,8 +87,14 @@ fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
             ));
         }
     }
+    Ok(dir)
+}
+
+fn read_at(dir: &File) -> io::Result<(String, std::fs::Metadata)> {
+    let user = geteuid().as_raw();
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let file = openat(
-        &dir,
+        dir,
         "config.toml",
         flags | OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
         Mode::empty(),
@@ -131,6 +144,7 @@ fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Conf
 }
 
 pub(crate) struct Summary {
+    pub instance: Option<String>,
     pub model: String,
     pub endpoint: &'static str,
     pub mode: super::Mode,
@@ -140,7 +154,8 @@ pub(crate) fn summary() -> Option<Summary> {
     use unicode_width::UnicodeWidthChar;
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
     let (text, _) = read(&path).ok()?;
-    let (cfg, _) = fields(&text).ok()?;
+    let table = document(&text).ok()?;
+    let (cfg, _) = select(&table).ok()?;
     // escape_debug 也识别 Unicode 格式控制符，保留普通引号与反斜杠。
     let model = cfg
         .model
@@ -154,6 +169,11 @@ pub(crate) fn summary() -> Option<Summary> {
         })
         .collect();
     Some(Summary {
+        instance: table
+            .get("agent")
+            .and_then(|a| a.get("provider"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
         model,
         endpoint: if cfg.base_url.scheme_str() == Some("http") {
             "HTTP (loopback)"
@@ -164,10 +184,100 @@ pub(crate) fn summary() -> Option<Summary> {
     })
 }
 
+fn document(text: &str) -> Result<toml::Table, &'static str> {
+    text.parse()
+        .map_err(|_| "TOML 格式无效，请检查引号和重复字段")
+}
+
 fn fields(text: &str) -> Result<(Config, Option<String>), &'static str> {
-    let table = text
-        .parse::<toml::Table>()
-        .map_err(|_| "TOML 格式无效，请检查引号和重复字段")?;
+    select(&document(text)?)
+}
+
+fn select(table: &toml::Table) -> Result<(Config, Option<String>), &'static str> {
+    let Some(version) = table.get("version") else {
+        return legacy(table);
+    };
+    if version.as_integer() != Some(2) {
+        return Err("仅支持整数版本 2");
+    }
+    allowed(
+        table,
+        &[
+            "version",
+            "agent",
+            "providers",
+            "credentials",
+            "ui",
+            "permissions",
+        ],
+    )?;
+    for (section, key, values) in [
+        (
+            "credentials",
+            "store",
+            &["auto", "env", "keyring", "file"][..],
+        ),
+        ("ui", "language", &["auto", "zh-CN", "en"][..]),
+    ] {
+        if let Some(value) = table.get(section) {
+            let options = value.as_table().ok_or("偏好设置须为表")?;
+            allowed(options, &[key])?;
+            if let Some(choice) = options.get(key)
+                && !choice.as_str().is_some_and(|s| values.contains(&s))
+            {
+                return Err("凭据存储策略或界面语言无效");
+            }
+        }
+    }
+    let agent = table
+        .get("agent")
+        .and_then(toml::Value::as_table)
+        .ok_or("缺少 agent 表")?;
+    allowed(agent, &["provider", "model"])?;
+    let selected = agent
+        .get("provider")
+        .and_then(toml::Value::as_str)
+        .ok_or("缺少默认提供商")?;
+    let providers = table
+        .get("providers")
+        .and_then(toml::Value::as_table)
+        .ok_or("缺少 providers 表")?;
+    let mut selected_table = None;
+    for (name, value) in providers {
+        if !(1..=64).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err("提供商实例名无效");
+        }
+        let provider = value.as_table().ok_or("提供商实例须为表")?;
+        allowed(provider, &["protocol", "base_url", "api_key_env"])?;
+        if provider.get("protocol").and_then(toml::Value::as_str) != Some("openai-chat") {
+            return Err("仅支持 openai-chat 协议");
+        }
+        if name == selected {
+            selected_table = Some(provider);
+        } else {
+            let (_, local) = address(provider)?;
+            credential_name(provider, local)?;
+        }
+    }
+    resolve(
+        selected_table.ok_or("默认提供商实例不存在")?,
+        agent.get("model").and_then(toml::Value::as_str),
+        table.get("permissions"),
+    )
+}
+
+fn allowed(table: &toml::Table, keys: &[&str]) -> Result<(), &'static str> {
+    if table.keys().any(|k| !keys.contains(&k.as_str())) {
+        return Err("配置含未知字段，请勿写入明文密钥");
+    }
+    Ok(())
+}
+
+fn legacy(table: &toml::Table) -> Result<(Config, Option<String>), &'static str> {
     if table.keys().any(|k| {
         !matches!(
             k.as_str(),
@@ -180,22 +290,27 @@ fn fields(text: &str) -> Result<(Config, Option<String>), &'static str> {
     if field("provider") != Some("openai-chat") {
         return Err("请设置 provider = \"openai-chat\"");
     }
-    let model = field("model")
+    resolve(table, field("model"), table.get("permissions"))
+}
+
+fn resolve(
+    table: &toml::Table,
+    model: Option<&str>,
+    rules: Option<&toml::Value>,
+) -> Result<(Config, Option<String>), &'static str> {
+    let model = model
         .filter(|v| !v.trim().is_empty() && !v.contains(char::is_control))
         .ok_or("model 必须是非空白且不含控制字符的字符串")?;
-    let (base_url, local) = field("base_url")
-        .and_then(endpoint)
-        .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")?;
+    let (base_url, local) = address(table)?;
     let permissions = super::permissions::Permissions::parse(
-        table.get("permissions"),
-        field("base_url").ok_or("缺少端点")?,
+        rules,
+        table
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .ok_or("缺少端点")?,
         model,
     )?;
-    let key_name = match field("api_key_env") {
-        None if local && !table.contains_key("api_key_env") => None,
-        Some(name) if valid_name(name) => Some(name.to_owned()),
-        _ => return Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
-    };
+    let key_name = credential_name(table, local)?.map(str::to_owned);
     Ok((
         Config {
             permissions,
@@ -205,6 +320,22 @@ fn fields(text: &str) -> Result<(Config, Option<String>), &'static str> {
         },
         key_name,
     ))
+}
+
+fn address(table: &toml::Table) -> Result<(Uri, bool), &'static str> {
+    table
+        .get("base_url")
+        .and_then(toml::Value::as_str)
+        .and_then(endpoint)
+        .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")
+}
+
+fn credential_name(table: &toml::Table, local: bool) -> Result<Option<&str>, &'static str> {
+    match table.get("api_key_env") {
+        None if local => Ok(None),
+        Some(toml::Value::String(name)) if valid_name(name) => Ok(Some(name)),
+        _ => Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
+    }
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -355,3 +486,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod version_tests;
+
+// D4/D6/D7 接入前没有公开写入口。
+#[allow(dead_code)]
+pub(in crate::agent) mod storage;

@@ -296,3 +296,16 @@ policy="Only byte counting"
         assert metadata.st_ino == inode
         assert stat.S_IMODE(metadata.st_mode) == 0o644
         assert marker.read_bytes() == b'untrusted marker\n'
+
+    multi = ("version=2\n[agent]\nprovider='selected'\nmodel='fixture'\n"
+             "[providers.selected]\nprotocol='openai-chat'\n" + base.split('\n', 2)[2])
+    for case, rules in [('auto', auto), ('wrong_endpoint', auto.replace('/v1', '/v2')),
+                        ('wrong_model', auto.replace('"fixture"', '"other"')),
+                        ('review_allow', reviewer)]:
+        config.write_text(multi + rules)
+        run(case, root, sock, env)
+    config.write_text(multi + '[permissions]\nmode="full"\n')
+    for case in ('full_no_tty', 'full', 'remembered'):
+        run(case, root, sock, env)
+    config.write_bytes(config.read_bytes() + b'# changed\n')
+    run('full_no_tty', root, sock, env)

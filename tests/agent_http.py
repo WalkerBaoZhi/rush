@@ -40,8 +40,12 @@ def read_request(conn):
 
 
 @contextmanager
-def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subprocess.PIPE):
-    config.write_text(f"provider='openai-chat'\nmodel='fixture'\n"
+def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subprocess.PIPE, multi=False):
+    header = ("version=2\n[agent]\nprovider='chosen'\nmodel='fixture'\n"
+              "[providers.alt]\nprotocol='openai-chat'\nbase_url='http://127.0.0.1'\n"
+              "api_key_env='UNSET'\n[providers.chosen]\nprotocol='openai-chat'\n"
+              if multi else "provider='openai-chat'\nmodel='fixture'\n")
+    config.write_text(header +
                       f"base_url='{scheme}://{host}{path}'\napi_key_env='TEST_KEY'\n")
     expected = "deadline" if command else TASK
     proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=env,
@@ -69,6 +73,7 @@ def check(proc, code, output=b""):
     out, err = proc.communicate(timeout=3)
     assert (proc.returncode, out) == (code, output), (proc.returncode, out, err)
     assert b"fake-secret" not in err and b"private" not in err
+    assert host.encode() not in err
     assert not (root / "marker").exists()
 
 
@@ -248,6 +253,10 @@ def exercise():
                                 capture_output=True, timeout=3)
         assert result.returncode == 1 and not result.stdout
         assert "模型请求失败".encode() in result.stderr
+
+    with task(multi=True) as (proc, conn):
+        conn.sendall(HEAD + FIRST + END)
+        check(proc, 0, "首".encode())
 
     with task("/v1/chat/completions/") as (proc, conn):
         split = FIRST.index("首".encode()) + 1

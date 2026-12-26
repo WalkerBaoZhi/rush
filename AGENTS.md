@@ -92,7 +92,7 @@ git diff --cached --check  # 有暂存变更时
 
 ## Review guidelines
 
-- 每次 PR 审查（包括单独要求的复核）、提交前审查和每轮返修复审均由当前执行或编排 Agent（如 Antigravity 或 Codex）调用只读 [CodeArts 审查](REVIEW.md)，核实意见、修复并复测复审。误报附反证。缺少授权时不得外发，审查异常、不完整或超限时在 PR 报告风险，交维护者裁决。GitHub 强制 Rush Linux，CodeArts 状态可选，保留人工合并。
+- 每次 PR 审查（包括单独要求的复核）、提交前审查和每轮返修复审均由当前执行或编排 Agent（如 Antigravity 或 Codex）调用只读 [CodeArts 审查](REVIEW.md)，核实意见、修复并复测复审。误报附反证。缺少授权或疑似凭据拦截时不得外发；若 CodeArts 审查失败、格式无效、超时或上游异常，须重新发送审查直至获得正常审查结果（clean 或 findings）并展示给维护者，不得跳过。GitHub 强制 Rush Linux，CodeArts 状态可选，保留人工合并。
 
 - 用简体中文报告本次差异引入的可复现缺陷，标明位置、触发条件、影响和回归测试建议。
 - 重点检查 argv 字节边界、退出码、管道描述符泄漏、僵尸进程、信号与终端恢复。普通命令意外外发或绕过授权按高优先级处理。

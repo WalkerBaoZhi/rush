@@ -257,7 +257,10 @@ fn management(line: &[u8], session: &mut shell::Session) -> io::Result<u8> {
         b"@@status" => match agent::summary() {
             Some(cfg) => writeln!(
                 io::stdout(),
-                "配置可用（未验证密钥）\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}",
+                "配置可用（未验证密钥）{}\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}",
+                cfg.instance
+                    .map(|name| format!("\n提供商 {name}"))
+                    .unwrap_or_default(),
                 cfg.model,
                 cfg.endpoint,
                 cfg.mode

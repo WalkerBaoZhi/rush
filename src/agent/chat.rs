@@ -106,7 +106,7 @@ impl<'a> Chat<'a> {
         writeln!(
             super::output::stderr()?,
             "rush: 请求模型端点 {}",
-            url.origin().ascii_serialization()
+            url.scheme()
         )?;
         let mut request = self
             .client

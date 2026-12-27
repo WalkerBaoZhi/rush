@@ -125,3 +125,17 @@ impl Write for Output<'_> {
         })
     }
 }
+
+// 工具轮次可能一直没有输出。零超时探测可在下一次副作用之前发现读端消失。
+pub(super) fn closed() -> bool {
+    use nix::poll::{PollFd, PollFlags, poll};
+    let out = io::stdout();
+    let mut fds = [PollFd::new(out.as_fd(), PollFlags::empty())];
+    poll(&mut fds, 0u8).is_ok_and(|n| n > 0)
+}
+
+pub(super) async fn wait_closed() {
+    while !closed() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

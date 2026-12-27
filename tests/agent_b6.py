@@ -173,7 +173,7 @@ def exercise(case, expected, endpoint=None):
             if not LIVE and case == "success":
                 assert answered == 5
             if case == "retry":
-                assert answered == 7 and text.count("执行 程序=") == 2
+                assert answered == 5 and text.count("执行 程序=") == 1
         finally:
             if pid is not None:
                 os.kill(pid, signal.SIGKILL)
@@ -200,7 +200,7 @@ else:
         ("deny_command", "Err(ToolRejected) 3 1 1 0 edited"),
         ("command_race", "Err(Failed) 3 1 1 0 user"),
         ("late_change", "Err(Failed) 4 1 1 1 user"),
-        ("retry", "Ok(()) 5 1 1 2 edited"),
+        ("retry", "Err(ToolRejected) 4 1 1 1 edited"),
         ("cancel_stream", "Err(Cancelled) 1 0 0 0 initial"),
         ("nonzero", "Err(Failed) 4 1 1 1 edited"),
     ]:

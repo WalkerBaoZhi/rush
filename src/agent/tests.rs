@@ -419,3 +419,16 @@ fn task_budget_charges_before_work_and_prioritizes_cancel() {
     cancel.set(true);
     assert_eq!(ctl.charge(&ctl.budget.tools), Err(End::Cancelled));
 }
+
+#[test]
+fn epipe_stops_before_next_event() {
+    let (reader, writer) = nix::unistd::pipe().unwrap();
+    drop(reader);
+    let mut fake = FakeProvider {
+        events: vec![Ok(Event::Text("first".into())), Ok(Event::ToolCall)],
+        ..Default::default()
+    };
+    let end = execute("task", &mut fake, &control(), std::fs::File::from(writer)).unwrap();
+    assert_eq!(end, End::OutputClosed);
+    assert_eq!(fake.pulled, 1);
+}

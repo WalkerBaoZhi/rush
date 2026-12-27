@@ -380,22 +380,110 @@ impl Call {
     }
 }
 
+#[derive(PartialEq)]
+enum State {
+    Proposed,
+    Denied,
+    Executed,
+    Verified,
+    Unverified,
+    Failed,
+}
+
+struct Fact {
+    action: &'static str,
+    target: String,
+    state: State,
+    committed: bool,
+}
+
+#[derive(Default)]
+pub(in crate::agent) struct Facts(Vec<Fact>);
+
+impl Facts {
+    fn propose(&mut self, tool: &Tool) {
+        let (action, target) = match tool {
+            Tool::ReadFile { path, .. } => ("读取", path),
+            Tool::SearchText { path, .. } => ("搜索", path),
+            Tool::ReplaceText { path, .. } => ("替换", path),
+            Tool::RunCommand {
+                program,
+                stdin_file,
+                ..
+            } => ("命令", stdin_file.as_ref().unwrap_or(program)),
+        };
+        self.0.push(Fact {
+            action,
+            target: target.clone(),
+            state: State::Proposed,
+            committed: false,
+        });
+    }
+
+    fn mismatch(&mut self, path: &str) {
+        if let Some(f) = self
+            .0
+            .iter_mut()
+            .rev()
+            .find(|f| f.committed && f.target == path)
+        {
+            f.state = State::Unverified;
+        }
+    }
+
+    pub(in crate::agent) fn report(&self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let Ok(mut out) = output::stderr() else {
+            return;
+        };
+        // 仅输出任务内稳定编号，不回显路径、参数、调用 ID 或模型文本。
+        let mut targets = HashMap::new();
+        let _ = writeln!(out, "rush: 动作事实");
+        for f in &self.0 {
+            let next = targets.len() + 1;
+            let target = if f.target.is_empty() {
+                "未知".to_string()
+            } else {
+                format!("#{}", targets.entry(&f.target).or_insert(next))
+            };
+            let state = match f.state {
+                State::Proposed => "提议（未执行）",
+                State::Denied => "拒绝",
+                State::Executed => "已执行",
+                State::Verified => "已验证",
+                State::Unverified => "未验证",
+                State::Failed => "失败",
+            };
+            let point = match (f.action, f.committed, &f.state) {
+                ("替换", false, _) => "（本次原文件未改）",
+                (_, true, State::Verified) => "（已替换并回读）",
+                (_, true, _) => "（已替换但核验未通过或持久性未知）",
+                _ => "",
+            };
+            let _ = writeln!(out, "  {state} {} 目标{target}{point}", f.action);
+        }
+        if self.0.iter().any(|f| f.committed) {
+            let _ = writeln!(out, "取消不会回滚已提交的文件修改，请核对当前内容。");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Evidence {
     read: HashSet<String>,
     expected: HashMap<String, String>,
-    failed: HashSet<Option<String>>,
+    command_failed: bool,
     counted: HashSet<Option<String>>,
 }
 
 impl Evidence {
-    fn verify(&self, ws: &Workspace<'_>) -> Result<(), End> {
+    fn verify(&self, ws: &Workspace<'_>, facts: &mut Facts) -> Result<(), End> {
         for (path, expected) in &self.expected {
-            let text = ws
-                .open(path)
-                .and_then(|f| ws.text(&f))
-                .map_err(|_| End::Unverified)?;
-            if text != *expected {
+            let text = ws.open(path).and_then(|f| ws.text(&f));
+            if text.as_ref().ok() != Some(expected) {
+                facts.mismatch(path);
                 return Err(End::Unverified);
             }
         }
@@ -408,8 +496,14 @@ impl Evidence {
         gate: &mut Gate,
         control: &Control<'_>,
         call: &Call,
+        fact: &mut Fact,
     ) -> Result<String, End> {
         let ask = |n, p: &str| confirm(control, n, p) == Some(true);
+        let read_error = |err| match err {
+            super::Error::Stopped(end) => end,
+            super::Error::Unavailable => End::Unverified,
+            _ => End::ToolRejected,
+        };
         let lines = match &call.tool {
             Tool::ReadFile {
                 path,
@@ -417,13 +511,13 @@ impl Evidence {
             } => {
                 let lines = ws
                     .read_file(gate, control, path, *a..=*b)
-                    .map_err(|_| End::ToolRejected)?;
+                    .map_err(read_error)?;
                 self.read.insert(path.clone());
                 lines
             }
             Tool::SearchText { path, literal } => ws
                 .search_text(gate, control, path, literal)
-                .map_err(|_| End::ToolRejected)?,
+                .map_err(read_error)?,
             Tool::ReplaceText { path, old, new } if self.read.contains(path) => {
                 let editor = replace::Editor {
                     ws,
@@ -432,20 +526,40 @@ impl Evidence {
                 let after =
                     match editor.replace_text(gate, control, replace::Edit { path, old, new }, ask)
                     {
-                        Ok(text) => text,
-                        Err(replace::Failure::Committed { stopped, .. }) => {
-                            if let Ok(mut out) = output::stderr() {
-                                let _ = writeln!(out, "rush: 已写入 {:?}，请检查最终内容", path);
-                            }
+                        Ok(text) => {
+                            fact.committed = true;
+                            fact.state = State::Verified;
+                            text
+                        }
+                        Err(replace::Failure::Committed { stopped, verified }) => {
+                            fact.committed = true;
+                            fact.state = if verified {
+                                State::Verified
+                            } else {
+                                State::Unverified
+                            };
                             return Err(stopped.unwrap_or(End::Unverified));
                         }
-                        Err(replace::Failure::Changed) => return Err(End::Unverified),
-                        Err(_) => return Err(End::ToolRejected),
+                        Err(replace::Failure::Input(err)) => return Err(read_error(err)),
+                        Err(replace::Failure::Cleanup) => {
+                            fact.state = State::Failed;
+                            if let Ok(mut out) = output::stderr() {
+                                let _ = writeln!(
+                                    out,
+                                    "rush: 临时文件清理失败，请核对目标目录中的 .rush- 文件"
+                                );
+                            }
+                            return Err(End::Unverified);
+                        }
+                        Err(_) => {
+                            fact.state = State::Failed;
+                            return Err(End::Unverified);
+                        }
                     };
                 self.counted.remove(&Some(path.clone()));
                 self.expected.insert(path.clone(), after);
                 if let Ok(mut out) = output::stderr() {
-                    let _ = writeln!(out, "rush: 已替换并回读 {:?}", path);
+                    let _ = writeln!(out, "rush: 已替换并回读，请核对审批目标");
                 }
                 return Ok("replaced".into());
             }
@@ -469,16 +583,22 @@ impl Evidence {
                 .map_err(|e| match e {
                     command::Failure::Stopped(end) => end,
                     command::Failure::Denied => End::ToolRejected,
-                    _ => End::Unverified,
+                    _ => {
+                        fact.state = State::Failed;
+                        End::Unverified
+                    }
                 })?;
+                fact.state = State::Executed;
                 if program != WC || args != &["-c"] {
                     let (success, output) = report.result()?;
                     if !success {
+                        fact.state = State::Failed;
                         return Err(End::Unverified);
                     }
                     return Ok(output);
                 }
                 if let Some(n) = report.count()? {
+                    fact.state = State::Unverified;
                     if let Some(path) = stdin_file {
                         let text = ws
                             .open(path)
@@ -494,10 +614,11 @@ impl Evidence {
                         return Err(End::Unverified);
                     }
                     self.counted.insert(stdin_file.clone());
-                    self.failed.remove(stdin_file);
+                    fact.state = State::Verified;
                     return Ok(n.to_string());
                 }
-                self.failed.insert(stdin_file.clone());
+                fact.state = State::Failed;
+                self.command_failed = true;
                 return Ok("command failed".into());
             }
             _ => return Err(End::ToolRejected),
@@ -512,6 +633,7 @@ pub(in crate::agent) fn run(
     chat: &mut Chat<'_>,
     control: &Control<'_>,
     permissions: Permissions,
+    facts: &mut Facts,
 ) -> Result<String, End> {
     let full = permissions.mode == Mode::Full;
     let deadline = control.deadline.ok_or(End::TimedOut)?;
@@ -577,7 +699,31 @@ pub(in crate::agent) fn run(
                 }
                 Ok(call)
             },
-        )?;
+        )
+        .inspect_err(|end| {
+            // 拒绝整批时尚未取得可信路径，也不能把模型的函数名直接打印出来。
+            for name in response.call_names() {
+                facts.0.push(Fact {
+                    action: match name {
+                        "replace_text" => "替换",
+                        "read_file" => "读取",
+                        "search_text" => "搜索",
+                        "run_command" => "命令",
+                        _ => "未知工具",
+                    },
+                    target: String::new(),
+                    state: if matches!(
+                        end,
+                        End::OverBudget | End::Cancelled | End::TimedOut | End::OutputClosed
+                    ) {
+                        State::Proposed
+                    } else {
+                        State::Denied
+                    },
+                    committed: false,
+                });
+            }
+        })?;
         let ws = Workspace {
             full,
             root: root.try_clone().map_err(|_| End::Failed)?,
@@ -590,9 +736,8 @@ pub(in crate::agent) fn run(
         };
         let calls = match turn {
             Turn::Answer(text) => {
-                evidence.verify(&ws)?;
-                if text.trim().is_empty() || !evidence.failed.is_empty() || chat.contains_key(&text)
-                {
+                evidence.verify(&ws, facts)?;
+                if text.trim().is_empty() || evidence.command_failed || chat.contains_key(&text) {
                     return Err(End::Unverified);
                 }
                 if scope.count
@@ -616,9 +761,15 @@ pub(in crate::agent) fn run(
                 }
                 return Ok(text);
             }
-            Turn::Calls(c) if budget.requests.get() > 0 => c,
-            _ => return Err(End::OverBudget),
+            Turn::Calls(c) => c,
         };
+        let base = facts.0.len();
+        for (_, call) in &calls {
+            facts.propose(&call.tool);
+        }
+        if budget.requests.get() == 0 {
+            return Err(End::OverBudget);
+        }
         if response.reasoning.as_deref().is_some_and(|s| {
             chat.contains_key(s) || s.chars().any(crate::agent::unsafe_control) || sensitive(s)
         }) || response
@@ -631,7 +782,7 @@ pub(in crate::agent) fn run(
         }
         // 整批做完参数、敏感信息和操作顺序检查后才允许首次审批。
         let mut read = evidence.read.clone();
-        for (id, call) in &calls {
+        for (fact, (id, call)) in facts.0[base..].iter_mut().zip(&calls) {
             if gate.denied(&call.name)
                 || chat.contains_key(&call.raw)
                 || chat.contains_key(id)
@@ -641,6 +792,7 @@ pub(in crate::agent) fn run(
                     chat,
                 )
             {
+                fact.state = State::Denied;
                 return Err(End::ToolRejected);
             }
             match &call.tool {
@@ -648,6 +800,7 @@ pub(in crate::agent) fn run(
                     read.insert(path.clone());
                 }
                 Tool::ReplaceText { path, .. } if !read.contains(path) => {
+                    fact.state = State::Denied;
                     return Err(End::ToolRejected);
                 }
                 _ => {}
@@ -659,10 +812,32 @@ pub(in crate::agent) fn run(
             if let Some(end) = control.stopped() {
                 return Err(end);
             }
-            evidence.verify(&ws)?;
+            if evidence.command_failed {
+                return Err(End::Unverified);
+            }
+            evidence.verify(&ws, facts)?;
             gate.select(&call.name);
             control.charge(&budget.tools)?;
-            let result = bounded(evidence.perform(&ws, &mut gate, control, call)?);
+            let fact = &mut facts.0[base + index];
+            let result = match evidence.perform(&ws, &mut gate, control, call, fact) {
+                Ok(value) => {
+                    if fact.state == State::Proposed {
+                        fact.state = State::Executed;
+                    }
+                    bounded(value)
+                }
+                Err(end) => {
+                    if fact.state == State::Proposed && control.stopped().is_none() {
+                        fact.state = if end == End::ToolRejected {
+                            State::Denied
+                        } else {
+                            State::Failed
+                        };
+                    }
+                    let _ = evidence.verify(&ws, facts);
+                    return Err(end);
+                }
+            };
             if chat.contains_key(&result) || sensitive(&result) {
                 return Err(End::ToolRejected);
             }
@@ -678,7 +853,19 @@ pub(in crate::agent) fn run(
                 },
                 |n, p| confirm(control, n, p) == Some(true),
                 |_| Ok(()),
-            )?;
+            )
+            .inspect_err(|_| {
+                facts.0.push(Fact {
+                    action: "外发",
+                    target: endpoint.clone(),
+                    state: if control.stopped().is_some() {
+                        State::Proposed
+                    } else {
+                        State::Denied
+                    },
+                    committed: false,
+                });
+            })?;
             let mut request = json!({
                 "id":id, "type":"function",
                 "function":{"name":call.name,"arguments":call.raw}

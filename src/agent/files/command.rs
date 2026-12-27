@@ -160,6 +160,11 @@ fn signal(group: Pid, sig: Signal) -> io::Result<()> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn execute(
     program: &str,
     args: &[&str],
@@ -197,6 +202,8 @@ fn execute(
     }
     let start = (control.now)();
     let mut child = cmd.spawn().map_err(|e| Failure::Spawn(e.kind()))?;
+    #[cfg(test)]
+    STARTS.set(STARTS.get() + 1);
     let group = Pid::from_raw(child.id() as i32);
     let result = monitor(&mut child, group, control, start, limit);
     // 在最后一次发信号后才回收组长，防止 PID 被重用。只等待自己启动的进程。

@@ -156,7 +156,7 @@ fn run(
                 }
                 "replaced".into()
             }
-            Step::Count if proof.writes == 1 && exact(ws, "hello\n") => {
+            Step::Count if proof.commands == 0 && proof.writes == 1 && exact(ws, "hello\n") => {
                 let mut report = command::run_command(
                     ws,
                     &mut gate,

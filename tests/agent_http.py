@@ -243,7 +243,41 @@ def controlling_terminal():
             os.waitpid(pid, 0)
 
 
+def measure():
+    block = event(dict(content="a"*8192))
+    for _ in range(3):
+        start = time.monotonic()
+        with task() as (proc, conn):
+            conn.sendall(HEAD)
+            stamps = []
+            for _ in range(128):
+                conn.sendall(block)
+                assert select.select([proc.stdout], [], [], 2)[0]
+                assert proc.stdout.read(1) == b"a"
+                stamps.append(time.monotonic())
+                assert proc.stdout.read(8191) == b"a"*8191
+            peak = next(line.strip() for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines()
+                        if line.startswith("VmHWM"))
+            conn.sendall(END)
+            check(proc, 0)
+            gaps = [b-a for a,b in zip(stamps, stamps[1:])]
+            print(len(block), 128*len(block)+len(END), peak, "first/max gap ms",
+                  round(1000*(stamps[0]-start), 2), round(1000*max(gaps), 2))
+        with task() as (proc, conn):
+            start = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            check(proc, 130)
+            assert conn.recv(1) == b""
+            print("cancel ms", round(1000*(time.monotonic()-start), 2))
+
+
 def exercise():
+    with task() as (proc, conn):
+        proc.stdout.close()
+        assert proc.wait(timeout=2) == 1
+        assert conn.recv(1) == b""
+        assert "输出管道已关闭".encode() in proc.stderr.read()
+
     config.write_text(f"provider='openai-chat'\nmodel='fixture'\nbase_url='http://{host}'\n")
     for args, data, code in [(["/bin/true"], b"", 0), (["-c", "exit 7"], b"", 7),
                              ([], b"exit 3\n", 3), (["-a", " "], b"", 2),
@@ -323,7 +357,9 @@ with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
     host = "127.0.0.1:%d" % listener.getsockname()[1]
     env = dict(HOME=directory, PATH="/bin", TEST_KEY="fake-secret",
                HTTP_PROXY="http://127.0.0.1:1", http_proxy="http://127.0.0.1:1")
-    if len(sys.argv) == 4:
+    if os.getenv("RUSH_MEASURE"):
+        measure()
+    elif len(sys.argv) == 4:
         if sys.argv[2] == "stderr":
             closed_stderr(sys.argv[3])
         else:

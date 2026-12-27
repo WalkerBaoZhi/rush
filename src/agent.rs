@@ -75,6 +75,8 @@ impl Control<'_> {
     fn stopped(&self) -> Option<End> {
         if (self.cancelled)() {
             Some(End::Cancelled)
+        } else if output::closed() {
+            Some(End::OutputClosed)
         } else if self.budget.expired.get()
             || self.deadline.is_some_and(|limit| (self.now)() >= limit)
         {
@@ -87,6 +89,7 @@ impl Control<'_> {
 
 #[derive(Debug, PartialEq)]
 enum End {
+    OutputClosed,
     Complete,
     OverBudget,
     Failed,
@@ -100,6 +103,7 @@ enum End {
 impl End {
     fn report(self, stderr: io::Result<impl Write>) -> u8 {
         let (code, message) = match self {
+            Self::OutputClosed => (1, "输出管道已关闭"),
             Self::Complete => return 0,
             Self::OverBudget => (1, "任务超出请求、工具或上下文预算"),
             Self::Failed => (1, "模型请求失败"),
@@ -197,13 +201,25 @@ fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Resul
             return Ok(control.stopped().unwrap_or(end));
         }
         if let Some(scope) = files::Scope::for_task(task, permissions.mode) {
-            return match files::run(task, scope, &mut provider, &control, permissions) {
+            let mut facts = files::Facts::default();
+            let result = match files::run(
+                task,
+                scope,
+                &mut provider,
+                &control,
+                permissions,
+                &mut facts,
+            ) {
                 Ok(text) => match write_text(&mut stdout, &text) {
                     Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
                     Err(e) => Ok(failure(&control, e)),
                 },
                 Err(end) => Ok(control.stopped().unwrap_or(end)),
             };
+            if !matches!(result, Ok(End::Complete)) {
+                facts.report();
+            }
+            return result;
         }
         if let Err(end) = control.charge(&control.budget.requests) {
             return Ok(end);
@@ -238,6 +254,7 @@ fn write_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {
 // 不把可能含鉴权信息的底层错误直接打印给用户。
 fn failure(control: &Control<'_>, error: io::Error) -> End {
     control.stopped().unwrap_or(match error.kind() {
+        io::ErrorKind::BrokenPipe => End::OutputClosed,
         io::ErrorKind::Interrupted => End::Cancelled,
         io::ErrorKind::TimedOut => End::TimedOut,
         _ => End::Failed,
@@ -270,7 +287,9 @@ fn execute(
             Some(Ok(Event::Text(text))) => {
                 if let Err(error) = write_text(&mut stdout, &text) {
                     match error.kind() {
-                        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => {
+                        io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut => {
                             return Ok(failure(control, error));
                         }
                         _ => return Err(error),

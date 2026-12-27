@@ -253,7 +253,13 @@ with socket.socket() as sock:
         for keys, mode, contents in [(b'', b'auto', saved), (b'\x1b[Z', b'ask', saved),
                                       (b'', b'auto', multi)]:
             target.write_text(contents)
-            os.write(run.fd, b'@' + task.encode() + keys + b'\n')
+            column = 6
+            for ch in '@' + task:
+                column += 2 if ord(ch) > 127 else 1
+                run(ch.encode(), f'\x1b[{column}C'.encode())
+            if keys:
+                run(keys, f'\x1b[{column}C'.encode())
+            os.write(run.fd, b'\n')
             with sock.accept()[0] as conn, conn.makefile('rb') as stream:
                 conn.settimeout(2)
                 assert stream.readline().startswith(b'POST /v1/chat/completions ')

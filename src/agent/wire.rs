@@ -111,6 +111,12 @@ pub(super) struct Round {
     pub(super) extras: BTreeMap<usize, Value>,
 }
 
+impl Round {
+    pub(super) fn call_names(&self) -> impl Iterator<Item = &str> {
+        self.calls.values().map(|(_, name, _)| name.as_str())
+    }
+}
+
 pub(super) fn has_reasoning_detail(value: &Value) -> bool {
     value.as_object().is_some_and(|detail| {
         ["text", "summary", "data"].iter().any(|key| {

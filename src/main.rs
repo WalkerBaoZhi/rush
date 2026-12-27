@@ -49,7 +49,9 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互主提示符 @@onboard 初始化或编辑提供商，确认后联网验证并保存。
 增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
 增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。
-基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置，@@models（别名 @@model）联网选模型。
+基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置。
+@@doctor 检查连接和模型列表（不推理），@@doctor --full 经 yes 确认后验证推理（可能收费）。
+@@models（别名 @@model）联网选模型。
 @@models ID 持久切换，--session ID 临时切换，--reset 恢复默认，--current 查看当前模型，--refresh 刷新列表。
 交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
@@ -194,7 +196,9 @@ fn read_commands() -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
-                if !line.starts_with(b"@@onboard")
+                if !line.starts_with(b"@@doctor")
+                    && !line.starts_with(b"@@status")
+                    && !line.starts_with(b"@@onboard")
                     && !line.starts_with(b"@@provider")
                     && !matches!(line.as_slice(), b"@@models --reset" | b"@@model --reset")
                     && let Err(e) = session.refresh_selection()
@@ -264,7 +268,7 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
     match line {
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
         cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),
         cmd if matches!(
@@ -315,23 +319,36 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                     1
                 }));
         }
-        b"@@status" => match agent::summary(session.selection.as_ref()) {
-            Some(cfg) => writeln!(
-                io::stdout(),
-                "配置可用（未验证密钥）{}\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}\n认证 {}",
-                cfg.instance
-                    .map(|name| format!("\n提供商 {name}"))
-                    .unwrap_or_default(),
-                cfg.model,
-                cfg.endpoint,
-                cfg.mode,
-                cfg.auth
-            )?,
-            None => writeln!(
-                io::stdout(),
-                "Not configured：使用 @@onboard 初始化，或检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
-            )?,
-        },
+        b"@@doctor" | b"@@doctor --full" => {
+            return Ok(session
+                .doctor(line == b"@@doctor --full")
+                .unwrap_or_else(|e| {
+                    eprintln!("rush: 诊断启动失败，{e}");
+                    1
+                }));
+        }
+        b"@@status" => {
+            let active = session.selection.as_ref().filter(|view| view.fresh());
+            match agent::summary(active) {
+                Some(cfg) => writeln!(
+                    io::stdout(),
+                    "配置可用（未验证密钥）{}（{}），共 {} 个提供商\n协议 openai-chat\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}\n认证 {}\n@@doctor 检查连接和列表，@@doctor --full 验证推理（可能收费）",
+                    cfg.instance
+                        .map(|name| format!("\n提供商 {name}"))
+                        .unwrap_or_default(),
+                    cfg.origin,
+                    cfg.count,
+                    cfg.model,
+                    cfg.endpoint,
+                    cfg.mode,
+                    cfg.auth
+                )?,
+                None => writeln!(
+                    io::stdout(),
+                    "Not configured：使用 @@onboard 初始化或 @@connect 添加连接，或检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
+                )?,
+            }
+        }
         _ => {
             writeln!(io::stderr(), "rush: 不支持此管理命令或参数，请查看 @@help")?;
             return Ok(2);

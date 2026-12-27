@@ -4,6 +4,7 @@ use crate::{agent::models, shell::Session};
 const COMMANDS: &[&str] = &[
     "@@help",
     "@@status",
+    "@@doctor",
     "@@onboard",
     "@@models",
     "@@model",
@@ -33,6 +34,7 @@ pub(super) fn candidates(text: &str, session: &Session) -> Vec<String> {
     let mut add = |values: &[&str]| items.extend(values.iter().map(|s| s.to_string()));
     match args {
         [] => add(COMMANDS),
+        ["@@doctor"] => add(&["--full"]),
         ["@@providers" | "@@provider"] => add(&["show", "use", "remove"]),
         ["@@connect" | "@@login" | "@@disconnect" | "@@logout"]
         | ["@@providers" | "@@provider", "show" | "use" | "remove"] => {
@@ -96,7 +98,10 @@ mod tests {
     fn grammar() {
         let session = Session::default();
         let complete = |s: &str| candidates(s, &session);
-        assert_eq!(complete("@@").len(), 11);
+        assert_eq!(complete("@@").len(), 12);
+        assert_eq!(complete("@@doc"), ["tor"]);
+        assert_eq!(complete("@@doctor "), ["--full"]);
+        assert_eq!(complete("@@doctor --"), ["full"]);
         assert_eq!(complete("@@st"), ["atus"]);
         assert_eq!(complete("@@log"), ["@@login", "@@logout"]);
         assert_eq!(complete("@@pro"), ["vider"]);
@@ -104,7 +109,7 @@ mod tests {
             assert_eq!(complete(&format!("{cmd} ")), ["remove", "show", "use"]);
         }
         for line in [
-            "@@doctor",
+            "@@doctor --full ",
             "@@help ",
             "@@status ",
             "@@onboard ",

@@ -98,6 +98,8 @@ def check_models(shell, cfg, history):
                 assert not select.select([run.fd], [], [], .05)[0]
                 run(b'\x03')
             tab(b'@@st', b'atus')
+            tab(b"@@doc", b"tor")
+            tab(b"@@doctor --", b"full")
             tab(b'@@pro', b'vider')
             tab(b'@@providers sh', b'ow')
             tab(b'@@model --r', b'e')
@@ -114,7 +116,7 @@ def check_models(shell, cfg, history):
                          b'@@login $o', b'@@providers use office li'):
                 tab(line)
             fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 5, 16, 0, 0))
-            tab(b'@@', shown=b'@@connect  @@disconnect  @@help')
+            tab(b'@@', shown=b'@@connect  @@disconnect  @@doctor')
             fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
             type_line(b'@@he')
             run(b'\t', b'@@help\r\x1b[12C')
@@ -224,6 +226,13 @@ def check_models(shell, cfg, history):
                         run(key)
                         status(code)
                     assert slot.stat().st_atime_ns == 10**9
+                    assert '命中' in reply(start('@@doctor'), b'{"data":[{"id":"local-id"}]}')
+                    status(0)
+                    slot.chmod(0o644)
+                    run(b'@@doctor --full\n')
+                    status(1)
+                    assert not select.select([sock], [], [], 0)[0]
+                    slot.chmod(0o600)
                     for cmd in ('@@models', '@@models --refresh'):
                         assert 'listed' in reply(start(cmd), b'{"data":[{"id":"listed"}]}', keys=b'\x1b')
                     slot.unlink()
@@ -576,12 +585,19 @@ actions=["run_command"]
                         assert saved['agent'] == dict(provider='office', model='local-id')
                         if choice == b'ask':
                             assert cfg.read_text() == text
+                            info = run(b'@@status\n').decode()
+                            assert '仅人工审批' in info and '默认权限 Auto' in info
+                            data = reply(start('@@doctor', '/target/models'), found)
+                            assert '会话临时覆盖' in data and '仅人工审批' in data
+                            status(0)
                         run(b'@@models --reset\n')
                     else:
                         assert saved['agent'] == dict(provider='other', model='next')
                     if choice == b'yes' or not temporary:
                         assert len(saved['permissions']['trust']) == (2 if choice == b'yes' else 1)
             configure(key=None)
+            assert '无认证' in reply(start('@@doctor', authenticated=False), b'{"data":[{"id":"local-id"}]}')
+            status(0)
             data = reply(start(authenticated=False), b'{"data":[{"id":"one"}],"has_more":true}')
             assert '不完整' in data and '当前模型未出现' in data
             status(0)
@@ -634,23 +650,25 @@ actions=["run_command"]
                             '-keyout', 'key', '-out', 'cert'], check=True, capture_output=True)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain('cert', 'key')
-            os.write(run.fd, b'@@models\n')
-            with sock.accept()[0] as conn:
-                conn.settimeout(2)
-                try:
-                    context.wrap_socket(conn, server_side=True)
-                    raise AssertionError('trusted self-signed certificate')
-                except ssl.SSLError:
-                    pass
-            data = run()
-            assert 'TLS 握手失败'.encode() in data, data
-            status(1)
-            with socket.socket() as refused:
-                refused.bind(('127.0.0.1', 0))
-                configure()
-                cfg.write_text(cfg.read_text().replace(host, '127.0.0.1:%d' % refused.getsockname()[1]))
-                assert '连接'.encode() in run(b'@@models\n')
-            status(1)
+            for command in (b'@@models\n', b'@@doctor --full\n'):
+                configure(scheme='https')
+                os.write(run.fd, command)
+                with sock.accept()[0] as conn:
+                    conn.settimeout(2)
+                    try:
+                        context.wrap_socket(conn, server_side=True)
+                        raise AssertionError('trusted self-signed certificate')
+                    except ssl.SSLError:
+                        pass
+                data = run()
+                assert 'TLS 握手失败'.encode() in data, data
+                status(1)
+                with socket.socket() as refused:
+                    refused.bind(('127.0.0.1', 0))
+                    configure()
+                    cfg.write_text(cfg.read_text().replace(host, '127.0.0.1:%d' % refused.getsockname()[1]))
+                    assert '连接'.encode() in run(command)
+                status(1)
             for bad in ('missing', 'broken', 'unsafe'):
                 configure()
                 if bad == 'missing':
@@ -659,7 +677,7 @@ actions=["run_command"]
                     cfg.write_text('private="')
                 else:
                     cfg.chmod(0o666)
-                for cmd in (b'@@models --current', b'@@models'):
+                for cmd in (b'@@models --current', b'@@models', b'@@doctor'):
                     data = run(cmd+b'\n')
                     assert '配置'.encode() in data and b'private' not in data
                     status(1)

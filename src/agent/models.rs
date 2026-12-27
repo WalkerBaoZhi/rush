@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
-const LIMITS: chat::Limits = chat::Limits {
+pub(super) const LIMITS: chat::Limits = chat::Limits {
     connect: Duration::from_secs(3),
     idle: Duration::from_secs(3),
     total: Duration::from_secs(6),
@@ -202,7 +202,7 @@ fn confirm(cfg: &Config, reason: &str) -> bool {
     approval::confirm(&ctl, 0, &preview) == Some(true)
 }
 
-enum Failure {
+pub(super) enum Failure {
     Unsupported(u16),
     Timeout,
     Cancelled,
@@ -231,7 +231,7 @@ fn network(e: reqwest::Error) -> Failure {
     Failure::Error("模型列表连接或传输失败，请检查端点".into())
 }
 
-async fn fetch(cfg: &Config) -> Result<Listing, Failure> {
+pub(super) async fn fetch(cfg: &Config) -> Result<Listing, Failure> {
     let client = chat::client(reqwest::Client::builder(), &LIMITS)
         .map_err(|_| Failure::Error("无法初始化网络客户端".into()))?;
     let url = chat::endpoint_url(cfg, chat::Endpoint::Models)
@@ -272,6 +272,9 @@ async fn fetch(cfg: &Config) -> Result<Listing, Failure> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Query<'a> {
+    Doctor {
+        full: bool,
+    },
     Onboard(&'a std::fs::File),
     Verify,
     List {
@@ -285,6 +288,9 @@ pub(crate) fn models(
     view: &config::selection::View,
     query: Query<'_>,
 ) -> io::Result<u8> {
+    if let Query::Doctor { full } = query {
+        return config::doctor::run(delivery, view, full);
+    }
     let cfg = match config::load(delivery, Some(view)) {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -321,7 +327,7 @@ pub(super) fn discover(cfg: Config, query: Query<'_>) -> io::Result<u8> {
             let (file, render) = match query {
                 Query::Onboard(file) => (file, false),
                 Query::List { file, enhanced } => (file, !enhanced || page.ids.is_empty()),
-                Query::Verify => return Ok(page),
+                Query::Verify | Query::Doctor { .. } => return Ok(page),
             };
             serde_json::to_writer(file, &page)
                 .map_err(|_| Failure::Error("无法传递模型列表".into()))?;

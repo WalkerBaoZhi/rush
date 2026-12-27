@@ -62,6 +62,13 @@ def shell(term='xterm', root=home / "config"):
         os.close(fd)
 
 
+if len(sys.argv) > 2 and sys.argv[2] == 'doctor':
+    from doctor import check_doctor
+    config.write_text('history=file\n')
+    check_doctor(shell, config.with_suffix('.toml'), history)
+    sys.exit(0)
+
+
 if len(sys.argv) > 2 and sys.argv[2] == 'onboard':
     check_onboard(shell, history)
     sys.exit(0)

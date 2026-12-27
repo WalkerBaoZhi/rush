@@ -247,6 +247,10 @@ def check_onboard(shell, history):
                 status(0)
                 request(key, command=b'@@models --session first\n')
                 run()
+                request(key, command=b'@@doctor\n')
+                info = run()
+                assert key not in info and '会话临时覆盖'.encode() in info
+                status(0)
                 run(b'@@disconnect local\n', prompt)
                 run(b'yes\n')
                 run(b'@@models\n')

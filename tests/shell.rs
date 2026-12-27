@@ -810,6 +810,28 @@ fn invalid_executable_never_falls_back_to_an_interpreter() {
 }
 
 #[test]
+fn doctor() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "doctor",
+        ],
+        b"",
+        &[],
+        "25s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn onboard_wizard() {
     let s = Sandbox::new();
     let out = s.launch_timed(

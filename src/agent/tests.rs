@@ -26,6 +26,23 @@ impl Provider for FakeProvider {
     }
 }
 
+#[test]
+fn doctor_requires_complete_text_stream_without_retry() {
+    for (events, accepted) in [
+        (vec![Event::Text("OK".into()), Event::Done], true),
+        (vec![Event::Text("OK".into())], false),
+        (vec![Event::ToolCall, Event::Done], false),
+        (vec![Event::Text("\u{202e}".into()), Event::Done], false),
+    ] {
+        let mut provider = FakeProvider {
+            events: events.into_iter().map(Ok).collect(),
+            ..Default::default()
+        };
+        assert_eq!(config::doctor::probe(&mut provider).is_ok(), accepted);
+        assert_eq!(provider.requests, ["Reply OK."]);
+    }
+}
+
 fn control() -> Control<'static> {
     Control {
         cancelled: &|| false,

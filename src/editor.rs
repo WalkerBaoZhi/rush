@@ -13,6 +13,7 @@ use std::path::Path;
 use std::{env, fs, io};
 use unicode_width::UnicodeWidthChar;
 
+mod completion;
 pub(crate) mod hidden;
 pub(crate) mod menu;
 
@@ -295,9 +296,16 @@ impl Editor {
                         .map_or_else(|| draft.clone(), |s| s.as_bytes().to_vec());
                     pos = line.len();
                 }
-                9 if mode == Prefix::Shell && self.settings.completion && pos == line.len() => {
+                9 if !matches!(mode, Prefix::Agent(_))
+                    && self.settings.completion
+                    && pos == line.len() =>
+                {
                     if let Ok(text) = std::str::from_utf8(&line) {
-                        let matches = candidates(text);
+                        let matches = if primary && mode == Prefix::Config {
+                            completion::candidates(text, session)
+                        } else {
+                            candidates(text)
+                        };
                         if let [suffix] = matches.as_slice() {
                             line.extend_from_slice(suffix.as_bytes());
                             pos = line.len();

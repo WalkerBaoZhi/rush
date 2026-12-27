@@ -139,7 +139,37 @@ pub(in crate::agent) fn local(view: Option<&View>) -> Result<(Config, Source), &
     effective(document(&text)?, view)
 }
 
+// 名称和列表归属必须取自同一份只读快照。旧配置已规范化为 default。
+pub(crate) fn completion_data<'a>(
+    selection: Option<&View>,
+    listing: Option<&'a (View, models::Listing)>,
+    target: Option<&str>,
+) -> Option<(Vec<String>, &'a [String])> {
+    let snapshot = Snapshot::load().ok()?;
+    let providers = snapshot.draft.get("providers")?.as_table()?;
+    let default = snapshot.draft.get("agent")?.get("provider")?.as_str()?;
+    let ids = listing.and_then(|(previous, page)| {
+        let stamp = snapshot.stamp();
+        if previous.stamp != stamp {
+            return None;
+        }
+        let wanted = match (target, selection) {
+            (Some(name), _) => name,
+            (None, Some(view)) if view.stamp != stamp => return None,
+            (None, Some(view)) => view.instance(default),
+            (None, None) => default,
+        };
+        (previous.instance(default) == wanted && providers.contains_key(wanted))
+            .then_some(page.ids.as_slice())
+    });
+    Some((providers.keys().cloned().collect(), ids.unwrap_or_default()))
+}
+
 impl View {
+    fn instance<'a>(&'a self, default: &'a str) -> &'a str {
+        self.target.as_ref().map_or(default, |t| t.0.as_str())
+    }
+
     pub(crate) fn resolve(
         &self,
         id: &str,

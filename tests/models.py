@@ -1,4 +1,6 @@
 """D5 and D7 in the isolated editor PTY fixture."""
+import fcntl
+import struct
 import json
 import os
 from pathlib import Path
@@ -63,6 +65,110 @@ def check_models(shell, cfg, history):
             assert all(x not in data.lower() for x in (token, 'authorization', 'private'))
             return data
 
+        def type_line(line):
+            for i, byte in enumerate(line, 7):
+                run(bytes([byte]), f'\x1b[{i}C'.encode())
+
+        def tab(line, suffix=b'', shown=b''):
+            type_line(line)
+            expected = line + suffix
+            data = run(b'\t', f'\x1b[{6+len(expected)}C'.encode())
+            assert b'rush> ' + expected + b'\r' in data, data
+            assert not any(x in data for x in (token.encode(), host.encode(), b'rush:')), data
+            if not shown:
+                assert b"CONFIG MODE" not in data, data
+            if shown:
+                assert shown in data and b'CONFIG MODE' in data.split(shown)[-1], data
+            run(b'\x03')
+            return data
+
+        configure(multi=True)
+        with shell('dumb') as run:
+            run()
+            data = run(b'@@st\t\n')
+            assert b'@@status' not in data and b'CONFIG MODE' not in data, data
+        with shell() as run:
+            run()
+            before = history.read_bytes()
+            for line in (b'@pro', b'@@st'):
+                type_line(line)
+                if line.startswith(b'@@'):
+                    run(b'\x1b[D', b'\x1b[9C')
+                os.write(run.fd, b'\t')
+                assert not select.select([run.fd], [], [], .05)[0]
+                run(b'\x03')
+            tab(b'@@st', b'atus')
+            tab(b'@@pro', b'vider')
+            tab(b'@@providers sh', b'ow')
+            tab(b'@@model --r', b'e')
+            tab(b'@@model --re', shown=b'--refresh  --reset')
+            tab(b'@@models --c', b'urrent')
+            tab(b'@@provider remove ot', b'her')
+            tab(b'@@providers show of', b'fice')
+            tab(b'@@providers use o', shown=b'office  other')
+            for alias in (b'connect', b'login', b'disconnect', b'logout'):
+                tab(b'@@'+alias+b' of', b'fice')
+            tab(b'@@models ot', b'her/')
+            tab(b'@@model --session of', b'fice/')
+            for line in (b'@@model --session --', b'@@help pro', b'@@unknown pro',
+                         b'@@login $o', b'@@providers use office li'):
+                tab(line)
+            fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 5, 16, 0, 0))
+            tab(b'@@', shown=b'@@connect  @@disconnect  @@help')
+            fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+            type_line(b'@@he')
+            run(b'\t', b'@@help\r\x1b[12C')
+            assert b'Tab' in run(b'\n')
+            assert history.read_bytes() == before
+            configure()
+            tab(b'@@login d', b'efault')
+            tab(b'@@model d', b'efault/')
+            cfg.chmod(0o666)
+            tab(b'@@login d')
+            cfg.chmod(0o600)
+            with cfg.open('a') as out:
+                out.write('#' * 65537)
+            tab(b'@@login d')
+            cfg.write_text('invalid = [')
+            tab(b'@@login d')
+            configure()
+            backup = cfg.with_suffix('.saved')
+            cfg.rename(backup)
+            tab(b'@@login d')
+            cfg.symlink_to(backup)
+            tab(b'@@login d')
+            cfg.unlink()
+            backup.rename(cfg)
+            assert not select.select([sock], [], [], 0)[0]
+
+            configure(multi=True)
+            cfg.write_text(cfg.read_text().replace('"http://127.0.0.1"', f'"http://{host}/target"')
+                           .replace('MISSING', 'D5_KEY'))
+            type_line(b'@@models')
+            conn = start('')
+            ids = ['listed', 'li$bad', 'li\u202ebad', 'li\x1bbad', '--reset', 'https://example.invalid']
+            reply(conn, json.dumps(dict(data=[dict(id=i) for i in ids])).encode(), keys=b'\x1b')
+            tab(b'@@models li', b'sted')
+            tab(b'@@model --session li', b'sted')
+            tab(b'@@model --session --')
+            tab(b'@@provider use office li', b'sted')
+            tab(b'@@providers use other li')
+            tab(b'@@model ht')
+            assert not select.select([sock], [], [], 0)[0]
+            type_line(b'@@model --session other/next')
+            reply(start('', '/target/models'), b'{"data":[{"id":"next"}]}')
+            tab(b'@@model li')
+            tab(b'@@providers use office li', b'sted')
+            type_line(b'@@model --reset')
+            run(b'\n')
+            tab(b'@@model li', b'sted')
+            with cfg.open('a') as out:
+                out.write('# changed\n')
+            tab(b'@@model li')
+            tab(b'@@providers use office li')
+            assert not select.select([sock], [], [], 0)[0]
+            assert history.read_bytes() == before
+
         for term, multi in [('dumb', False), ('xterm', False), ('xterm', True)]:
             configure(key='MISSING', multi=multi)
             with shell(term) as run:
@@ -107,6 +213,7 @@ def check_models(shell, cfg, history):
                     slot.touch(mode=0o600)
                     slot.write_text(token)
                     os.utime(slot, (1, 1))
+                    tab(b"@@login of", b"fice")
                     assert token.encode() not in run(b'@@status\n')
                     assert b'local-id' in run(b'@@models --current\n')
                     assert b'AUTO MODE - local-id' in run(b'@\x7f\n')

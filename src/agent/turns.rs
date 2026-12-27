@@ -156,6 +156,7 @@ const ARG: &str = r#"{"text":"x"}"#;
 #[cfg(test)]
 fn control() -> Control<'static> {
     Control {
+        budget: Default::default(),
         now: &Instant::now,
         cancelled: &|| false,
         deadline: None,

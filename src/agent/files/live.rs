@@ -1,12 +1,6 @@
 //! 正式 -a 工具任务。受限模式的路径只来自任务，模型只能提议操作，审批不进入模型历史。
 use super::{Action, Control, End, Gate, Workspace, command, permitted, replace};
-use crate::agent::{
-    approval::confirm,
-    chat::Chat,
-    failure, output,
-    turns::{CALLS, Turn},
-    wire,
-};
+use crate::agent::{approval::confirm, chat::Chat, failure, output, turns::Turn, wire};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -18,16 +12,54 @@ use std::{
 
 use crate::agent::permissions::{self, Mode, Permissions};
 const WC: &str = "/usr/bin/wc";
-const MAX_LINES: usize = 256;
-const REQUESTS: usize = 7;
+pub(super) const MAX_LINES: usize = 256;
+const RESULT_BYTES: usize = 8192;
+
+fn bounded(result: String) -> String {
+    if result.len() > RESULT_BYTES || result.lines().count() > MAX_LINES {
+        "[truncated]".into()
+    } else {
+        result
+    }
+}
+
+// 每组从 assistant 开始，包含该轮所有结果。保守保留写入与命令，直到任务结束。
+fn trim(messages: &mut Vec<Value>, limit: usize) -> Result<(), End> {
+    while serde_json::to_vec(messages).map_err(|_| End::Failed)?.len() > limit {
+        let starts: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"] == "assistant").then_some(i))
+            .collect();
+        let pair = starts
+            .windows(2)
+            .find(|w| {
+                messages[w[0]]["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| {
+                        calls.iter().all(|c| {
+                            matches!(
+                                c["function"]["name"].as_str(),
+                                Some("read_file" | "search_text")
+                            )
+                        })
+                    })
+            })
+            .ok_or(End::OverBudget)?;
+        messages.drain(pair[0]..pair[1]);
+    }
+    Ok(())
+}
 
 fn leaks(value: &Value, chat: &Chat<'_>) -> bool {
     match value {
-        Value::String(s) => chat.contains_key(s),
+        Value::String(s) => {
+            chat.contains_key(s) || s.chars().any(crate::agent::unsafe_control) || sensitive(s)
+        }
         Value::Array(items) => items.iter().any(|v| leaks(v, chat)),
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(k, v)| chat.contains_key(k) || leaks(v, chat)),
+        Value::Object(fields) => fields.iter().any(|(k, v)| {
+            k.chars().any(crate::agent::unsafe_control) || chat.contains_key(k) || leaks(v, chat)
+        }),
         _ => chat.contains_key(&value.to_string()),
     }
 }
@@ -509,7 +541,10 @@ pub(in crate::agent) fn run(
     let mut seen = HashSet::new();
     let mut evidence = Evidence::default();
     let mut used = 0;
-    for round in 0..REQUESTS {
+    let budget = &control.budget;
+    loop {
+        trim(&mut messages, crate::agent::chat::CONTEXT)?;
+        control.charge(&budget.requests)?;
         if let Some(end) = control.stopped() {
             return Err(end);
         }
@@ -524,23 +559,31 @@ pub(in crate::agent) fn run(
         {
             crate::agent::observe(crate::agent::REASONED)
         }
-        let turn = wire::decode(&response, &mut seen, control, CALLS - used, |name, raw| {
-            let call = Call::parse_for(&cwd, &paths, name, raw, full)?;
-            if scope.listing
-                && !matches!(
-                    &call.tool,
-                    Tool::RunCommand {program, args, stdin_file:None}
-                    if program == "/usr/bin/ls" && args == &["-1"]
-                )
-            {
-                return Err(End::ToolRejected);
-            }
-            Ok(call)
-        })?;
+        let turn = wire::decode(
+            &response,
+            &mut seen,
+            control,
+            budget.tools.get(),
+            |name, raw| {
+                let call = Call::parse_for(&cwd, &paths, name, raw, full)?;
+                if scope.listing
+                    && !matches!(
+                        &call.tool,
+                        Tool::RunCommand {program, args, stdin_file:None}
+                        if program == "/usr/bin/ls" && args == &["-1"]
+                    )
+                {
+                    return Err(End::ToolRejected);
+                }
+                Ok(call)
+            },
+        )?;
         let ws = Workspace {
             full,
             root: root.try_clone().map_err(|_| End::Failed)?,
-            reject: &|s| chat.contains_key(s) || sensitive(s),
+            reject: &|s| {
+                chat.contains_key(s) || sensitive(s) || s.chars().any(crate::agent::unsafe_control)
+            },
             readable: &paths,
             max_bytes: 8192,
             max_lines: MAX_LINES,
@@ -568,30 +611,36 @@ pub(in crate::agent) fn run(
                     .map_err(|_| End::Failed)?;
                     return Err(End::Unverified);
                 }
-                if used > 0 && round > 0 {
+                if used > 0 {
                     crate::agent::observe(crate::agent::TOOL_LOOP)
                 }
                 return Ok(text);
             }
-            Turn::Calls(c) if round + 1 < REQUESTS => c,
-            _ => return Err(End::ToolRejected),
+            Turn::Calls(c) if budget.requests.get() > 0 => c,
+            _ => return Err(End::OverBudget),
         };
-        if response
-            .reasoning
-            .as_deref()
-            .is_some_and(|s| chat.contains_key(s))
-            || response
-                .details
-                .iter()
-                .chain(response.extras.values())
-                .any(|v| leaks(v, chat))
+        if response.reasoning.as_deref().is_some_and(|s| {
+            chat.contains_key(s) || s.chars().any(crate::agent::unsafe_control) || sensitive(s)
+        }) || response
+            .details
+            .iter()
+            .chain(response.extras.values())
+            .any(|v| leaks(v, chat))
         {
             return Err(End::ToolRejected);
         }
         // 整批做完参数、敏感信息和操作顺序检查后才允许首次审批。
         let mut read = evidence.read.clone();
         for (id, call) in &calls {
-            if gate.denied(&call.name) || chat.contains_key(&call.raw) || chat.contains_key(id) {
+            if gate.denied(&call.name)
+                || chat.contains_key(&call.raw)
+                || chat.contains_key(id)
+                || id.chars().any(char::is_control)
+                || leaks(
+                    &serde_json::from_str(&call.raw).map_err(|_| End::Failed)?,
+                    chat,
+                )
+            {
                 return Err(End::ToolRejected);
             }
             match &call.tool {
@@ -612,7 +661,8 @@ pub(in crate::agent) fn run(
             }
             evidence.verify(&ws)?;
             gate.select(&call.name);
-            let result = evidence.perform(&ws, &mut gate, control, call)?;
+            control.charge(&budget.tools)?;
+            let result = bounded(evidence.perform(&ws, &mut gate, control, call)?);
             if chat.contains_key(&result) || sensitive(&result) {
                 return Err(End::ToolRejected);
             }
@@ -650,7 +700,6 @@ pub(in crate::agent) fn run(
         messages.push(assistant);
         messages.extend(results);
     }
-    Err(End::Failed)
 }
 
 #[cfg(test)]
@@ -718,4 +767,22 @@ mod tests {
             assert!(Call::parse(Path::new("/work"), &["x"], name, raw).is_err());
         }
     }
+}
+
+#[test]
+fn result_limits_and_pinned_context() {
+    assert_eq!(bounded("x".repeat(RESULT_BYTES + 1)), "[truncated]");
+    assert_eq!(bounded("x\n".repeat(MAX_LINES + 1)), "[truncated]");
+    assert_eq!(bounded("x".repeat(RESULT_BYTES)).len(), RESULT_BYTES);
+    let mut m = vec![json!({"role":"system"}), json!({"role":"user"})];
+    for name in ["replace_text", "read_file", "search_text"] {
+        m.push(json!({"role":"assistant","tool_calls":[{"function":{"name":name}}]}));
+        m.push(json!({"role":"tool","content":name}));
+    }
+    let limit = serde_json::to_vec(&m).unwrap().len() - 1;
+    trim(&mut m, limit).unwrap();
+    assert_eq!(m.len(), 6);
+    assert_eq!(m[3]["content"], "replace_text");
+    assert_eq!(m[5]["content"], "search_text");
+    assert_eq!(trim(&mut m, 1), Err(End::OverBudget));
 }

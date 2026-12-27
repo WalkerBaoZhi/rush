@@ -140,7 +140,7 @@ pub(super) fn run_command(
             command_root,
             stdin,
             control,
-            Duration::from_secs(3),
+            control.budget.command,
         )
     };
     gate.perform(control, action, ask, |_| Ok(launch()))
@@ -195,7 +195,7 @@ fn execute(
     if let Some(end) = control.stopped() {
         return Err(Failure::Stopped(end));
     }
-    let start = Instant::now();
+    let start = (control.now)();
     let mut child = cmd.spawn().map_err(|e| Failure::Spawn(e.kind()))?;
     let group = Pid::from_raw(child.id() as i32);
     let result = monitor(&mut child, group, control, start, limit);
@@ -242,9 +242,9 @@ fn monitor(
             Err(e) => return Err(e.into()),
         };
         if stopped.is_none() {
-            stopped = control
-                .stopped()
-                .or_else(|| (start.elapsed() >= limit).then_some(End::TimedOut));
+            stopped = control.stopped().or_else(|| {
+                ((control.now)().duration_since(start) >= limit).then_some(End::TimedOut)
+            });
         }
         let done = exited && stdout.eof && stderr.eof;
         if term.is_none() && (stopped.is_some() || exited) {
@@ -272,18 +272,29 @@ impl Report {
         if let Some(end) = self.stopped {
             return Err(end);
         }
-        if !self.stdout.eof
-            || !self.stderr.eof
-            || self.stdout.omitted != 0
-            || self.stderr.omitted != 0
-        {
+        if !self.stdout.eof || !self.stderr.eof {
             return Err(End::Unverified);
+        }
+        if self.stdout.omitted != 0 || self.stderr.omitted != 0 {
+            return Ok((self.status.success(), "[truncated]".into()));
         }
         let decode = |mut stream: Capture| {
             stream.head.extend(stream.tail);
-            String::from_utf8(stream.head).map_err(|_| End::ToolRejected)
+            let text = String::from_utf8(stream.head).map_err(|_| End::ToolRejected)?;
+            if text.chars().any(crate::agent::unsafe_control) {
+                return Err(End::ToolRejected);
+            }
+            Ok(text)
         };
-        Ok((self.status.success(),serde_json::json!({"exit":self.status.code(),"stdout":decode(self.stdout)?,"stderr":decode(self.stderr)?}).to_string()))
+        let stdout = decode(self.stdout)?;
+        let stderr = decode(self.stderr)?;
+        let result = if stdout.lines().count() + stderr.lines().count() > super::live::MAX_LINES {
+            "[truncated]".into()
+        } else {
+            serde_json::json!({"exit":self.status.code(),"stdout":stdout,"stderr":stderr})
+                .to_string()
+        };
+        Ok((self.status.success(), result))
     }
 
     pub(super) fn count(self) -> Result<Option<usize>, End> {

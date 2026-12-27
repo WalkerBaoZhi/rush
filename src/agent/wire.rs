@@ -100,7 +100,7 @@ impl<'de> serde::de::Visitor<'de> for PayloadVisitor {
 }
 
 const THINK: usize = 128 * 1024;
-const TOTAL: usize = 2 * 1024 * 1024;
+pub(super) const TOTAL: usize = 2 * 1024 * 1024;
 
 #[derive(Default, Clone)]
 pub(super) struct Round {
@@ -294,6 +294,9 @@ pub(super) fn decode<T>(
     parse: impl Fn(&str, &str) -> Result<T, End>,
 ) -> Result<Turn<T>, End> {
     let round = source.parsed()?;
+    if round.calls.len() > remaining {
+        return Err(End::OverBudget);
+    }
     let calls = round
         .calls
         .iter()

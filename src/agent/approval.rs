@@ -259,6 +259,7 @@ pub(super) fn challenge(
     preview: &str,
     switch: bool,
 ) -> Option<Answer> {
+    let start = (control.now)();
     let limit = if switch { 16 * 1024 } else { 2048 };
     if preview.len() > limit || control.deadline.is_none() {
         return None;
@@ -275,7 +276,7 @@ pub(super) fn challenge(
         .read_exact(&mut random)
         .ok()?;
     let answer = format!("yes {number} {:08x}\n", u32::from_ne_bytes(random));
-    if !foreground(&tty) || control.stopped().is_some() {
+    if !foreground(&tty) || control.approval_expired(start) {
         return None;
     }
     let manual = answer.replacen("yes", "ask", 1);
@@ -290,12 +291,12 @@ pub(super) fn challenge(
     }
     let mut line = [0; 128];
     loop {
-        if control.stopped().is_some() || !foreground(&tty) {
+        if control.approval_expired(start) || !foreground(&tty) {
             return None;
         }
         match tty.read(&mut line) {
             Ok(n) => {
-                if !foreground(&tty) || control.stopped().is_some() {
+                if !foreground(&tty) || control.approval_expired(start) {
                     return None;
                 }
                 return Some(if line.get(..n) == Some(answer.as_bytes()) {
@@ -317,6 +318,7 @@ pub(super) fn challenge(
 #[test]
 fn policy_and_one_shot_preview() {
     let control = Control {
+        budget: Default::default(),
         now: &std::time::Instant::now,
         cancelled: &|| false,
         deadline: None,
@@ -369,6 +371,10 @@ fn controlling_terminal() {
     if let Ok(case) = std::env::var("RUSH_B2_CHILD") {
         let start = Instant::now();
         let control = Control {
+            budget: super::Budget {
+                approval: Duration::from_millis(if case == "short" { 200 } else { 3000 }),
+                ..Default::default()
+            },
             now: &Instant::now,
             cancelled: &|| case == "cancel" && start.elapsed() >= Duration::from_millis(300),
             deadline: Some(
@@ -387,14 +393,15 @@ fn controlling_terminal() {
             match case.as_str() {
                 "accept" => Ok(()),
                 "cancel" => Err(End::Cancelled),
-                "timeout" => Err(End::TimedOut),
+                "short" | "timeout" => Err(End::TimedOut),
                 _ => Err(End::ToolRejected),
             }
         );
         return;
     }
     assert!(
-        Command::new("/usr/bin/python3")
+        Command::new("/usr/bin/timeout")
+            .args(["20s", "/usr/bin/python3"])
             .args(["-I", "-c", include_str!("../../tests/approval.py")])
             .arg(std::env::current_exe().unwrap())
             .status()
@@ -406,6 +413,7 @@ fn controlling_terminal() {
 #[test]
 fn d9_deny_precedes_all_modes() {
     let ctl = Control {
+        budget: Default::default(),
         cancelled: &|| false,
         now: &std::time::Instant::now,
         deadline: None,

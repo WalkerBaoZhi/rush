@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+pub(super) const CONTEXT: usize = 128 * 1024;
 pub(super) struct Limits {
     pub connect: Duration,
     pub idle: Duration,
@@ -29,6 +30,7 @@ pub(super) struct Chat<'a> {
     config: Config,
     client: Client,
     runtime: &'a Runtime,
+    pub(super) deadline: Option<std::time::Instant>,
     interrupt: Signal,
     pub(super) escape: Escape,
 }
@@ -91,6 +93,7 @@ impl<'a> Chat<'a> {
             config,
             client,
             runtime,
+            deadline: None,
             interrupt,
             escape: Escape::Disabled,
         })
@@ -121,6 +124,11 @@ impl<'a> Chat<'a> {
         body: serde_json::Value,
         deadline: Option<std::time::Instant>,
     ) -> io::Result<reqwest::Response> {
+        if serde_json::to_vec(&body["messages"])?.len() > CONTEXT
+            || self.contains_key(&body.to_string())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let url = endpoint_url(&self.config, Endpoint::Chat)?;
         writeln!(
             super::output::stderr()?,
@@ -135,9 +143,10 @@ impl<'a> Chat<'a> {
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
         }
-        if let Some(limit) = deadline {
+        if let Some(limit) = deadline.or(self.deadline) {
             let left = limit
                 .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
                 .ok_or(io::ErrorKind::TimedOut)?;
             request = request.timeout(left);
         }
@@ -230,6 +239,7 @@ impl Chat<'_> {
         mut response: reqwest::Response,
     ) -> impl Iterator<Item = io::Result<Event>> + '_ {
         let mut decoder = Decoder::default();
+        let mut remaining = super::wire::TOTAL;
         let mut bytes = None;
         // SSE 事件可在凭据的任意位置分段。只暂存与凭据前缀匹配的尾部。
         let mut pending = String::new();
@@ -287,7 +297,13 @@ impl Chat<'_> {
                     }
                 }
                 match self.wait(response.chunk()) {
-                    Ok(Some(chunk)) => bytes = Some(chunk.into_iter()),
+                    Ok(Some(chunk)) => {
+                        if chunk.len() > remaining {
+                            return Some(Err(io::ErrorKind::InvalidData.into()));
+                        }
+                        remaining -= chunk.len();
+                        bytes = Some(chunk.into_iter())
+                    }
                     Ok(None) => return None,
                     Err(e) => return Some(Err(e)),
                 }

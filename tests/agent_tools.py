@@ -37,6 +37,7 @@ def calls(*batch):
 SIGNATURE = dict(google=dict(thought_signature='hidden-signature'))
 DETAILS = [dict(text='hidden-first'), dict(data='hidden-second')]
 REJECT = {
+    'reason_control': event(dict(reasoning_content='hidden-\x1b[2J')),
     'reason_key': event(dict(reasoning_content='fixture-key')),
     'details_key': event(dict(reasoning_details=[dict(text='fixture-key')])),
     'oversize': event(dict(reasoning_content='x'*45000))*3,
@@ -74,14 +75,21 @@ def serve(listener, step, responses, task, history, case):
         messages = body['messages']
         assert messages[0]['role'] == 'system'
         assert messages[1] == dict(role='user', content=task)
-        assert len(messages) == 2 + step + sum(map(len, history[:step]))
+        if case == 'trim' and step >= 2:
+            history = history[1:]
+            visible = step - 1
+        else:
+            visible = step
+        assert len(messages) == 2 + visible + sum(map(len, history[:visible]))
         offset = 2
-        for turn in history[:step]:
+        for turn in history[:visible]:
             assistant = messages[offset]
             assert assistant['role'] == 'assistant' and assistant['content'] is None
             assert len(assistant['tool_calls']) == len(turn)
             first = offset == 2
             expected = {}
+            if case == 'trim' and first:
+                expected['reasoning_content'] = 'x'*72000
             if first and case in ('deepseek', 'review_allow'):
                 expected['reasoning_content'] = 'hidden-' + '思'*6000
             if first and case == 'router':
@@ -119,8 +127,23 @@ def run(case, root, listener, env):
     if case in ('deepseek', 'review_allow'):
         responses[0] = (event(dict(reasoning_content='hidden-'))
                         + event(dict(reasoning_content='思', tool_calls=[]))*6000 + responses[0])
+    if case == 'marker':
+        responses = [calls(read), answer]
+        history = [[('r', '[truncated]')]]
+    if case in ('exact', 'exhausted'):
+        responses = [calls((str(i), *read[1:])) for i in range(5)]
+        responses += [calls(count), answer if case == 'exact' else calls(edit)]
+        history = [[(str(i), '[[1,"helo"]]')] for i in range(5)] + [[('c', '5')]]
+    if case == 'pinned':
+        responses[0] = event(dict(reasoning_content='x'*43690))*3 + responses[0]
+    if case == 'trim':
+        for i in range(2):
+            responses[i] = event(dict(reasoning_content='x'*36000))*2 + responses[i]
     if case == 'router':
         responses[0] = b''.join(event(dict(reasoning_details=[d])) for d in DETAILS) + responses[0]
+    if case == 'marker':
+        file.write_bytes(b'"'*5000)
+        before = file.read_bytes()
     if case in ('gemini', 'extra_key'):
         extra = SIGNATURE if case == 'gemini' else dict(data='fixture-key')
         responses[0] = responses[0].replace(b'"id": "r"', b'"id": "r", "extra_content": '+json.dumps(extra).encode())
@@ -129,8 +152,9 @@ def run(case, root, listener, env):
     elif case in REJECT:
         responses[0] = REJECT[case] + responses[0]
     requests, approvals, status = {
-        **dict.fromkeys(REJECT, (1, 0, 1)), 'extra_key': (1, 0, 1),
-        **dict.fromkeys(('deepseek', 'gemini', 'router'), (4, 6, 0)),
+        **dict.fromkeys(REJECT, (1, 0, 1)), 'extra_key': (1, 0, 1), 'pinned': (1, 2, 1),
+        **dict.fromkeys(('trim', 'deepseek', 'gemini', 'router'), (4, 6, 0)),
+        'marker': (2, 1, 1), 'exact': (7, 7, 0), 'exhausted': (7, 7, 1),
         'review_allow': (4, 0, 0), 'review_deny': (3, 0, 1), 'review_unknown': (3, 0, 1),
         'same_model': (0, 0, 1), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
         'wrong_model': (1, 0, 1), 'wrong_workspace': (1, 0, 1), 'wrong_endpoint': (1, 0, 1),
@@ -216,7 +240,7 @@ def run(case, root, listener, env):
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
             expected = {'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
-            assert file.read_bytes() == (b'hello\n' if status == 0 else expected.get(case, before)), case
+            assert file.read_bytes() == (b'hello\n' if status == 0 and case != 'exact' else expected.get(case, before)), case
             assert not select.select([listener], [], [], 0)[0]
         finally:
             if pid is not None:
@@ -235,7 +259,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
         "provider='openai-chat'\nmodel='fixture'\napi_key_env='TEST_KEY'\n"
         f"base_url='http://127.0.0.1:{sock.getsockname()[1]}/v1'\n")
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, TEST_KEY='fixture-key', PATH='/usr/bin:/bin')
-    for case in ('deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
+    for case in ('marker', 'exact', 'exhausted', 'pinned', 'trim', 'deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
                  'key', 'sensitive', 'partial', 'replay', 'duplicate', 'extra', 'escape', 'unlisted', 'executable', 'truncated'):
         run(case, root, sock, env)
 

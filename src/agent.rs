@@ -25,17 +25,59 @@ trait Provider {
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>>;
 }
 
+use std::cell::Cell;
+
+struct Budget {
+    network: chat::Limits,
+    requests: Cell<usize>,
+    tools: Cell<usize>,
+    command: std::time::Duration,
+    approval: std::time::Duration,
+    expired: Cell<bool>,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            network: chat::LIMITS,
+            requests: Cell::new(7),
+            tools: Cell::new(turns::CALLS),
+            command: std::time::Duration::from_secs(3),
+            approval: std::time::Duration::from_secs(60),
+            expired: Cell::new(false),
+        }
+    }
+}
+
 struct Control<'a> {
+    budget: Budget,
     cancelled: &'a dyn Fn() -> bool,
     now: &'a dyn Fn() -> Instant,
     deadline: Option<Instant>,
 }
 
 impl Control<'_> {
+    fn charge(&self, remaining: &Cell<usize>) -> Result<(), End> {
+        if let Some(end) = self.stopped() {
+            return Err(end);
+        }
+        remaining.set(remaining.get().checked_sub(1).ok_or(End::OverBudget)?);
+        Ok(())
+    }
+
+    fn approval_expired(&self, start: Instant) -> bool {
+        if (self.now)().duration_since(start) >= self.budget.approval {
+            self.budget.expired.set(true);
+        }
+        self.stopped().is_some()
+    }
+
     fn stopped(&self) -> Option<End> {
         if (self.cancelled)() {
             Some(End::Cancelled)
-        } else if self.deadline.is_some_and(|limit| (self.now)() >= limit) {
+        } else if self.budget.expired.get()
+            || self.deadline.is_some_and(|limit| (self.now)() >= limit)
+        {
             Some(End::TimedOut)
         } else {
             None
@@ -46,6 +88,7 @@ impl Control<'_> {
 #[derive(Debug, PartialEq)]
 enum End {
     Complete,
+    OverBudget,
     Failed,
     Incomplete,
     ToolRejected,
@@ -58,6 +101,7 @@ impl End {
     fn report(self, stderr: io::Result<impl Write>) -> u8 {
         let (code, message) = match self {
             Self::Complete => return 0,
+            Self::OverBudget => (1, "任务超出请求、工具或上下文预算"),
             Self::Failed => (1, "模型请求失败"),
             Self::Incomplete => (1, "模型响应未完整结束"),
             Self::ToolRejected => (
@@ -107,11 +151,11 @@ pub(crate) fn foreground(
         };
         config.permissions.consent = None;
     }
-    run_task(task, config, &chat::LIMITS)
+    run_task(task, config, Budget::default())
 }
 
-fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io::Result<u8> {
-    let deadline = Instant::now() + limits.total;
+fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Result<u8> {
+    let deadline = Instant::now() + budget.network.total;
     let runtime = runtime()?;
     // Tokio 只在轮询运行时时派发信号。同步审批、文件复核和子进程等待也需要立即看到 Ctrl+C。
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,18 +169,24 @@ fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io
     let result = (|| {
         let permissions = std::mem::take(&mut config.permissions);
         let model = config.model.clone();
-        let Ok(mut provider) =
-            chat::Chat::new(&runtime, config, reqwest::Client::builder(), limits)
-        else {
+        let Ok(mut provider) = chat::Chat::new(
+            &runtime,
+            config,
+            reqwest::Client::builder(),
+            &budget.network,
+        ) else {
             return Ok(End::Failed);
         };
         let control = Control {
+            budget,
             cancelled: &|| CANCELLED.load(Ordering::Relaxed),
             now: &Instant::now,
             deadline: Some(deadline),
         };
+        provider.deadline = Some(deadline);
         let mut stdout = output::stdout(&runtime, deadline)?;
-        if provider.contains_key(task)
+        if task.chars().any(unsafe_control)
+            || provider.contains_key(task)
             || provider.contains_key(&model)
             || provider.contains_key(&permissions.raw_endpoint)
             || provider.contains_key(&permissions.instance)
@@ -144,7 +194,7 @@ fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io
             return Ok(End::ToolRejected);
         }
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
-            return Ok(end);
+            return Ok(control.stopped().unwrap_or(end));
         }
         if let Some(scope) = files::Scope::for_task(task, permissions.mode) {
             return match files::run(task, scope, &mut provider, &control, permissions) {
@@ -155,6 +205,9 @@ fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io
                 Err(end) => Ok(control.stopped().unwrap_or(end)),
             };
         }
+        if let Err(end) = control.charge(&control.budget.requests) {
+            return Ok(end);
+        }
         execute(task, &mut provider, &control, stdout)
     })();
     signal_hook_registry::unregister(handler);
@@ -164,6 +217,10 @@ fn run_task(task: &str, mut config: config::Config, limits: &chat::Limits) -> io
         End::Complete => Ok(0),
         end => Ok(end.report(output::stderr())),
     }
+}
+
+fn unsafe_control(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\n' | '\t' | '\r')
 }
 
 fn write_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {

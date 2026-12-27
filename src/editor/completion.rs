@@ -2,6 +2,8 @@
 use crate::{agent::models, shell::Session};
 
 const COMMANDS: &[&str] = &[
+    "@@settings",
+    "@@config",
     "@@permissions",
     "@@help",
     "@@status",
@@ -35,6 +37,9 @@ pub(super) fn candidates(text: &str, session: &Session) -> Vec<String> {
     let mut add = |values: &[&str]| items.extend(values.iter().map(|s| s.to_string()));
     match args {
         [] => add(COMMANDS),
+        ["@@settings" | "@@config"] => add(&["show", "set", "reset"]),
+        ["@@settings" | "@@config", "set"] => add(&crate::agent::settings::KEYS),
+        ["@@settings" | "@@config", "set", key] => add(crate::agent::settings::values(key)),
         ["@@permissions"] => add(&["show", "mode", "revoke", "reset-full"]),
         ["@@permissions", "mode"] => add(&["ask", "auto", "full"]),
         ["@@permissions", "revoke"] => {
@@ -107,14 +112,27 @@ mod tests {
     fn grammar() {
         let session = Session::default();
         let complete = |s: &str| candidates(s, &session);
-        assert_eq!(complete("@@").len(), 13);
+        assert_eq!(complete("@@").len(), 15);
         assert_eq!(complete("@@per"), ["missions"]);
         assert_eq!(
             complete("@@permissions "),
             ["mode", "reset-full", "revoke", "show"]
         );
         assert_eq!(complete("@@permissions mode "), ["ask", "auto", "full"]);
-        assert!(complete("@@settings").is_empty());
+        assert_eq!(complete("@@se"), ["ttings"]);
+        assert_eq!(complete("@@conf"), ["ig"]);
+        for cmd in ["@@settings", "@@config"] {
+            assert_eq!(complete(&format!("{cmd} ")), ["reset", "set", "show"]);
+            assert_eq!(complete(&format!("{cmd} set ")).len(), 5);
+            for key in crate::agent::settings::KEYS {
+                let mut expected = crate::agent::settings::values(key).to_vec();
+                expected.sort();
+                assert_eq!(complete(&format!("{cmd} set {key} ")), expected);
+            }
+            for sub in ["show", "reset"] {
+                assert!(complete(&format!("{cmd} {sub} ")).is_empty())
+            }
+        }
         assert_eq!(complete("@@doc"), ["tor"]);
         assert_eq!(complete("@@doctor "), ["--full"]);
         assert_eq!(complete("@@doctor --"), ["full"]);

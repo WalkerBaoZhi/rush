@@ -166,6 +166,24 @@ v2 可用 `credential` 代替 `api_key_env`，两者互斥。引用由后端名�
 3. 核对凭据将发往的完整目标，输入 `yes` 后只请求一次模型列表，不发起推理。选择默认模型。列表为空、不完整或接口返回 404、405、501 时，可手填 ID 并确认使用未验证模型。
 4. 核对配置路径、备份、端点、认证和模型。已有自动审批规则时按提示复核新目标，最后输入 `yes` 保存。保存成功会清除本会话的临时模型覆盖。用 `@@models --current` 本地检查。并发冲突时重新运行向导。
 
+### 设置与本地化
+
+在交互主提示符输入 `@@settings` 或完整别名 `@@config`。基础终端显示摘要，增强终端打开菜单。`@@settings show` 在两种终端都显示配置值、生效语言、Locale 对应语言和实际颜色状态。未初始化时可查看默认值。
+
+| 命令示例 | 可选值（首项为默认） |
+| --- | --- |
+| `@@settings set language en` | `auto`、`zh-CN`、`en` |
+| `@@config set theme plain` | `default`、`plain` |
+| `@@settings set show_model false` | `true`、`false` |
+| `@@settings set show_provider false` | `true`、`false` |
+| `@@settings set credentials.store env` | `auto`、`env`、`keyring`、`file`、`session` |
+
+前四项写入 v2 配置的 `[ui]` 表，显示开关使用 TOML 布尔值。最后一项写入 `[credentials]` 的 `store`，只记录偏好，不迁移凭据、不探测密钥环，也不会自动降级为明文文件。设置操作均离线完成。
+
+`auto` 依次取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中首个非空值。以 `en` 开头时使用英文（忽略大小写），其他情况使用简体中文。模式名始终为英文。`plain` 或设置了 `NO_COLOR` 时关闭颜色。隐藏模型时状态栏只显示模式名，单独隐藏提供商则保留模型名。
+
+`@@settings reset` 恢复以上五项默认值。写入需要前台控制终端及可信配置，首次使用可先运行 `@@onboard` 或 `@@connect`。核对差异后输入小写 `yes` 保存，下一提示符生效。Esc 或 Ctrl+D 取消，Ctrl+C 中断。在 CONFIG MODE 按 Tab 可逐段补全命令、子命令、键和值。
+
 ### 离线审核与撤销权限
 
 在交互主提示符输入 `@@permissions`。基础终端直接显示报告，增强终端打开菜单。所有操作均在本机完成，不读取凭据文件、不探测密钥环。配置不可用时请先检查配置或运行 `@@onboard`。

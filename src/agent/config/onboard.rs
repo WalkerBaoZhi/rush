@@ -32,6 +32,7 @@ use toml::{Table, Value};
 mod connection;
 mod permissions;
 mod providers;
+pub(crate) mod settings;
 
 enum Stop {
     Status(u8),

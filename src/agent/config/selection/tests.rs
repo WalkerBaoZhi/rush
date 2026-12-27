@@ -212,6 +212,13 @@ fn d9_driver() {
     }
     if !ask {
         assert_eq!(
+            management(b"@@config set theme plain", &mut shell, false).unwrap(),
+            0
+        );
+        let retained = shell.selection.as_ref().unwrap();
+        assert_eq!(retained.target, view.target);
+        assert!(local(Some(retained)).unwrap().0.permissions.bound);
+        assert_eq!(
             management(b"@@permissions revoke first", &mut shell, false).unwrap(),
             0
         );

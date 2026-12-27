@@ -97,6 +97,11 @@ def check_models(shell, cfg, history):
                 os.write(run.fd, b'\t')
                 assert not select.select([run.fd], [], [], .05)[0]
                 run(b'\x03')
+            tab(b'@@se', b'ttings')
+            tab(b'@@conf', b'ig')
+            tab(b'@@config sh', b'ow')
+            tab(b'@@settings set lang', b'uage')
+            tab(b'@@config set theme p', b'lain')
             tab(b'@@per', b'missions')
             tab(b'@@permissions sh', b'ow')
             tab(b'@@permissions mode f', b'ull')

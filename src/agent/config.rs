@@ -24,6 +24,7 @@ pub(super) struct Config {
 
 pub(super) mod doctor;
 mod onboard;
+pub(crate) use onboard::settings;
 pub(crate) mod selection;
 pub(super) fn load(
     delivery: Option<Delivery>,
@@ -224,6 +225,8 @@ pub(crate) struct Summary {
     pub count: usize,
     pub origin: &'static str,
     pub auth: &'static str,
+    pub auth_en: &'static str,
+    pub origin_en: &'static str,
     pub instance: Option<String>,
     pub model: String,
     pub endpoint: &'static str,
@@ -255,6 +258,22 @@ pub(crate) fn summary(view: Option<&selection::View>) -> Option<Summary> {
         count,
         origin: origin(&cfg, view),
         auth: source.label(),
+        auth_en: match source {
+            Source::Anonymous => "none",
+            Source::Env(_) => "environment",
+            Source::File(_) => "0600 file",
+            Source::Keyring(_) => "system keyring",
+            Source::Session(_) => "session",
+        },
+        origin_en: match (
+            view.is_some_and(|v| v.target.is_some()),
+            view.is_some_and(|v| v.ask) || cfg.permissions.needs_review(),
+        ) {
+            (true, true) => "session override, manual approval only",
+            (true, false) => "session override",
+            (false, true) => "persistent default, manual approval only",
+            (false, false) => "persistent default",
+        },
         instance: Some(cfg.permissions.instance.clone()),
         model,
         endpoint: if cfg.base_url.scheme_str() == Some("http") {
@@ -304,24 +323,7 @@ fn select(table: &toml::Table) -> Result<(Config, Source), &'static str> {
             "permissions",
         ],
     )?;
-    for (section, key, values) in [
-        (
-            "credentials",
-            "store",
-            &["auto", "env", "keyring", "file", "session"][..],
-        ),
-        ("ui", "language", &["auto", "zh-CN", "en"][..]),
-    ] {
-        if let Some(value) = table.get(section) {
-            let options = value.as_table().ok_or("偏好设置须为表")?;
-            allowed(options, &[key])?;
-            if let Some(choice) = options.get(key)
-                && !choice.as_str().is_some_and(|s| values.contains(&s))
-            {
-                return Err("凭据存储策略或界面语言无效");
-            }
-        }
-    }
+    settings::validate(table)?;
     let agent = table
         .get("agent")
         .and_then(toml::Value::as_table)

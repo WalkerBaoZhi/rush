@@ -119,6 +119,10 @@ actions=["run_command"]
                     switched = cfg.stat().st_ino
                     assert switched != inode
                     os.write(fd, b'yes\n')
+                    until(rb'(?:yes/N\] > )[\s\S]*yes/N\] > ')
+                    assert cfg.stat().st_ino != switched
+                    switched = cfg.stat().st_ino
+                    os.write(fd, b'yes\n')
                 until(b'SHELL MODE')
                 assert '当前模型：chosen'.encode() in data and data.count('提供商 second'.encode()) >= 3
                 if case == 'ask':

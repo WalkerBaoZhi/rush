@@ -510,3 +510,49 @@ pub(super) fn ask(
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Target {
+    pub instance: String,
+    pub model: String,
+    pub(crate) identity: String,
+}
+fn identity(snapshot: &Snapshot, name: &str) -> Option<String> {
+    let mut encoded = String::new();
+    storage::section(
+        snapshot.draft.get("providers")?.get(name)?.as_table()?,
+        "",
+        &mut encoded,
+    )
+    .ok()?;
+    Some(hash(&encoded))
+}
+pub(crate) fn target(view: Option<&View>) -> Option<Target> {
+    let snapshot = Snapshot::load().ok()?;
+    if view.is_some_and(|v| v.stamp != snapshot.stamp()) {
+        return None;
+    }
+    let agent = snapshot.draft.get("agent")?;
+    let (instance, model) = view.and_then(|v| v.target.clone()).unwrap_or((
+        agent.get("provider")?.as_str()?.into(),
+        agent.get("model")?.as_str()?.into(),
+    ));
+    if !models::visible(&model) {
+        return None;
+    }
+    Some(Target {
+        identity: identity(&snapshot, &instance)?,
+        instance,
+        model,
+    })
+}
+pub(crate) fn valid_targets() -> impl Fn(&Target) -> bool {
+    let snapshot = Snapshot::load().ok();
+    move |t| {
+        snapshot
+            .as_ref()
+            .and_then(|s| identity(s, &t.instance))
+            .as_ref()
+            == Some(&t.identity)
+    }
+}

@@ -18,7 +18,14 @@ const COMMANDS: &[&str] = &[
     "@@disconnect",
     "@@logout",
 ];
-const OPTIONS: &[&str] = &["--current", "--refresh", "--session", "--reset"];
+const OPTIONS: &[&str] = &[
+    "--current",
+    "--refresh",
+    "--session",
+    "--reset",
+    "--recent",
+    "--capabilities",
+];
 
 fn safe(word: &str) -> bool {
     !word.contains(['>', '<', '|', ';', '&', '$', '`', '\\', '"', '\'', '(', ')'])

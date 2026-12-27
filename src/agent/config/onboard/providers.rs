@@ -156,6 +156,7 @@ impl Wizard<'_> {
                         println!("{name} 已是持久默认提供商");
                     }
                     self.session.preview = None;
+                    self.session.remember();
                     return Ok(());
                 }
                 self.switch_provider(&snapshot, &view, name, id)?;
@@ -223,6 +224,7 @@ impl Wizard<'_> {
                 f.write_all(b)
             })?;
         self.session.saved_default();
+        self.session.prune(Some(name));
         if keep {
             let saved = Snapshot::load()?;
             if saved.draft != snapshot.draft {

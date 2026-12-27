@@ -54,6 +54,8 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 @@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认。
 @@doctor 检查连接和模型列表（不推理），@@doctor --full 经 yes 确认后验证推理（可能收费）。
 @@models（别名 @@model）联网选模型。
+@@models --recent 本地查看最近使用，选择其他目标将联网验证并保存。
+@@models --capabilities 离线查看六项能力，列表可见不代表工具可用。
 @@models ID 持久切换，--session ID 临时切换，--reset 恢复默认，--current 查看当前模型，--refresh 刷新列表。
 交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
@@ -198,6 +200,18 @@ fn read_commands() -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
+                session.prune(None);
+                if matches!(
+                    line.as_slice(),
+                    b"@@model --recent"
+                        | b"@@models --recent"
+                        | b"@@models --capabilities"
+                        | b"@@model --capabilities"
+                ) && session.selection.as_ref().is_some_and(|v| !v.fresh())
+                {
+                    session.selection = None;
+                    session.preview = None;
+                }
                 if !line.starts_with(b"@@settings")
                     && !line.starts_with(b"@@config")
                     && !line.starts_with(b"@@help")
@@ -218,6 +232,7 @@ fn read_commands() -> io::Result<u8> {
                 continue;
             }
             editor::Input::Agent(task, mode) => {
+                session.prune(None);
                 session.agent(&task, mode);
                 continue;
             }
@@ -280,6 +295,8 @@ const HELP_EN: &str = "@@ / @@help  Local help. Tab completes commands in CONFIG
 @@disconnect (@@logout)  Disconnect locally
 @@providers (@@provider) [show | use | remove]  Manage providers
 @@doctor [--full]  Check connection online. Full inference may incur charges after confirmation.
+@@models --recent  Browse recent models offline. Selecting another model verifies it online and saves it.
+@@models --capabilities  Local capability evidence. Listing a model does not guarantee tool support.
 @@models (@@model) [--current | --refresh | ID | --session ID | --reset]  List models online or change selection";
 
 fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::Result<u8> {
@@ -290,7 +307,7 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
         b"@@" | b"@@help" if agent::settings::Ui::load().en => writeln!(io::stdout(), "{HELP_EN}")?,
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --recent  本地查看最近使用，选择其他目标将联网验证并保存\n@@models --capabilities  本地查看模型能力，列表可见不代表工具可用\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
         cmd if cmd.starts_with(b"@@permissions") => return Ok(session.permissions(cmd, enhanced)),
         cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),
@@ -324,9 +341,26 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
             };
             let (id, temporary) = match args {
                 [] | ["--refresh"] => (None, false),
-                ["--current"] => return agent::current_model(session.selection.as_ref()),
+                ["--recent"] => {
+                    return Ok(session.recent(enhanced).unwrap_or_else(|e| {
+                        eprintln!("rush: {e}");
+                        1
+                    }));
+                }
+                ["--capabilities"] => {
+                    session.capabilities();
+                    return Ok(0);
+                }
+                ["--current"] => {
+                    let code = agent::current_model(session.selection.as_ref())?;
+                    if code == 0 {
+                        session.capabilities()
+                    }
+                    return Ok(code);
+                }
                 ["--reset"] => {
                     if session.selection.take().is_some() {
+                        session.remember();
                         println!(
                             "{}",
                             agent::settings::Ui::load().tr(
@@ -375,9 +409,10 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
         b"@@status" => {
             let active = session.selection.as_ref().filter(|view| view.fresh());
             let ui = agent::settings::Ui::load();
+            let mut status = Vec::new();
             match agent::summary(active) {
                 Some(cfg) if ui.en => writeln!(
-                    io::stdout(),
+                    status,
                     "Configured (credentials unverified)\nProvider {} ({}), {} providers\nProtocol openai-chat\nModel {}\nEndpoint source config.toml / {}\nDefault permissions {:?}\nAuthentication {}\n@@doctor checks connectivity. @@doctor --full may incur charges.",
                     cfg.instance.unwrap_or_default(),
                     cfg.origin_en,
@@ -388,11 +423,11 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                     cfg.auth_en
                 )?,
                 None if ui.en => writeln!(
-                    io::stdout(),
+                    status,
                     "Not configured. Run @@onboard or @@connect or check rush/config.toml and its permissions."
                 )?,
                 Some(cfg) => writeln!(
-                    io::stdout(),
+                    status,
                     "配置可用（未验证密钥）{}（{}），共 {} 个提供商\n协议 openai-chat\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}\n认证 {}\n@@doctor 检查连接和列表，@@doctor --full 验证推理（可能收费）",
                     cfg.instance
                         .map(|name| format!("\n提供商 {name}"))
@@ -405,10 +440,15 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                     cfg.auth
                 )?,
                 None => writeln!(
-                    io::stdout(),
+                    status,
                     "Not configured：使用 @@onboard 初始化或 @@connect 添加连接，或检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
                 )?,
             }
+            let width = editor::dimensions().0;
+            for row in String::from_utf8_lossy(&status).lines() {
+                writeln!(io::stdout(), "{}", editor::menu::clip(row, width))?;
+            }
+            session.capabilities();
         }
         _ => {
             writeln!(

@@ -49,6 +49,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "离线审核与撤销权限",
         "Review or revoke permissions",
     ),
+    ("@@models --recent", "最近使用", "Recent models"),
+    ("@@models --capabilities", "模型能力", "Model capabilities"),
     (
         "@@models --current",
         "本地查看当前模型",
@@ -83,19 +85,28 @@ pub(super) fn management(
 pub(crate) fn model(
     current: &str,
     page: &crate::agent::models::Listing,
+    recent: &[String],
     jobs: &mut Jobs,
 ) -> io::Result<Option<String>> {
-    let mut items = vec![(current, "当前模型")];
-    items.extend(
-        page.ids
-            .iter()
-            .filter(|m| *m != current)
-            .map(|m| (m.as_str(), "")),
-    );
+    let ui = crate::agent::settings::Ui::load();
+    let mut items = vec![(current, ui.tr("当前模型", "Current model"))];
+    items.extend(page.ids.iter().filter(|m| *m != current).map(|m| {
+        (
+            m.as_str(),
+            if recent.contains(m) {
+                ui.tr("最近使用", "Recent")
+            } else {
+                ""
+            },
+        )
+    }));
     let title = if page.partial {
-        "列表不完整 · 选择持久模型"
+        ui.tr(
+            "列表不完整 · 选择持久模型",
+            "Incomplete list · Select persistent model",
+        )
     } else {
-        "选择持久模型"
+        ui.tr("选择持久模型", "Select persistent model")
     };
     let mut editing = super::Editing::begin()?;
     let choice = select(
@@ -134,7 +145,7 @@ fn printable(c: char) -> bool {
         )
 }
 
-fn clip(text: &str, mut width: usize) -> String {
+pub(crate) fn clip(text: &str, mut width: usize) -> String {
     text.chars()
         .filter(|&c| printable(c))
         .take_while(|c| {
@@ -332,7 +343,7 @@ pub(crate) fn select(
 }
 
 #[test]
-fn clipped_text() {
+pub(crate) fn clipped_text() {
     assert_eq!(clip("中\x1b\u{202e}文a", 4), "中文");
     assert_eq!(clip("中文", 3), "中");
 }

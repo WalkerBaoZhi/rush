@@ -203,6 +203,15 @@ def check_onboard(shell, history):
                 original = cfg.read_bytes()
                 file, = cfg.parent.glob('credential-*')
                 assert file.read_bytes() == key and key not in original
+                request(key, chat=True, command=b'@hello\n')
+                assert b'd6-ok' in run()
+                assert run(b'@@models --capabilities\n').count('已验证'.encode()) == 2
+                ref = tomllib.loads(original.decode())['providers']['local']['credential']
+                cfg.write_bytes(original.replace(ref.encode(), b'file:'+b'7'*32))
+                assert run(b'@@model --capabilities\n').count('未知'.encode()) == 6
+                assert '暂无'.encode() in run(b'@@models --recent\n')
+                cfg.write_bytes(original)
+                assert run(b'@@model --capabilities\n').count('未知'.encode()) == 6
                 unavailable = original.replace(b'file:', b'keyring:')
                 ref = tomllib.loads(unavailable.decode())['providers']['local']['credential']
                 assert ref.startswith('keyring:')
@@ -233,6 +242,7 @@ def check_onboard(shell, history):
                 run(b'yes\n')
                 status(0)
                 assert not file.exists() and cfg.read_bytes() == original+b'\n'
+                assert "暂无".encode() in run(b"@@model --recent\n")
                 assert b'chosen' in run(b'@@models --current\n')
                 run(b'@@models\n')
                 status(1)

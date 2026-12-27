@@ -123,7 +123,21 @@ impl<'a> Chat<'a> {
             request = request.timeout(left);
         }
         // send 创建超时计时器，必须在运行时内调用。
-        let response = self.wait(async { request.send().await })?;
+        let mut response = self.wait(async { request.send().await })?;
+        if matches!(response.status().as_u16(), 400 | 422) {
+            // Only structured, feature-specific protocol errors count. Never inspect prose.
+            let mut bytes = Vec::new();
+            while let Some(chunk) = self.wait(response.chunk())? {
+                if chunk.len() > 8192 - bytes.len() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if let Some(index) = unsupported(&bytes) {
+                super::OBSERVED.set(super::UNSUPPORTED + index)
+            }
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mime = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -260,5 +274,50 @@ impl Chat<'_> {
                 }
             }
         })
+    }
+}
+
+fn unsupported(body: &[u8]) -> Option<u8> {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        error: ProtocolError,
+    }
+    #[derive(serde::Deserialize)]
+    struct ProtocolError {
+        code: String,
+        param: Option<String>,
+    }
+    let Response { error } = serde_json::from_slice(body).ok()?;
+    let code = error.code.as_str();
+    let feature = match code {
+        "unsupported_parameter" | "unsupported_feature" | "unsupported_capability" => {
+            error.param.as_deref()?
+        }
+        _ => code
+            .strip_prefix("unsupported_")
+            .or_else(|| code.strip_suffix("_not_supported"))?,
+    };
+    Some(match feature {
+        "chat" => 0,
+        "stream" | "streaming" => 1,
+        "tools" | "tool_calls" | "tool_calling" => 2,
+        "multi_turn" => 3,
+        "vision" => 4,
+        "reasoning" => 5,
+        _ => return None,
+    })
+}
+#[test]
+fn only_explicit_capability_errors() {
+    assert_eq!(
+        unsupported(br#"{"error":{"code":"unsupported_parameter","param":"tools"}}"#),
+        Some(2)
+    );
+    for body in [
+        r#"{"error":{"message":"tools not supported"}}"#,
+        r#"{"error":{"code":"unsupported_value","param":"stream"}}"#,
+        r#"{"error":{"code":"unsupported_parameter","param":"stream_options"}}"#,
+    ] {
+        assert_eq!(unsupported(body.as_bytes()), None)
     }
 }

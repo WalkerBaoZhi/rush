@@ -256,6 +256,7 @@ with socket.socket() as sock:
                              b'data: [DONE]\n\n')
             data = run()
             assert b'agent_ok' in data and b'SHELL MODE' in data and mode in data, data
+            assert run(b"@@model --capabilities\n").count("已验证".encode()) == 2
             assert b'result:0' in run(b'probe $?\n')
         target.write_text(saved)
         assert b'agent_ok' not in run(b'\x1b[A\n')
@@ -275,6 +276,63 @@ with socket.socket() as sock:
             assert b'SHELL MODE' in run(b'\x03')
         assert b'result:130' in run(b'probe $?\n')
         assert task not in history.read_text()
+        assert not select.select([sock], [], [], 0)[0]
+
+    with shell() as run:
+        run()
+        HEADER = b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n'
+        DONE = b'data: [DONE]\n\n'
+
+        def event(delta, finish):
+            choice = dict(index=0, delta=delta, finish_reason=finish)
+            return b'data: '+json.dumps(dict(choices=[choice])).encode()+b'\n\n'
+
+        def inference(response):
+            with sock.accept()[0] as conn, conn.makefile('rb') as stream:
+                conn.settimeout(2)
+                assert stream.readline().startswith(b'POST /v1/chat/completions ')
+                headers = dict(line.lower().split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
+                body = json.loads(stream.read(int(headers[b'content-length'])))
+                conn.sendall(response)
+                return body
+
+        def caps():
+            return run(b'@@models --capabilities\n').decode()
+
+        for code in [401, 429, 500, 400]:
+            os.write(run.fd, b'@hello\n')
+            inference(f'HTTP/1.1 {code} Error\r\nConnection: close\r\n\r\n'.encode()+
+                      b'{"error":{"code":"unsupported_parameter","param":"tools"}}')
+            run()
+            assert ('工具 不支持' in caps()) == (code == 400)
+            assert '暂无'.encode() in run(b'@@model --recent\n')
+        (home/'read.txt').write_text('hello\n')
+        os.write(run.fd, b'@read read.txt\n')
+        call = dict(index=0, id='r', type='function',
+                    function=dict(name='read_file', arguments='{"path":"read.txt"}'))
+        inference(HEADER+event(dict(tool_calls=[call]), 'tool_calls')+DONE)
+        buf = b''
+        while True:
+            ready = select.select([run.fd, sock], [], [], 2)[0]
+            assert ready, buf
+            if sock in ready:
+                break
+            buf += os.read(run.fd, 8192)
+            match = re.search('默认拒绝，确认请输入 '.encode()+rb'(yes [0-9]+ [0-9a-f]{8}\r?\n)', buf)
+            if match:
+                os.write(run.fd, match.group(1).replace(b'\r', b''))
+                buf = b''
+        body = inference(HEADER+event(dict(content='success', reasoning_content='hidden'), 'stop')+DONE)
+        assert body['messages'][-1]['role'] == 'tool'
+        assert b'success' in run()
+        data = caps()
+        assert data.count('已验证') == 5 and '视觉 未知' in data, data
+        for change in [saved.replace('/v1', '/v2'), saved+'api_key_env="OTHER"\n',
+                       multi, saved.replace('fixture', 'another')]:
+            target.write_text(change)
+            assert caps().count('未知') == 6
+        target.write_text(saved)
+        assert caps().count('未知') == 6
         assert not select.select([sock], [], [], 0)[0]
 
     cfg = config.parent / 'config.toml'

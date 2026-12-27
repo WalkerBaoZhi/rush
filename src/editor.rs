@@ -392,7 +392,7 @@ fn columns() -> usize {
     dimensions().0
 }
 
-fn dimensions() -> (usize, usize) {
+pub(crate) fn dimensions() -> (usize, usize) {
     let mut size = nix::libc::winsize {
         ws_row: 0,
         ws_col: 0,

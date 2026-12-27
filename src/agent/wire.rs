@@ -111,6 +111,17 @@ pub(super) struct Round {
     pub(super) extras: BTreeMap<usize, Value>,
 }
 
+pub(super) fn has_reasoning_detail(value: &Value) -> bool {
+    value.as_object().is_some_and(|detail| {
+        ["text", "summary", "data"].iter().any(|key| {
+            detail
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Decoder {
     frames: super::sse::Frames,

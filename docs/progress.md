@@ -1,6 +1,12 @@
 # Rush 进度与待办
 
-更新于 2026-12-27（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、D0、D1/D8、D5、D2、D3、D4 已有实现。D9 第 1 轮返修通过隔离 PTY 与本机回环回归。D7、D6、D10、D11、D12、D13、D14、D15 和 D16 已通过本地回归。**
+更新于 2026-12-27（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式及 Agent 配置 TUI（D0–D22）已完成实现、离线回归、D18–D21 离线综合验收（PR #39）与 D17 DeepSeek 真机实测。**
+
+## D17 DeepSeek 真机联调与 D22 文档收口 · 2026-12-27
+
+- 基于 `dev`（`daa62af`）的 `target/release/rush` 完成 15 项 D17 真机场景（`@@status`、`@@models`、`@@doctor`/`--full`、`--session` 触发 D9 复核与能力隔离、`--reset`、交互 `@` 拒绝与允许读合成文件及推理分片能力更新、`@@onboard` DeepSeek 预设保存 v2、不存在模型与缺失 `RUSH_API_KEY` 失败回退、v1→v2 `0600` 备份），全部通过且真实 `~/.config/rush/config.toml` SHA-256 未变、零密钥泄露。详见[配置 TUI 验收报告](tui-verification-2026-12-27.md)。
+- 逐项核对 `rush --help`、`@@help`、[README.md](../README.md)、[PLAN.MD](../PLAN.MD#8-agent-配置-tui) 与 [docs/README.md](README.md)，已开放入口与帮助文本一致。
+- 未验证其他真实提供商、桌面内核密钥环与物理登录 Shell/SSH；未引入 `usage`、`context`、`clear`、`resume`。下一步提交 D22 文档 PR 至 `dev`，经 CodeArts 独立审查与 CI 后人工合并。
 
 ## D18–D21 离线综合验收 · 2026-12-27
 

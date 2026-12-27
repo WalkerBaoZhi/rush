@@ -192,9 +192,15 @@ impl Editor<'_> {
             after: &after,
         };
         gate.perform(control, action, ask, |_| {
-            Ok(self.commit(&snap, path, &after, control, |file, data| {
-                file.write_all(data)
-            }))
+            Ok(self.commit(
+                &snap,
+                path,
+                &after,
+                control,
+                #[cfg(test)]
+                File::sync_all,
+                |file, data| file.write_all(data),
+            ))
         })
         .map_err(Error::Stopped)??;
         Ok(after)
@@ -206,6 +212,7 @@ impl Editor<'_> {
         path: &str,
         after: &str,
         control: &Control<'_>,
+        #[cfg(test)] sync_parent: impl Fn(&File) -> io::Result<()>,
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<()> {
         snap.unchanged(self.ws, path)?;
@@ -249,7 +256,11 @@ impl Editor<'_> {
             }
         };
         // O_PATH 不能直接 fsync，通过固定目录句柄重新打开。
-        let synced = File::open(dir).and_then(|parent| parent.sync_all()).is_ok();
+        #[cfg(not(test))]
+        let sync_parent = File::sync_all;
+        let synced = File::open(dir)
+            .and_then(|parent| sync_parent(&parent))
+            .is_ok();
         let verified = Snapshot::capture(self.ws, path).is_ok_and(|now| {
             identity(&now.meta) == identity(&staged)
                 && attributes(&now.meta) == attributes(&staged)
@@ -449,19 +460,26 @@ mod tests {
                 cancelled: &|| cancelled.get(),
                 ..control()
             };
-            let result = editor(&ws).commit(&snap, "a", "hello\n", &control, |file, data| {
-                file.write_all(&data[..2])?;
-                if fault == "write" {
-                    return Err(io::Error::from_raw_os_error(nix::libc::ENOSPC));
-                }
-                file.write_all(&data[2..])?;
-                if fault == "cancel" {
-                    cancelled.set(true)
-                } else {
-                    fs::write(temp.0.join("a"), "user\n")?
-                }
-                Ok(())
-            });
+            let result = editor(&ws).commit(
+                &snap,
+                "a",
+                "hello\n",
+                &control,
+                File::sync_all,
+                |file, data| {
+                    file.write_all(&data[..2])?;
+                    if fault == "write" {
+                        return Err(io::Error::from_raw_os_error(nix::libc::ENOSPC));
+                    }
+                    file.write_all(&data[2..])?;
+                    if fault == "cancel" {
+                        cancelled.set(true)
+                    } else {
+                        fs::write(temp.0.join("a"), "user\n")?
+                    }
+                    Ok(())
+                },
+            );
             assert_eq!(
                 result,
                 Err(match fault {
@@ -482,13 +500,62 @@ mod tests {
     }
 
     #[test]
+    fn parent_sync_failure_reports_committed_without_retry() {
+        let (temp, ws) = setup();
+        let snap = Snapshot::capture(&ws, "a").unwrap();
+        let staged = std::cell::Cell::new(None);
+        let syncs = std::cell::Cell::new(0);
+        let result = editor(&ws).commit(
+            &snap,
+            "a",
+            "hello\n",
+            &control(),
+            |parent| {
+                assert_eq!(
+                    identity(&parent.metadata()?),
+                    identity(&fs::metadata(&temp.0)?)
+                );
+                only(&temp.0, "hello\n");
+                assert_eq!(
+                    Some(identity(&fs::metadata(temp.0.join("a"))?)),
+                    staged.get()
+                );
+                syncs.set(syncs.get() + 1);
+                Err(io::Error::from_raw_os_error(nix::libc::EIO))
+            },
+            |file, data| {
+                assert!(staged.replace(Some(identity(&file.metadata()?))).is_none());
+                file.write_all(data)
+            },
+        );
+        assert_eq!(
+            result,
+            Err(Failure::Committed {
+                verified: false,
+                stopped: None
+            })
+        );
+        assert_eq!(syncs.get(), 1);
+        only(&temp.0, "hello\n");
+        assert_eq!(
+            Some(identity(&fs::metadata(temp.0.join("a")).unwrap())),
+            staged.get()
+        );
+    }
+
+    #[test]
     fn readback_failure_reports_changed_disk_without_retry() {
         let (temp, ws) = setup();
         let snap = Snapshot::capture(&ws, "a").unwrap();
         // 模拟存储层报告成功，但读回等长的错误内容。
-        let result = editor(&ws).commit(&snap, "a", "hello\n", &control(), |file, _| {
-            file.write_all(b"other\n")
-        });
+        let result = editor(&ws).commit(
+            &snap,
+            "a",
+            "hello\n",
+            &control(),
+            File::sync_all,
+            |file, _| file.write_all(b"other\n"),
+        );
         assert_eq!(
             result,
             Err(Failure::Committed {

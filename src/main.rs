@@ -49,6 +49,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 交互主提示符 @@onboard 初始化或编辑提供商，确认后联网验证并保存。
 增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
 增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。
+@@settings / @@config [show | set 键 值 | reset]  本地设置语言、主题、状态栏与凭据存储偏好。
 基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置。
 @@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认。
 @@doctor 检查连接和模型列表（不推理），@@doctor --full 经 yes 确认后验证推理（可能收费）。
@@ -197,7 +198,11 @@ fn read_commands() -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
-                if !line.starts_with(b"@@permissions")
+                if !line.starts_with(b"@@settings")
+                    && !line.starts_with(b"@@config")
+                    && !line.starts_with(b"@@help")
+                    && line != b"@@"
+                    && !line.starts_with(b"@@permissions")
                     && !line.starts_with(b"@@doctor")
                     && !line.starts_with(b"@@status")
                     && !line.starts_with(b"@@onboard")
@@ -266,11 +271,26 @@ fn read_commands() -> io::Result<u8> {
     Ok(session.status)
 }
 
+const HELP_EN: &str = "@@ / @@help  Local help. Tab completes commands in CONFIG MODE.
+@@settings / @@config [show | set KEY VALUE | reset]  Local settings: language, theme, show_model, show_provider, credentials.store
+@@status  Local configuration summary
+@@permissions [show | mode ask|auto|full | revoke [all|instance] | reset-full]  Manage permissions offline
+@@onboard  Configure providers
+@@connect (@@login)  Connect or rotate credentials
+@@disconnect (@@logout)  Disconnect locally
+@@providers (@@provider) [show | use | remove]  Manage providers
+@@doctor [--full]  Check connection online. Full inference may incur charges after confirmation.
+@@models (@@model) [--current | --refresh | ID | --session ID | --reset]  List models online or change selection";
+
 fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::Result<u8> {
     match line {
+        cmd if cmd.starts_with(b"@@settings") || cmd.starts_with(b"@@config") => {
+            return Ok(session.settings(cmd, enhanced));
+        }
+        b"@@" | b"@@help" if agent::settings::Ui::load().en => writeln!(io::stdout(), "{HELP_EN}")?,
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
         cmd if cmd.starts_with(b"@@permissions") => return Ok(session.permissions(cmd, enhanced)),
         cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),
@@ -288,7 +308,13 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                 .splitn(4, ' ')
                 .collect::<Vec<_>>();
             let ["@@models" | "@@model", args @ ..] = words.as_slice() else {
-                eprintln!("rush: 不支持此管理命令或参数，请查看 @@help");
+                eprintln!(
+                    "rush: {}",
+                    agent::settings::Ui::load().tr(
+                        "不支持此管理命令或参数，请查看 @@help",
+                        "Unsupported command or arguments. See @@help"
+                    )
+                );
                 return Ok(2);
             };
             let valid = |id: &str| {
@@ -301,9 +327,19 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                 ["--current"] => return agent::current_model(session.selection.as_ref()),
                 ["--reset"] => {
                     if session.selection.take().is_some() {
-                        println!("已清除会话临时覆盖，恢复持久默认")
+                        println!(
+                            "{}",
+                            agent::settings::Ui::load().tr(
+                                "已清除会话临时覆盖，恢复持久默认",
+                                "Session override cleared. Using persistent default."
+                            )
+                        )
                     } else {
-                        println!("没有会话临时覆盖")
+                        println!(
+                            "{}",
+                            agent::settings::Ui::load()
+                                .tr("没有会话临时覆盖", "No session override")
+                        )
                     }
                     session.preview = None;
                     return Ok(0);
@@ -311,7 +347,13 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                 [id] if valid(id) => (Some(*id), false),
                 ["--session", id] if valid(id) => (Some(*id), true),
                 _ => {
-                    eprintln!("rush: @@models 参数无效，请查看 @@help（--current 查看当前模型）");
+                    eprintln!(
+                        "rush: {}",
+                        agent::settings::Ui::load().tr(
+                            "@@models 参数无效，请查看 @@help（--current 查看当前模型）",
+                            "Invalid @@models arguments. See @@help or use --current."
+                        )
+                    );
                     return Ok(2);
                 }
             };
@@ -332,7 +374,23 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
         }
         b"@@status" => {
             let active = session.selection.as_ref().filter(|view| view.fresh());
+            let ui = agent::settings::Ui::load();
             match agent::summary(active) {
+                Some(cfg) if ui.en => writeln!(
+                    io::stdout(),
+                    "Configured (credentials unverified)\nProvider {} ({}), {} providers\nProtocol openai-chat\nModel {}\nEndpoint source config.toml / {}\nDefault permissions {:?}\nAuthentication {}\n@@doctor checks connectivity. @@doctor --full may incur charges.",
+                    cfg.instance.unwrap_or_default(),
+                    cfg.origin_en,
+                    cfg.count,
+                    cfg.model,
+                    cfg.endpoint,
+                    cfg.mode,
+                    cfg.auth_en
+                )?,
+                None if ui.en => writeln!(
+                    io::stdout(),
+                    "Not configured. Run @@onboard or @@connect or check rush/config.toml and its permissions."
+                )?,
                 Some(cfg) => writeln!(
                     io::stdout(),
                     "配置可用（未验证密钥）{}（{}），共 {} 个提供商\n协议 openai-chat\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}\n认证 {}\n@@doctor 检查连接和列表，@@doctor --full 验证推理（可能收费）",
@@ -353,7 +411,14 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
             }
         }
         _ => {
-            writeln!(io::stderr(), "rush: 不支持此管理命令或参数，请查看 @@help")?;
+            writeln!(
+                io::stderr(),
+                "rush: {}",
+                agent::settings::Ui::load().tr(
+                    "不支持此管理命令或参数，请查看 @@help",
+                    "Unsupported command or arguments. See @@help"
+                )
+            )?;
             return Ok(2);
         }
     }

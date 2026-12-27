@@ -5,32 +5,74 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use unicode_width::UnicodeWidthChar;
 
-const COMMANDS: &[(&str, &str)] = &[
-    ("@@help", "本地帮助"),
-    ("@@status", "查看本地配置摘要"),
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("@@help", "本地帮助", "Local help"),
+    (
+        "@@status",
+        "查看本地配置摘要",
+        "Local configuration summary",
+    ),
     (
         "@@models",
         "联网选择，ID 持久切换，--session ID 临时切换，--reset 恢复默认",
+        "Choose model online or switch by ID",
     ),
-    ("@@providers", "浏览、切换或删除提供商"),
-    ("@@onboard", "初始化或编辑提供商"),
-    ("@@connect", "添加连接或轮换认证（@@login）"),
-    ("@@disconnect", "本地解除认证（@@logout）"),
-    ("@@doctor", "检查连接和模型列表，不推理"),
-    ("@@doctor --full", "确认费用后验证推理"),
-    ("@@permissions", "离线审核与撤销权限"),
-    ("@@models --current", "本地查看当前模型"),
-    ("@@models --refresh", "联网刷新模型列表"),
+    (
+        "@@providers",
+        "浏览、切换或删除提供商",
+        "Browse, switch or remove providers",
+    ),
+    ("@@onboard", "初始化或编辑提供商", "Configure providers"),
+    (
+        "@@connect",
+        "添加连接或轮换认证（@@login）",
+        "Connect or rotate credentials",
+    ),
+    (
+        "@@disconnect",
+        "本地解除认证（@@logout）",
+        "Disconnect locally",
+    ),
+    (
+        "@@doctor",
+        "检查连接和模型列表，不推理",
+        "Check connection and models",
+    ),
+    (
+        "@@doctor --full",
+        "确认费用后验证推理",
+        "Confirm paid inference test",
+    ),
+    ("@@settings", "设置与本地化", "Settings and language"),
+    (
+        "@@permissions",
+        "离线审核与撤销权限",
+        "Review or revoke permissions",
+    ),
+    (
+        "@@models --current",
+        "本地查看当前模型",
+        "Show current model",
+    ),
+    (
+        "@@models --refresh",
+        "联网刷新模型列表",
+        "Refresh models online",
+    ),
 ];
-
 pub(super) fn management(
     reader: &mut impl Read,
     out: &mut impl Write,
     color: bool,
+    english: bool,
     jobs: &mut Jobs,
 ) -> io::Result<Input> {
+    let items: Vec<_> = COMMANDS
+        .iter()
+        .map(|&(cmd, zh, en)| (cmd, if english { en } else { zh }))
+        .collect();
     Ok(
-        match select(reader, out, "CONFIG MODE", COMMANDS, color, false, jobs)? {
+        match select(reader, out, "CONFIG MODE", &items, color, false, jobs)? {
             Choice::Item(i) => Input::Config(COMMANDS[i].0.as_bytes().to_vec()),
             Choice::Dismiss => Input::Dismiss,
             Choice::Interrupt => Input::Cancel,
@@ -158,7 +200,10 @@ impl List {
             lines.push(clip(&format!("/ {}", self.filter), width));
         }
         if self.matches.is_empty() {
-            lines.push(clip("无匹配项", width));
+            lines.push(clip(
+                crate::agent::settings::Ui::load().tr("无匹配项", "No matches"),
+                width,
+            ));
         }
         for (offset, &i) in self.matches.iter().skip(self.top).take(page).enumerate() {
             let (name, description) = items[i];

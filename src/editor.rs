@@ -134,7 +134,7 @@ fn indicator(out: &mut impl Write, mode: Prefix, model: &str, color: bool) -> io
     if color {
         write!(out, "\x1b[{style}m")?;
     }
-    let suffix = if matches!(mode, Prefix::Agent(_)) {
+    let suffix = if !model.is_empty() && matches!(mode, Prefix::Agent(_)) {
         " - "
     } else {
         ""
@@ -167,13 +167,15 @@ impl Editor {
         session: &mut Session,
         prompt: &str,
     ) -> io::Result<Input> {
+        let ui = crate::agent::settings::Ui::load();
+        let color = self.settings.highlight && ui.color;
         let mut editing = Editing::begin()?;
         let mut out = io::stderr().lock();
         let primary = prompt == "rush> ";
         let mut mode = Prefix::Shell;
         let mut model = String::new();
         if primary {
-            indicator(&mut out, mode, &model, self.settings.highlight)?;
+            indicator(&mut out, mode, &model, color)?;
         }
         write!(out, "{prompt}")?;
         let lines = &self.history.lines;
@@ -247,12 +249,8 @@ impl Editor {
                     }
                     writeln!(out)?;
                     if primary && line == b"@@" {
-                        let choice = menu::management(
-                            reader,
-                            &mut out,
-                            self.settings.highlight,
-                            &mut session.jobs,
-                        );
+                        let choice =
+                            menu::management(reader, &mut out, color, ui.en, &mut session.jobs);
                         editing.finish()?;
                         return choice;
                     }
@@ -312,7 +310,7 @@ impl Editor {
                         } else if !matches.is_empty() {
                             writeln!(out, "\n\x1b[2K{}", matches.join("  "))?;
                             if primary {
-                                indicator(&mut out, mode, &model, self.settings.highlight)?;
+                                indicator(&mut out, mode, &model, color)?;
                             }
                         }
                     }
@@ -334,12 +332,27 @@ impl Editor {
                     if !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
                     } else if !matches!(previous, Prefix::Agent(_)) {
-                        model = session.preview_model().map_or_else(
-                            || "Not configured".into(),
-                            |cfg| format!("{} / {}", cfg.model, cfg.instance.unwrap_or_default()),
-                        );
+                        let preview = session.preview_model();
+                        model = if !ui.model {
+                            String::new()
+                        } else {
+                            preview.map_or_else(
+                                || "Not configured".into(),
+                                |cfg| {
+                                    if ui.provider {
+                                        format!(
+                                            "{} / {}",
+                                            cfg.model,
+                                            cfg.instance.unwrap_or_default()
+                                        )
+                                    } else {
+                                        cfg.model
+                                    }
+                                },
+                            )
+                        };
                     }
-                    indicator(&mut out, mode, &model, self.settings.highlight)?;
+                    indicator(&mut out, mode, &model, color)?;
                 }
             }
             // 显示替换字符时仍按原始字节提交，避免无效 UTF-8 隐藏后续输入。
@@ -353,7 +366,7 @@ impl Editor {
                 &mut out,
                 &text,
                 display_pos,
-                self.settings.highlight && mode == Prefix::Shell,
+                color && mode == Prefix::Shell,
                 prompt,
             )?;
         }

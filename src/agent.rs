@@ -5,7 +5,7 @@ mod chat;
 pub(crate) mod models;
 pub(crate) use models::{current_model, models};
 mod config;
-pub(crate) use config::{Summary, credentials, selection, summary};
+pub(crate) use config::{Summary, credentials, selection, settings, summary};
 mod output;
 mod sse;
 

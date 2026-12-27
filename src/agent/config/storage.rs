@@ -376,6 +376,7 @@ fn scalar(value: &Value, out: &mut String) -> Result<(), &'static str> {
                 .map_err(|_| INVALID)?
                 .replace('\u{7f}', "\\u007f"),
         ),
+        Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Integer(n) => out.push_str(&n.to_string()),
         Value::Array(items) => {
             out.push('[');

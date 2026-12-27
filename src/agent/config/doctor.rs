@@ -3,7 +3,6 @@ use super::{Config, Delivery, Inspection, inspect, location, origin, selection};
 use crate::agent::{
     Event, Provider, chat,
     models::{self, Failure},
-    runtime,
 };
 use crate::editor::Editing;
 use nix::unistd::{getpgrp, tcgetpgrp};
@@ -72,13 +71,20 @@ pub(in crate::agent) fn run(
 ) -> io::Result<u8> {
     let (cfg, auth) = checked(view, delivery)
         .map_err(|e| io::Error::other(format!("本地配置或凭据诊断失败，{e}")))?;
-    let rt = runtime()?;
+    models::foreground(|rt| diagnose(rt, cfg, auth, full))
+}
+
+fn diagnose(rt: &tokio::runtime::Runtime, cfg: Config, auth: &str, full: bool) -> io::Result<u8> {
     // 保持子进程默认 SIGINT 处置，父 Shell 统一回收和还原终端。
     let result = rt.block_on(async {
-        tokio::time::timeout(models::LIMITS.total, models::fetch(&cfg))
-            .await
-            .unwrap_or(Err(Failure::Timeout))
-    });
+        tokio::select! {
+            biased;
+            key = models::escape() => key.map(|_| None),
+            result = tokio::time::timeout(models::LIMITS.total, models::fetch(&cfg)) =>
+                Ok(Some(result.unwrap_or(Err(Failure::Timeout)))),
+        }
+    })?;
+    let Some(result) = result else { return Ok(0) };
     match result {
         Ok(page) if page.partial || page.ids.is_empty() => {
             println!(
@@ -121,8 +127,10 @@ pub(in crate::agent) fn run(
         println!("已取消推理验证");
         return Ok(0);
     }
-    let mut chat = chat::Chat::new(&rt, cfg, reqwest::Client::builder(), &models::LIMITS)?;
+    let mut chat = chat::Chat::new(rt, cfg, reqwest::Client::builder(), &models::LIMITS)?;
+    chat.escape = chat::Escape::Listening(Box::pin(models::escape()));
     match probe(&mut chat) {
+        Err(_) if matches!(chat.escape, chat::Escape::Cancelled) => Ok(0),
         Ok(()) => {
             crate::agent::OBSERVED.set(crate::agent::STREAMED);
             println!("合成推理流完整结束");

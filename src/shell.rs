@@ -153,6 +153,10 @@ impl Session {
             if !view.fresh() {
                 return Err(io::Error::other(RETRY));
             }
+            // Esc 在写入列表之前返回，保留原缓存。
+            if file.metadata()?.len() == 0 {
+                return Ok(0);
+            }
             let page = Listing::receive(file)?;
             let (_, page) = self.listing.insert((view.clone(), page));
             if !enhanced || page.ids.is_empty() {

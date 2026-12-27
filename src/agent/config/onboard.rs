@@ -29,6 +29,7 @@ use std::{
 };
 use toml::{Table, Value};
 
+mod connection;
 mod providers;
 
 enum Stop {
@@ -200,7 +201,7 @@ impl Wizard<'_> {
             .ok_or("选择无效".into())
     }
 
-    fn provider(&mut self, draft: &mut Table) -> Result<(String, Option<Page>)> {
+    fn provider(&mut self, draft: &mut Table, new_only: bool) -> Result<(String, Option<Page>)> {
         let providers = draft
             .get_mut("providers")
             .and_then(Value::as_table_mut)
@@ -208,8 +209,15 @@ impl Wizard<'_> {
         let names: Vec<_> = providers.keys().cloned().collect();
         let labels: Vec<_> = names.iter().map(|name| format!("编辑 {name}")).collect();
         let mut options = vec!["DeepSeek", "自定义 OpenAI Chat Completions"];
-        options.extend(labels.iter().map(String::as_str));
-        let choice = self.choose("新建提供商或编辑已有实例", &options)?;
+        if !new_only {
+            options.extend(labels.iter().map(String::as_str));
+        }
+        let title = if new_only {
+            "新建提供商"
+        } else {
+            "新建提供商或编辑已有实例"
+        };
+        let choice = self.choose(title, &options)?;
         let existing = choice.checked_sub(2).and_then(|i| names.get(i));
         let name = match existing {
             Some(id) => id.clone(),
@@ -221,10 +229,14 @@ impl Wizard<'_> {
                 id
             }
         };
+        if new_only && (!super::valid_instance(&name) || name.starts_with('-')) {
+            eprintln!("rush: 提供商实例名无效");
+            return Err(Stop::Status(2));
+        }
         if !super::valid_instance(&name) {
             return Err("提供商实例名无效".into());
         }
-        let mut provider = providers
+        let provider = providers
             .get(&name)
             .and_then(Value::as_table)
             .cloned()
@@ -238,6 +250,22 @@ impl Wizard<'_> {
                 ""
             }),
         )?;
+        let (provider, pending) =
+            self.auth(&name, provider, url, existing.is_some(), choice == 0)?;
+        providers.insert(name.clone(), provider.into());
+        Ok((name, pending))
+    }
+
+    fn auth(
+        &mut self,
+        name: &str,
+        mut provider: Table,
+        url: String,
+        allow_keep: bool,
+        preset: bool,
+    ) -> Result<(Table, Option<Page>)> {
+        let old = provider.get("base_url").and_then(Value::as_str);
+        let old_env = provider.get("api_key_env").cloned();
         let (_, local) =
             super::endpoint(&url).ok_or("端点无效，须为 HTTPS 或字面回环 IP 的 HTTP 地址")?;
         enum Auth {
@@ -256,8 +284,8 @@ impl Wizard<'_> {
         if local {
             auth.push(("无认证", Auth::Anonymous))
         }
-        if existing.is_some()
-            && let Ok(source) = Source::parse(&provider, &name, local)
+        if allow_keep
+            && let Ok(source) = Source::parse(&provider, name, local)
             && (!matches!(source, Source::Session(_)) || old == Some(&url))
         {
             auth.push(("保留原凭据引用", Auth::Keep))
@@ -285,7 +313,7 @@ impl Wizard<'_> {
             Auth::Environment => {
                 let key = line(
                     "环境变量名（勿输入密钥）",
-                    if choice == 0 { "DEEPSEEK_API_KEY" } else { "" },
+                    if preset { "DEEPSEEK_API_KEY" } else { "" },
                 )?;
                 if !super::valid_name(&key) {
                     return Err("环境变量名无效".into());
@@ -305,8 +333,10 @@ impl Wizard<'_> {
                 }
             }
         };
-        providers.insert(name.clone(), provider.into());
-        Ok((name, pending))
+        if old_env.is_some() && old_env.as_ref() == provider.get("api_key_env") {
+            eprintln!("保留同名环境变量，本地无法感知变量值变化");
+        }
+        Ok((provider, pending))
     }
 
     fn verify(&mut self, snapshot: &Snapshot, name: &str, page: Option<&Page>) -> Result<Listing> {
@@ -400,26 +430,15 @@ impl Wizard<'_> {
         let mut snapshot = Snapshot::begin()?;
         eprintln!("初始化提供商 · Esc 或 Ctrl+D 取消 · 仅在隐藏提示中输入密钥");
         let draft = &mut snapshot.draft;
-        // 修改实例前冻结旧单目标授权，避免同名实例变更凭据后继承。
-        if draft
-            .get("permissions")
-            .and_then(|v| v.get("auto"))
-            .is_some()
-            && draft
-                .get("permissions")
-                .and_then(|v| v.get("trust"))
-                .is_none()
-        {
-            selection::grants(draft, None)?;
-        }
-        let (name, pending) = self.provider(draft)?;
+        selection::freeze(draft)?;
+        let (name, pending) = self.provider(draft, false)?;
         let list = self.verify(&snapshot, &name, pending.as_ref())?;
         let model = self.model(list)?;
         let draft = &mut snapshot.draft;
         draft.insert(
             "agent".into(),
             Table::from_iter([
-                ("provider".into(), Value::from(name)),
+                ("provider".into(), Value::from(name.clone())),
                 ("model".into(), Value::from(model)),
             ])
             .into(),
@@ -438,6 +457,23 @@ impl Wizard<'_> {
             source.label(),
             cfg.model
         );
+        self.review(draft, &cfg, &source)?;
+        confirm("确认保存配置？")?;
+        foreground()?;
+        let warning = snapshot.publish_draft(
+            &name,
+            pending.as_ref().map(Page::bytes),
+            &mut self.session.vault,
+            &System,
+            |f, b| f.write_all(b),
+        )?;
+        self.session.saved_default();
+        if let Some(e) = warning {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+    fn review(&mut self, draft: &mut Table, cfg: &super::Config, source: &Source) -> Result<()> {
         if cfg.permissions.needs_review() {
             let code = self.session.wizard_job(|| {
                 // 复核沿用规范模式和随机挑战。Esc 也结束本行，父作业守卫恢复终端。
@@ -446,7 +482,7 @@ impl Wizard<'_> {
                 mode.control_chars[SpecialCharacterIndices::VEOL as usize] = 27;
                 termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &mode)?;
                 Ok(
-                    match selection::ask(draft, &cfg, &source).map_err(io::Error::other)? {
+                    match selection::ask(draft, cfg, source).map_err(io::Error::other)? {
                         Some(Answer::Yes) => 0,
                         Some(Answer::Ask) => 10,
                         _ => 11,
@@ -454,21 +490,12 @@ impl Wizard<'_> {
                 )
             })?;
             match code {
-                0 => selection::grants(draft, Some(&cfg))?,
+                0 => selection::grants(draft, Some(cfg))?,
                 10 => {}
                 11 => return Err(Stop::Status(0)),
                 _ => return Err(Stop::Status(code)),
             }
         }
-        confirm("确认保存配置？")?;
-        foreground()?;
-        snapshot.publish_draft(
-            pending.as_ref().map(Page::bytes),
-            &mut self.session.vault,
-            &System,
-            |f, b| f.write_all(b),
-        )?;
-        self.session.saved_default();
         Ok(())
     }
 }

@@ -125,6 +125,21 @@ impl Snapshot {
         encode(&draft)
     }
 
+    pub(super) fn connection_stamp(&self, rewritten: bool) -> Result<String, &'static str> {
+        // 提交编码可能补入空信任表。仅删除受管凭据时，配置指纹应保持不变。
+        let (text, metadata) = read(&self.path).map_err(|_| super::selection::RETRY)?;
+        let stamp = super::selection::stamp(&text, &metadata);
+        let matches = if rewritten {
+            text == self.encoded()?
+        } else {
+            stamp == self.stamp()
+        };
+        if !matches {
+            return Err(super::selection::RETRY);
+        }
+        Ok(stamp)
+    }
+
     pub(super) fn stamp(&self) -> String {
         self.metadata
             .as_ref()
@@ -487,6 +502,36 @@ policy='''"check \"quotes\"\nline two"'''
         f.snapshot().save().unwrap();
         assert!(fs::read(&backup).unwrap() == OLD.as_bytes());
         f.clean();
+    }
+
+    #[test]
+    fn connection_checks_committed_permissions_and_rejects_later_edits() {
+        let f = Fixture::new();
+        let mut pending = f.snapshot();
+        pending.draft["providers"]["default"]
+            .as_table_mut()
+            .unwrap()
+            .remove("api_key_env");
+        pending.save().unwrap();
+        let saved = f.snapshot();
+        assert_eq!(
+            saved.draft["permissions"]["trust"]
+                .as_table()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(pending.connection_stamp(true), Ok(saved.stamp()));
+
+        fs::write(f.path(), format!("{}# concurrent edit\n", saved.original)).unwrap();
+        assert_eq!(
+            pending.connection_stamp(true),
+            Err(super::super::selection::RETRY)
+        );
+        assert_eq!(
+            saved.connection_stamp(false),
+            Err(super::super::selection::RETRY)
+        );
     }
 
     #[test]

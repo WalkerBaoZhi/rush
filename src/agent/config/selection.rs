@@ -376,6 +376,21 @@ impl Switch {
 }
 
 // 在改变实例之前将旧绑定显式化。记住新目标时仅追加对应规则摘要。
+pub(super) fn freeze(draft: &mut Table) -> Result<(), &'static str> {
+    if draft
+        .get("permissions")
+        .and_then(|v| v.get("auto"))
+        .is_some()
+        && draft
+            .get("permissions")
+            .and_then(|v| v.get("trust"))
+            .is_none()
+    {
+        grants(draft, None)?;
+    }
+    Ok(())
+}
+
 pub(super) fn grants(table: &mut Table, remember: Option<&Config>) -> Result<(), &'static str> {
     let (default, _) = select(table)?;
 

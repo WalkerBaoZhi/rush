@@ -14,6 +14,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("@@providers", "浏览、切换或删除提供商"),
     ("@@onboard", "初始化或编辑提供商"),
+    ("@@connect", "添加连接或轮换认证（@@login）"),
+    ("@@disconnect", "本地解除认证（@@logout）"),
     ("@@models --current", "本地查看当前模型"),
     ("@@models --refresh", "联网刷新模型列表"),
 ];

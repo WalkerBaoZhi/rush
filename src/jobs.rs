@@ -12,6 +12,7 @@ use std::io::{self, Write};
 pub struct Job {
     pub group: Option<Pid>,
     pub name: String,
+    pub internal: bool,
     live: BTreeMap<Pid, Option<Signal>>,
     last: Option<Pid>,
     status: u8,
@@ -113,6 +114,17 @@ pub struct Jobs {
 }
 
 impl Jobs {
+    // 已停止或转入后台的内部作业仍持有 fork 时的配置、授权和私有描述符。
+    pub fn expire_internal(&mut self) {
+        self.refresh();
+        self.entries.retain(|_, job| {
+            if job.internal {
+                job.terminate();
+            }
+            !job.internal
+        });
+    }
+
     fn record(&mut self, event: Event) {
         self.entries.values_mut().any(|job| job.update(event));
     }

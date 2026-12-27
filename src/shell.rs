@@ -1,9 +1,13 @@
+mod command;
+pub(crate) mod environment;
+use command::Command;
+use environment::Environment;
 mod recent;
 use crate::agent::models::{Listing, Query, valid_id};
 use crate::agent::selection::{RETRY, Switch, View};
 use crate::executor::Streams;
 use crate::jobs::{Job, Jobs};
-use crate::parser::{self, Condition, Redirect, SimpleCommand};
+use crate::parser::{self, Condition, SimpleCommand};
 use crate::terminal;
 use nix::unistd::{ForkResult, Pid, fork, setpgid};
 use std::env;
@@ -21,6 +25,9 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    pub environment: Environment,
+    pub agent_stale: bool,
+    pub history_stale: bool,
     records: recent::Records,
     pub status: u8,
     listing: Option<(View, Listing)>,
@@ -213,7 +220,7 @@ impl Session {
             .into_iter()
             .map(Word::literal)
             .collect(),
-            redirects: vec![],
+            ..Default::default()
         };
         self.jobs.interruption = None;
         if let Err(error) = self.launch(std::iter::once(Stage::Agent(command)), false) {
@@ -276,6 +283,7 @@ impl Session {
         let mut report = None;
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
+            job.internal = !matches!(stage, Stage::Command(_));
             let mut wizard = None;
             let mut query = None;
             let mut review = None;
@@ -315,16 +323,15 @@ impl Session {
                     SimpleCommand::default()
                 }
             };
-            let argv: Vec<_> = cmd
-                .words
-                .into_iter()
-                .flat_map(|w| w.fields(self.status))
-                .collect();
-            let program = argv.first().map(|p| p.as_bytes());
-            let builtin = matches!(
-                program,
-                None | Some(b"cd" | b"pwd" | b"exit" | b"jobs" | b"fg" | b"bg")
-            );
+            let cmd = match Command::prepare(cmd, self.status, &self.environment) {
+                Ok(cmd) => cmd,
+                Err(message) => {
+                    job.terminate();
+                    eprintln!("rush: {message}");
+                    self.status = 2;
+                    return Ok(Outcome::Continue);
+                }
+            };
             let mut streams = match Streams::stage(&mut input, index + 1 == count) {
                 Ok(streams) => streams,
                 Err(e) => {
@@ -338,8 +345,8 @@ impl Session {
                 job.name = "模型授权复核".into();
             } else if query.is_some() {
                 job.name = "@@models".into();
-            } else if builtin && count == 1 && !background {
-                let (code, exit) = self.run_stage(streams, cmd.redirects, &argv, true);
+            } else if cmd.builtin() && count == 1 && !background {
+                let (code, exit) = self.run_stage(streams, cmd, true);
                 self.status = code;
                 return Ok(if exit {
                     Outcome::Exit
@@ -350,12 +357,16 @@ impl Session {
             if background && !self.jobs.tty && index == 0 {
                 streams.detach_input()?;
             }
-            if let Some(name) = argv.first() {
+            if let Some(name) = cmd.argv.first() {
                 if !job.name.is_empty() {
                     job.name.push_str(" | ");
                 }
-                job.name
-                    .push_str(&name.to_string_lossy().escape_debug().to_string());
+                if cmd.hidden_program {
+                    job.name.push_str("<命令>");
+                } else {
+                    job.name
+                        .push_str(&name.as_bytes().escape_ascii().to_string());
+                }
             }
             // SAFETY: Rush 在此路径严格单线程，无启动线程或持有的锁。
             // 子进程独立打开重定向（包括 FIFO），随后 exec 或 _exit，不运行父会话析构。
@@ -386,12 +397,12 @@ impl Session {
                             if let Some(query) = query {
                                 return crate::agent::models(delivery, &view, query);
                             }
-                            let args = argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
+                            let args = cmd.argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
                             return crate::run(args, |task, mode| {
                                 crate::agent::foreground(task, mode, delivery, Some(view))
                             });
                         }
-                        Ok(self.run_stage(streams, cmd.redirects, &argv, false).0)
+                        Ok(self.run_stage(streams, cmd, false).0)
                     })();
                     let code = result.unwrap_or_else(|e| {
                         eprintln!("rush: 子进程: {e}");
@@ -432,15 +443,9 @@ impl Session {
         Ok(Outcome::Continue)
     }
 
-    fn run_stage(
-        &mut self,
-        mut streams: Streams,
-        redirects: Vec<Redirect>,
-        argv: &[OsString],
-        parent: bool,
-    ) -> (u8, bool) {
-        for redirect in redirects {
-            if let Err(error) = streams.redirect(redirect, self.status) {
+    fn run_stage(&mut self, mut streams: Streams, cmd: Command, parent: bool) -> (u8, bool) {
+        for redirect in cmd.redirects {
+            if let Err(error) = streams.redirect(redirect, self.status, &self.environment) {
                 if parent && terminal::interrupted() {
                     self.jobs.interruption = Some(Outcome::Interrupted);
                     eprintln!();
@@ -450,14 +455,24 @@ impl Session {
                 return (1, false);
             }
         }
-        let Some((program, args)) = argv.split_first() else {
+        let Some((program, args)) = cmd.argv.split_first() else {
+            if let Some(next) = cmd.overlay {
+                self.commit_environment(next);
+            }
             return (0, false);
         };
+        let effective = cmd.overlay.as_ref().unwrap_or(&self.environment);
         match program.as_bytes() {
+            name @ (b"export" | b"unset") => (
+                self.change_variables(name == b"export", args, cmd.overlay.as_ref(), &mut streams),
+                false,
+            ),
             b"cd" | b"pwd" | b"exit" => run_builtin(
                 program,
                 args,
                 self.status,
+                effective,
+                cmd.hidden_args,
                 &mut streams.output,
                 &mut streams.error,
             ),
@@ -470,7 +485,10 @@ impl Session {
                     .builtin(name, args, &mut streams.output, &mut streams.error),
                 false,
             ),
-            _ => (streams.exec(program, args), false),
+            _ => (
+                streams.exec(program, args, effective, cmd.hidden_program),
+                false,
+            ),
         }
     }
 }
@@ -478,6 +496,8 @@ fn run_builtin(
     program: &OsStr,
     args: &[OsString],
     previous: u8,
+    effective: &Environment,
+    hidden_args: bool,
     mut output: impl Write,
     mut error: impl Write,
 ) -> (u8, bool) {
@@ -499,9 +519,17 @@ fn run_builtin(
         (b"cd", _) if args.len() <= 1 => args
             .first()
             .cloned()
-            .or_else(|| env::var_os("HOME"))
+            .or_else(|| effective.get(OsStr::new("HOME")))
             .ok_or_else(|| "cd: 未设置 HOME".to_string())
-            .and_then(|path| env::set_current_dir(&path).map_err(|e| format!("cd: {path:?}: {e}"))),
+            .and_then(|path| {
+                env::set_current_dir(&path).map_err(|e| {
+                    if hidden_args || args.is_empty() {
+                        format!("cd: {e}")
+                    } else {
+                        format!("cd: {path:?}: {e}")
+                    }
+                })
+            }),
         _ => {
             let _ = writeln!(error, "rush: {program:?}: 内置命令或参数错误");
             return (2, false);

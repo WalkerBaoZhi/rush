@@ -44,7 +44,9 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
 未引用、未转义的词首 # 注释到行末。用分号 ; 顺序执行逻辑链，例如 false; echo $?。
 完整换行结束单元。先检查整个单元的语法，出错返回 2。中断或挂起跳过本单元剩余命令。
-未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
+未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\nNAME=值 设置会话变量，NAME=值 命令 仅临时覆盖。export [名称或赋值...] 导出，unset [名称...] 删除。
+export 仅列名称。导出值可被外部程序读取。持久导出环境改变后，请重启 Rush 再使用 Agent 和管理入口。
+暂不支持命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 @@connect [实例]（@@login）添加连接或轮换认证，@@disconnect [实例]（@@logout）本地解除认证。
@@ -195,6 +197,11 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
             }
         };
         match input {
+            editor::Input::Config(_) | editor::Input::Agent(..) if session.agent_stale => {
+                eprintln!("rush: 导出环境已变化，请重启 Rush 后再使用 Agent 或管理入口");
+                session.status = 1;
+                continue;
+            }
             editor::Input::Config(line) => {
                 session.prune(None);
                 if matches!(
@@ -282,6 +289,9 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                 if let Some(editor) = &mut editor
                     && let Ok(text) = std::str::from_utf8(&pending)
                 {
+                    if session.history_stale {
+                        editor.history.detach();
+                    }
                     editor.history.record(text);
                 }
             }

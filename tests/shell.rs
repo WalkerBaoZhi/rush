@@ -705,9 +705,6 @@ fn unsupported_forms_reject_the_entire_line() {
     let s = Sandbox::new();
     s.program("mark", ": > marker");
     for line in [
-        "NAME=value",
-        "NAME='a b' mark",
-        "mark && NAME=value",
         "mark $(mark)",
         "mark `mark`",
         "pwd \"$(mark)\"",
@@ -1059,8 +1056,6 @@ fn syntax_error_preserves_only_prior_units() {
         "probe '",
         "probe \\",
         "probe &&",
-        "export x",
-        "unset x",
         "alias x",
         "cd -",
         ":",
@@ -1079,4 +1074,260 @@ fn syntax_error_preserves_only_prior_units() {
         assert_eq!(out.stderr, "rush: 缺少命令\n".as_bytes());
         check(out, 2, b"", "rush:");
     }
+}
+
+#[test]
+fn session_values_and_export_flags() {
+    let s = Sandbox::new();
+    s.program(
+        "show",
+        r#"printf '<%s><%s>\n' "${A-missing}" "${B-missing}""#,
+    );
+    s.program("args", r#"printf '%s\0' "$@""#);
+    let script = r#"A=1 B=$A; args "$A" "$B"; show
+export B; A=; show
+unset A B; export A; show
+A=; show
+A='a b'; export B=$A; show
+unset A B MISSING; show"#;
+    let expected = b"1\x001\0<missing><missing>\n<missing><1>\n<missing><missing>\n<><missing>\n<a b><a b>\n<missing><missing>\n";
+    for binary in ["/bin/sh", env!("CARGO_BIN_EXE_rush")] {
+        check(s.launch(binary, &["-c", script], b""), 0, expected, "");
+        check(
+            s.launch(binary, &[] as &[&str], script.as_bytes()),
+            0,
+            expected,
+            "",
+        );
+    }
+    check(
+        s.run(&["args", "A=x", "export", "unset"], b""),
+        0,
+        b"A=x\0export\0unset\0",
+        "",
+    );
+    check(
+        s.run(&[], b"A='a\tb\nc'; B=; args $A $B \"$B\" \"A=$A\" A=1\n"),
+        0,
+        b"a\0b\0c\0\0A=a\tb\nc\0A=1\0",
+        "",
+    );
+    check(
+        s.run(&[], b"export A='\xff *;x'; B=$A; args \"$B\"; show\n"),
+        0,
+        b"\xff *;x\0<\xff *;x><missing>\n",
+        "",
+    );
+    check(
+        s.launch_with_env(
+            env!("CARGO_BIN_EXE_rush"),
+            &["-c", "args \"$A\"; show"],
+            b"",
+            &[("A", OsStr::from_bytes(b"\xfe"))],
+        ),
+        0,
+        b"\xfe\0<\xfe><missing>\n",
+        "",
+    );
+}
+
+#[test]
+fn prefixes_scope_and_paths() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '%s|%s|%s\n' "$1" "$A" "$B""#);
+    check(
+        s.run(
+            &[
+                "-c",
+                r#"A=old; A=new B=$A probe "$A" >"$A"; probe "$A"; A=1 export B=2; probe "$A""#,
+            ],
+            b"",
+        ),
+        0,
+        b"old||\nold||2\n",
+        "",
+    );
+    assert_eq!(fs::read(s.0.join("old")).unwrap(), b"old|new|new\n");
+    assert!(!s.0.join("new").exists());
+    check(
+        s.run(&["-c", "HOME=/tmp cd; pwd; cd; ./probe back"], b""),
+        0,
+        b"/tmp\nback||\n",
+        "",
+    );
+    check(s.run(&["-c", "PATH=missing probe"], b""), 127, b"", "rush");
+    check(s.run(&["-c", "PATH=missing; probe"], b""), 127, b"", "rush");
+    check(
+        s.run(
+            &[
+                "-c",
+                "PATH= probe here; PATH=no:; probe end; unset PATH; echo default",
+            ],
+            b"",
+        ),
+        0,
+        b"here||\nend||\ndefault\n",
+        "",
+    );
+    let pipeline = "export A=old; export A=new | probe right; unset A | /bin/cat; \
+                    /bin/false && A=bad; probe end";
+    check(
+        s.run(&["-c", pipeline], b""),
+        0,
+        b"right|old|\nend|old|\n",
+        "",
+    );
+    check(
+        s.run(
+            &[
+                "-c",
+                "A=tmp export A=kept; probe same; A=tmp unset A; probe gone",
+            ],
+            b"",
+        ),
+        0,
+        b"same|kept|\ngone||\n",
+        "",
+    );
+    let pid = s.run(&["-c", "A=$$; /bin/echo $A $$ | /bin/cat"], b"");
+    let ids: Vec<_> = pid
+        .stdout
+        .strip_suffix(b"\n")
+        .unwrap()
+        .split(|&b| b == b' ')
+        .collect();
+    assert!(pid.status.success() && pid.stderr.is_empty());
+    assert_eq!(ids.len(), 2);
+    assert!(!ids[0].is_empty() && ids[0].iter().all(u8::is_ascii_digit));
+    assert_eq!(ids[0], ids[1]);
+    check(
+        s.run(&[], b"export A=old\nexport A=new &\nprobe parent\n"),
+        0,
+        b"parent|old|\n",
+        "[1] Running export",
+    );
+    for fail in [
+        "A=bad missing",
+        "A=bad probe >missing/file",
+        "A=bad >missing/file",
+        "export A=bad >missing/file",
+    ] {
+        check(
+            s.run(
+                &["-c", &format!("export A=old; {fail}; probe restored")],
+                b"",
+            ),
+            0,
+            b"restored|old|\n",
+            "rush",
+        );
+    }
+}
+
+#[test]
+fn variables_atomic_and_private() {
+    let s = Sandbox::new();
+    for bad in [
+        "export A=changed 1bad",
+        "unset A 1bad",
+        "unset A PWD",
+        "export A=changed OLDPWD=bad",
+        "A=changed PWD=bad",
+        "PWD=bad /bin/echo leak",
+        "OLDPWD=bad",
+        "$$=bad",
+        "$?=bad",
+    ] {
+        check(s.run(&["-c", bad], b""), 2, b"", "rush");
+        check(
+            s.run(
+                &[],
+                format!("export A=old\n{bad}\n/bin/echo $? \"$A\"\n").as_bytes(),
+            ),
+            0,
+            b"2 old\n",
+            "rush",
+        );
+    }
+    check(
+        s.run(&["-c", "unset; unset OLDPWD; export PWD OLDPWD"], b""),
+        0,
+        b"",
+        "",
+    );
+    let list = s.run(&["-c", "export Z=sentinel A; export"], b"");
+    assert!(list.status.success() && list.stderr.is_empty());
+    let names: Vec<_> = list
+        .stdout
+        .strip_suffix(b"\n")
+        .unwrap()
+        .split(|&b| b == b'\n')
+        .collect();
+    assert!(
+        names.is_sorted()
+            && names.contains(&b"A".as_slice())
+            && names.contains(&b"Z".as_slice())
+            && !list.stdout.contains(&b'=')
+    );
+    let bad = s.run(&["-c", "export 1bad=sentinel"], b"");
+    assert!(!bad.stderr.windows(8).any(|bytes| bytes == b"sentinel"));
+    check(bad, 2, b"", "rush");
+}
+
+#[test]
+fn environment_empty_command_keeps_local_attribute() {
+    let s = Sandbox::new();
+    check(
+        s.run(&["-c", r#"A=sentinel $MISSING; /usr/bin/printenv A"#], b""),
+        1,
+        b"",
+        "",
+    );
+}
+
+#[test]
+fn environment_split_command_redacts_arguments() {
+    let s = Sandbox::new();
+    let out = s.run(&["-c", "CMD='cd sentinel-missing'; $CMD"], b"");
+    assert!(!out.stderr.windows(8).any(|bytes| bytes == b"sentinel"));
+    check(out, 1, b"", "cd");
+}
+
+#[test]
+fn environment_pid_in_redirect_is_main_pid() {
+    let s = Sandbox::new();
+    check(
+        s.run(
+            &["-c", r#"/bin/echo $$ >"pid-$$"; /usr/bin/test -s "pid-$$""#],
+            b"",
+        ),
+        0,
+        b"",
+        "",
+    );
+}
+
+#[test]
+fn environment_export_repeated_name_keeps_explicit_value() {
+    let s = Sandbox::new();
+    check(
+        s.run(&["-c", "A=tmp export A=kept A; /usr/bin/printenv A"], b""),
+        0,
+        b"kept\n",
+        "",
+    );
+}
+
+#[test]
+fn environment_expanded_data_cannot_inject_assignment() {
+    let s = Sandbox::new();
+    check(
+        s.run(&["-c", r#"A=B=sentinel; export "$A""#], b""),
+        2,
+        b"",
+        "rush",
+    );
+    let out = s.run(&["-c", "1bad=sentinel"], b"");
+    assert!(!out.stderr.windows(8).any(|b| b == b"sentinel"));
+    check(out, 127, b"", "rush");
 }

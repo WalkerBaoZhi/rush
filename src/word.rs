@@ -1,4 +1,4 @@
-use std::env;
+use crate::shell::environment::{Environment, valid_name};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -29,14 +29,29 @@ impl Word {
         }
     }
 
+    // 只检查源码首个未引用片段。展开、引用或转义产生的等号不构成前缀。
+    pub fn assignment(&self) -> Option<&OsStr> {
+        let Part::Bare(first) = self.parts.first()? else {
+            return None;
+        };
+        let name = &first[..first.iter().position(|&b| b == b'=')?];
+        valid_name(name).then(|| OsStr::from_bytes(name))
+    }
+
+    pub fn assigns_special(&self) -> bool {
+        matches!(self.parts.as_slice(),
+            [Part::Variable { name, quoted: false }, Part::Bare(text), ..]
+            if matches!(name.as_slice(), b"?" | b"$") && text.starts_with(b"="))
+    }
+
+    pub fn expanded(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Variable { .. }))
+    }
+
     pub fn validate_program(&self) -> Result<(), &'static str> {
-        if matches!(self.parts.first(), Some(Part::Bare(text)) if text.contains(&b'=')) {
-            return Err("暂不支持变量赋值");
-        }
-        if matches!(
-            self.bare(),
-            Some(b"export" | b"unset" | b"alias" | b"unalias" | b":")
-        ) {
+        if matches!(self.bare(), Some(b"alias" | b"unalias" | b":")) {
             return Err("暂不支持该内置命令");
         }
         if matches!(
@@ -62,7 +77,7 @@ impl Word {
         Ok(())
     }
 
-    pub fn fields(self, status: u8) -> Vec<OsString> {
+    pub fn fields(self, status: u8, env: &Environment) -> Vec<OsString> {
         let mut fields = Vec::new();
         let mut current = None::<OsString>;
         for part in self.parts {
@@ -71,7 +86,7 @@ impl Word {
                     .get_or_insert_default()
                     .push(OsString::from_vec(text)),
                 Part::Variable { name, quoted } => {
-                    let value = variable(&name, status);
+                    let value = variable(&name, status, env);
                     if quoted {
                         current.get_or_insert_default().push(value);
                         continue;
@@ -95,12 +110,12 @@ impl Word {
         fields
     }
 
-    pub fn path(self, status: u8) -> OsString {
+    pub fn path(self, status: u8, env: &Environment) -> OsString {
         let mut path = OsString::new();
         for part in self.parts {
             path.push(match part {
                 Part::Bare(text) | Part::Literal(text) => OsString::from_vec(text),
-                Part::Variable { name, .. } => variable(&name, status),
+                Part::Variable { name, .. } => variable(&name, status, env),
             });
         }
         path
@@ -111,14 +126,11 @@ fn space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n')
 }
 
-fn variable(name: &[u8], status: u8) -> OsString {
+fn variable(name: &[u8], status: u8, env: &Environment) -> OsString {
     match name {
         b"?" => status.to_string().into(),
-        b"$" => std::process::id().to_string().into(),
-        b"PWD" => env::current_dir()
-            .map(|p| p.into_os_string())
-            .unwrap_or_default(),
-        _ => env::var_os(OsStr::from_bytes(name)).unwrap_or_default(),
+        b"$" => env.main_pid.to_string().into(),
+        _ => env.get(OsStr::from_bytes(name)).unwrap_or_default(),
     }
 }
 

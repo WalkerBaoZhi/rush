@@ -253,7 +253,7 @@ impl Editor {
                         write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
                     }
                     writeln!(out)?;
-                    if primary && line == b"@@" {
+                    if primary && !session.agent_stale && line == b"@@" {
                         let ui = crate::agent::settings::Ui::load();
                         let choice = menu::management(
                             reader,
@@ -311,9 +311,13 @@ impl Editor {
                 {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         let matches = if primary && mode == Prefix::Config {
-                            completion::candidates(text, session)
+                            if session.agent_stale {
+                                Vec::new()
+                            } else {
+                                completion::candidates(text, session)
+                            }
                         } else {
-                            candidates(text)
+                            candidates(text, session)
                         };
                         if let [suffix] = matches.as_slice() {
                             line.extend_from_slice(suffix.as_bytes());
@@ -340,9 +344,9 @@ impl Editor {
                     mode = Prefix::Agent(Mode::Ask);
                 }
                 if previous != mode {
-                    if !matches!(mode, Prefix::Agent(_)) {
+                    if session.agent_stale || !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
-                        color = if mode == Prefix::Shell {
+                        color = if session.agent_stale || mode == Prefix::Shell {
                             shell_color
                         } else {
                             self.settings.highlight && crate::agent::settings::Ui::load().color
@@ -541,27 +545,27 @@ fn empty_redraw_writes_prompt_and_cursor_together() {
     assert_eq!(out.0, [b"\r\x1b[2Krush> \r\x1b[6C"]);
 }
 
-fn candidates(text: &str) -> Vec<String> {
+fn candidates(text: &str, session: &Session) -> Vec<String> {
     let token = text
-        .rsplit([' ', '|', '&', '<', '>'])
+        .rsplit([' ', ';', '|', '&', '<', '>'])
         .next()
         .unwrap_or_default();
     if token.is_empty() || token.contains(['\\', '\'', '"', '$']) {
         return Vec::new();
     }
     let prefix = text.strip_suffix(token).unwrap_or_default().trim_end();
-    let command = (prefix.is_empty() || prefix.ends_with(['|', '&'])) && !token.contains('/');
+    let command = (prefix.is_empty() || prefix.ends_with([';', '|', '&'])) && !token.contains('/');
     let mut options = std::collections::BTreeSet::new();
     let (dir, base) = token.rsplit_once('/').map_or((".", token), |(d, b)| {
         (if d.is_empty() { "/" } else { d }, b)
     });
     let dirs = if command {
-        for name in ["cd", "pwd", "exit", "jobs", "fg", "bg"] {
+        for name in ["cd", "pwd", "exit", "jobs", "fg", "bg", "export", "unset"] {
             if name.starts_with(base) {
                 options.insert(name.to_string());
             }
         }
-        env::split_paths(&env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into()))
+        env::split_paths(&session.environment.path())
             .map(|dir| {
                 if dir.as_os_str().is_empty() {
                     ".".into()

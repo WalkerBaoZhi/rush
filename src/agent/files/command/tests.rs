@@ -24,6 +24,7 @@ fn check_output(report: Report, expected: &[u8]) {
 #[test]
 fn only_approved_wc_reads_revalidated_stdin() {
     let tmp = Temp::new();
+    let starts = STARTS.get();
     let path = "greeting.txt";
     let file = tmp.0.join(path);
     fs::write(&file, "hello\n").unwrap();
@@ -55,6 +56,7 @@ fn only_approved_wc_reads_revalidated_stdin() {
         Failure::Stopped(End::ToolRejected)
     );
     assert_eq!(fs::read(&file).unwrap(), b"hello\n");
+    assert_eq!(STARTS.get(), starts + 2);
     for link in [false, true] {
         let result = run_command(&ws, &mut gate, &control(), wc(Some(path)), |_, _| {
             if link {
@@ -66,6 +68,7 @@ fn only_approved_wc_reads_revalidated_stdin() {
             true
         });
         assert_eq!(result.unwrap_err(), Failure::Changed);
+        assert_eq!(STARTS.get(), starts + 2);
     }
 }
 
@@ -195,12 +198,13 @@ for i in range(256):
         Duration::from_secs(5),
     );
     assert!(report.status.success());
-    for (stream, first, last) in [(report.stdout, 0, 255), (report.stderr, 255, 0)] {
+    for (stream, first, last) in [(&report.stdout, 0, 255), (&report.stderr, 255, 0)] {
         assert!(stream.eof);
         assert_eq!(stream.head, vec![first; EDGE]);
         assert_eq!(stream.tail, vec![last; EDGE]);
         assert_eq!(stream.omitted, (1024 * 1024 - 2 * EDGE) as u64);
     }
+    assert_eq!(report.result().unwrap(), (true, "[truncated]".into()));
 }
 
 #[test]

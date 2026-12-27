@@ -114,6 +114,7 @@ impl<'a> Chat<'a> {
                     self.escape = Escape::Cancelled;
                     Err(io::ErrorKind::Interrupted.into())
                 },
+                _ = super::output::wait_closed() => Err(io::ErrorKind::BrokenPipe.into()),
                 result = request => result.map_err(network),
             }
         })

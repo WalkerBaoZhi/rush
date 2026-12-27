@@ -248,10 +248,13 @@ impl Editor<'_> {
                 return Err(e);
             }
         };
+        // O_PATH 不能直接 fsync，通过固定目录句柄重新打开。
+        let synced = File::open(dir).and_then(|parent| parent.sync_all()).is_ok();
         let verified = Snapshot::capture(self.ws, path).is_ok_and(|now| {
             identity(&now.meta) == identity(&staged)
                 && attributes(&now.meta) == attributes(&staged)
                 && now.text == after
+                && synced
         });
         let stopped = control.stopped();
         if !verified || stopped.is_some() {

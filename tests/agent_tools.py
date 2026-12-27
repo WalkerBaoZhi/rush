@@ -56,6 +56,8 @@ def serve(listener, step, responses, task, history, case):
             headers[name.lower()] = value.strip()
         raw = stream.read(int(headers[b'content-length']))
         assert b'fixture-key' not in raw and b'not-final' not in raw
+        if os.getenv("RUSH_MEASURE") and case in ("ok","exact","exhausted"):
+            print(case, step, "POST bytes", len(raw))
         body = json.loads(raw)
         if 'temperature' in body:
             conn.sendall(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
@@ -124,6 +126,9 @@ def run(case, root, listener, env):
     answer = event(dict(content='verified', reasoning_content='hidden-answer', tool_calls=[]), 'stop') + DONE
     responses = [calls(read, search), calls(edit), calls(count), answer]
     history = [[('r', '[[1,"helo"]]'), ('s', '[[1,"helo"]]')], [('e', 'replaced')], [('c', '6')]]
+    if case == "ok":
+        responses[0] = calls(read)
+        history[0] = history[0][:1]
     if case in ('deepseek', 'review_allow'):
         responses[0] = (event(dict(reasoning_content='hidden-'))
                         + event(dict(reasoning_content='思', tool_calls=[]))*6000 + responses[0])
@@ -161,7 +166,7 @@ def run(case, root, listener, env):
         'override': (4, 6, 0), 'full': (4, 1, 0), 'remembered': (4, 0, 0),
         'untrusted_full': (4, 1, 0),
         'deny_full': (0, 1, 1), 'full_no_tty': (0, 0, 1), 'invalid': (0, 0, 1),
-        'ok': (4, 6, 0), 'late': (4, 6, 1), 'deny': (1, 1, 1), 'cancel': (1, 1, 130),
+        'ok': (4, 5, 0), 'interrupt': (2, 4, 130), 'stale': (3, 5, 1), 'pipe': (3, 5, 1), 'late': (4, 6, 1), 'deny': (1, 1, 1), 'cancel': (1, 1, 130),
         'replay': (2, 2, 1), 'deny_write': (2, 3, 1), 'deny_command': (3, 5, 1),
         'no_tty': (1, 0, 1), 'early': (1, 0, 1), 'key': (1, 0, 1),
         'sensitive': (1, 0, 1), 'partial': (3, 4, 1), 'truncated': (1, 0, 1), 'extra': (1, 0, 1), 'duplicate': (1, 0, 1),
@@ -185,6 +190,7 @@ def run(case, root, listener, env):
     if case == 'truncated':
         responses[0] = responses[0][:-len(DONE)]
     with tempfile.TemporaryFile() as output:
+        reader, writer = os.pipe() if case == "pipe" else (None, None)
         pid, tty = pty.fork()
         if not pid:
             if case in ('no_tty', 'full_no_tty', 'remembered', 'auto'):
@@ -193,11 +199,16 @@ def run(case, root, listener, env):
                 signal.signal(signal.SIGHUP, signal.SIG_IGN)
                 fcntl.ioctl(1, termios.TIOCNOTTY)
             os.chdir(root)
-            os.dup2(output.fileno(), 1)
+            if reader is not None:
+                os.close(reader)
+            os.dup2(writer if writer is not None else output.fileno(), 1)
             flags = ['--permissions', 'ask'] if case == 'override' else []
             os.execve(RUSH, [RUSH, *flags, '-a', task], env)
         try:
+            if writer is not None:
+                os.close(writer)
             start = time.monotonic()
+            wait = 0
             buf = b''
             step = answered = reviewed = 0
             while True:
@@ -222,15 +233,37 @@ def run(case, root, listener, env):
                 buf += chunk
                 matches = re.findall('默认拒绝，确认请输入 '.encode() + rb'(yes [0-9]+ [0-9a-f]{8}\r?\n)', buf)
                 if len(matches) > answered:
+                    seen = time.monotonic()
                     answered += 1
+                    if answered == 5 and case == "pipe":
+                        os.close(reader)
+                        reader = None
+                        continue
+                    if answered == 5 and case == "stale":
+                        file.write_bytes(b'hullo\n')
                     assert answered <= approvals, case
                     if case == 'late' and answered == 6:
                         file.write_bytes(b'hullo\n')
                     deny = case.startswith('deny') and answered == approvals
                     reply = b'\n' if deny else matches[-1].replace(b'\r', b'')
-                    os.write(tty, b'\x03' if case == 'cancel' else reply)
+                    os.write(tty, b'\x03' if case == 'cancel' or (case == 'interrupt' and answered == 4) else reply)
+                    wait += time.monotonic() - seen
             _, result = os.waitpid(pid, 0)
+            if os.getenv("RUSH_MEASURE") and case in ("ok","exact","exhausted"):
+                print(case,"total ms",round(1000*(time.monotonic()-start),2),"reply ms",round(1000*wait,3))
             pid = None
+            labels = {
+                'deny_write': ['拒绝 替换', '原文件未改', '已执行 读取'],
+                'deny': ['拒绝 外发', '提议（未执行） 搜索'],
+                'late': ['未验证 替换', '已替换但核验未通过', '取消不会回滚'],
+                'partial': ['已验证 替换', '已替换并回读'],
+                'interrupt': ['已验证 替换', '取消不会回滚', '任务已取消'],
+                'pipe': ['输出管道已关闭', '提议（未执行） 命令', '已验证 替换'],
+                'stale': ['失败 命令', '未验证 替换'],
+            }
+            for label in labels.get(case, []):
+                assert label.encode() in buf.split('动作事实'.encode())[-1], (case, label, buf[-300:])
+            assert not list(root.glob('.rush-*'))
             assert reviewed == int(case.startswith("review_")), case
             actual = (step, answered, os.waitstatus_to_exitcode(result))
             assert actual == (requests, approvals, status), (case, actual)
@@ -239,10 +272,12 @@ def run(case, root, listener, env):
             assert b'hidden-' not in buf and b'fixture-key' not in buf and b'not-final' not in buf
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
-            expected = {'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
+            expected = {'interrupt': b'hello\n', 'pipe': b'hello\n', 'stale': b'hullo\n', 'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
             assert file.read_bytes() == (b'hello\n' if status == 0 and case != 'exact' else expected.get(case, before)), case
             assert not select.select([listener], [], [], 0)[0]
         finally:
+            if reader is not None:
+                os.close(reader)
             if pid is not None:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
@@ -259,7 +294,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
         "provider='openai-chat'\nmodel='fixture'\napi_key_env='TEST_KEY'\n"
         f"base_url='http://127.0.0.1:{sock.getsockname()[1]}/v1'\n")
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, TEST_KEY='fixture-key', PATH='/usr/bin:/bin')
-    for case in ('marker', 'exact', 'exhausted', 'pinned', 'trim', 'deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
+    for case in ('interrupt', 'pipe', 'stale', 'marker', 'exact', 'exhausted', 'pinned', 'trim', 'deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
                  'key', 'sensitive', 'partial', 'replay', 'duplicate', 'extra', 'escape', 'unlisted', 'executable', 'truncated'):
         run(case, root, sock, env)
 

@@ -122,7 +122,7 @@ pub(crate) fn model(
     match choice {
         Choice::Item(i) if i != 0 => Ok(items.get(i).map(|(m, _)| m.to_string())),
         Choice::Interrupt => {
-            jobs.cancelled = true;
+            jobs.interruption = Some(crate::shell::Outcome::Interrupted);
             Ok(None)
         }
         _ => Ok(None),

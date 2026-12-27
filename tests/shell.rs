@@ -144,14 +144,15 @@ fn reject_whole_command_before_execution() {
         "|",
         "||",
         "&&",
-        "; echo",
+        "; ; bad",
+        ";;",
+        "; &",
         "&& echo |",
         "> ",
         "'a",
         "$(",
         "*",
         "\\",
-        "\necho",
         "~",
         "'ok' | | wc",
         "${bad:-x}",
@@ -161,7 +162,6 @@ fn reject_whole_command_before_execution() {
         "<<<x",
         "& bad",
         "\"unfinished",
-        "a # comment",
         "`pwd`",
     ] {
         let line = format!("touch marker {syntax}");
@@ -992,4 +992,91 @@ fn agent_tool_approvals_and_evidence() {
         .output()
         .unwrap();
     check(out, 0, b"", "");
+}
+
+#[test]
+fn units_match_dash() {
+    let s = Sandbox::new();
+    s.program("probe", "printf '%s\\0' \"$@\"");
+    s.program("false", "exit 1");
+    let script = "false; /bin/echo $?; false && probe no || probe a#b '#' \"#\" \\#; # \\\nprobe ab\\\ncd | # ignored\n/bin/cat\nprobe 'a\nb'; pwd";
+    let mut expected = b"1\na#b\0#\0#\0#\0abcd\0a\nb\0".to_vec();
+    expected.extend(s.0.as_os_str().as_bytes());
+    expected.push(b'\n');
+    for binary in ["/bin/sh", env!("CARGO_BIN_EXE_rush")] {
+        check(s.launch(binary, &["-c", script], b""), 0, &expected, "");
+        check(
+            s.launch(binary, &[] as &[&str], script.as_bytes()),
+            0,
+            &expected,
+            "",
+        );
+    }
+}
+
+#[test]
+fn control_is_distinct_from_exit_status() {
+    let s = Sandbox::new();
+    s.program("probe", "printf '%s\\0' \"$@\"");
+    s.program("normal", "exit 130");
+    s.program("interrupt", "kill -INT $$");
+    check(
+        s.run(
+            &[
+                "-c",
+                "normal || probe $?; normal; probe $?; exit 7; probe no",
+            ],
+            b"",
+        ),
+        7,
+        b"130\x00130\0",
+        "",
+    );
+    check(
+        s.run(&["-c", "interrupt | /bin/true || probe no; probe no"], b""),
+        130,
+        b"",
+        "",
+    );
+    check(
+        s.run(&["-c", "interrupt; probe no\nprobe $?"], b""),
+        0,
+        b"130\0",
+        "",
+    );
+}
+
+#[test]
+fn syntax_error_preserves_only_prior_units() {
+    let s = Sandbox::new();
+    s.program("probe", "printf '%s\\0' \"$@\"");
+    fs::write(s.0.join("keep"), b"old").unwrap();
+    for bad in [
+        "; probe",
+        "probe; ; bad",
+        "probe;;",
+        "probe; &",
+        "probe '",
+        "probe \\",
+        "probe &&",
+        "export x",
+        "unset x",
+        "alias x",
+        "cd -",
+        ":",
+    ] {
+        let line = format!("probe ok\nprobe >keep; probe >new; {bad}");
+        for out in [s.run(&["-c", &line], b""), s.run(&[], line.as_bytes())] {
+            check(out, 2, b"ok\0", "rush:");
+            assert_eq!(fs::read(s.0.join("keep")).unwrap(), b"old");
+            assert!(!s.0.join("new").exists());
+        }
+    }
+    for out in [
+        s.run(&["-c", "; probe SECRET\nprobe no"], b""),
+        s.run(&[], b"; probe SECRET\nprobe no\n"),
+    ] {
+        assert_eq!(out.stderr, "rush: 缺少命令\n".as_bytes());
+        check(out, 2, b"", "rush:");
+    }
 }

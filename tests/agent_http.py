@@ -271,7 +271,46 @@ def measure():
             print("cancel ms", round(1000*(time.monotonic()-start), 2))
 
 
+def shell_isolation():
+    # Linux IN_ACCESS detects reads even if parsing fails before any HTTP call.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    version = "1" * 32
+    slot = config.parent / f"credential-chosen-{version}"
+    slot.touch(mode=0o600)
+    slot.write_text("fake-secret")
+    config.write_text("version=2\n[agent]\nprovider='chosen'\nmodel='fixture'\n"
+                      "[providers.chosen]\nprotocol='openai-chat'\n"
+                      f"base_url='http://{host}/v1/'\ncredential='file:{version}'\n")
+    watch = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    assert watch >= 0
+    try:
+        ids = {libc.inotify_add_watch(watch, os.fsencode(p), 0x01) for p in (config, slot)}
+        assert -1 not in ids and len(ids) == 2
+        for name in ("@probe", "@@help"):
+            fake = root / name
+            fake.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\n')
+            fake.chmod(0o700)
+        script = "# ignore @\n@probe one; @@help two &&\n@probe three |\n@@help four\n"
+        for args, data, expected in [
+                (["@probe", ";", "#"], b"", b";\0#\0"),
+                (["-c", script], b"", b"one\0two\0four\0"),
+                ([], script.encode(), b"one\0two\0four\0")]:
+            result = subprocess.run([RUSH, *args], cwd=root, env=dict(env, PATH=str(root)),
+                                    input=data, capture_output=True, timeout=3)
+            assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
+        assert not select.select([listener, watch], [], [], 0)[0]
+        with task(multi="file") as (proc, conn):
+            conn.sendall(HEAD + FIRST + END)
+            check(proc, 0, "首".encode())
+        import struct
+        assert {wd for wd, _, _, _ in struct.iter_unpack("iIII", os.read(watch, 4096))} == ids
+    finally:
+        os.close(watch)
+
+
 def exercise():
+    shell_isolation()
     with task() as (proc, conn):
         proc.stdout.close()
         assert proc.wait(timeout=2) == 1

@@ -15,7 +15,7 @@ pub struct Job {
     live: BTreeMap<Pid, Option<Signal>>,
     last: Option<Pid>,
     status: u8,
-    interrupted: bool,
+    interrupted: Option<Signal>,
     modes: Option<Termios>,
 }
 
@@ -49,7 +49,9 @@ impl Job {
             }
             Event::Exited(_, code) => code as u8,
             Event::Signaled(_, sig, _) => {
-                self.interrupted |= matches!(sig, SIGINT | SIGQUIT);
+                if sig == SIGINT || (sig == SIGQUIT && self.interrupted.is_none()) {
+                    self.interrupted = Some(sig);
+                }
                 128 + sig as u8
             }
             _ => return true,
@@ -105,7 +107,7 @@ impl Job {
 #[derive(Default)]
 pub struct Jobs {
     pub tty: bool,
-    pub cancelled: bool,
+    pub interruption: Option<crate::shell::Outcome>,
     next: u32,
     entries: BTreeMap<u32, Job>,
 }
@@ -192,11 +194,15 @@ impl Jobs {
                     Err(e) => return Err(e),
                 }
             }
-            Ok(job.status)
+            Ok(job.interrupted.map_or(job.status, |sig| 128 + sig as u8))
         })();
         match result {
             Ok(status) => {
-                self.cancelled = job.interrupted || job.stopped().is_some();
+                self.interruption = if job.stopped().is_some() {
+                    Some(crate::shell::Outcome::Stopped)
+                } else {
+                    job.interrupted.map(|_| crate::shell::Outcome::Interrupted)
+                };
                 if !job.live.is_empty() {
                     if job.group.is_some() {
                         self.remember(id, job, err);

@@ -76,6 +76,7 @@ impl Drop for Editing {
 
 pub struct Editor {
     settings: Settings,
+    pub theme_color: bool,
     pub history: History,
 }
 
@@ -158,7 +159,11 @@ impl Editor {
         let mut settings = Settings::load();
         settings.highlight &= env::var_os("NO_COLOR").is_none();
         let history = History::new(&settings);
-        Self { settings, history }
+        Self {
+            settings,
+            history,
+            theme_color: true,
+        }
     }
 
     pub fn read(
@@ -167,8 +172,8 @@ impl Editor {
         session: &mut Session,
         prompt: &str,
     ) -> io::Result<Input> {
-        let ui = crate::agent::settings::Ui::load();
-        let color = self.settings.highlight && ui.color;
+        let shell_color = self.settings.highlight && self.theme_color;
+        let mut color = shell_color;
         let mut editing = Editing::begin()?;
         let mut out = io::stderr().lock();
         let primary = prompt == "rush> ";
@@ -249,8 +254,14 @@ impl Editor {
                     }
                     writeln!(out)?;
                     if primary && line == b"@@" {
-                        let choice =
-                            menu::management(reader, &mut out, color, ui.en, &mut session.jobs);
+                        let ui = crate::agent::settings::Ui::load();
+                        let choice = menu::management(
+                            reader,
+                            &mut out,
+                            self.settings.highlight && ui.color,
+                            ui.en,
+                            &mut session.jobs,
+                        );
                         editing.finish()?;
                         return choice;
                     }
@@ -331,7 +342,14 @@ impl Editor {
                 if previous != mode {
                     if !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
+                        color = if mode == Prefix::Shell {
+                            shell_color
+                        } else {
+                            self.settings.highlight && crate::agent::settings::Ui::load().color
+                        };
                     } else if !matches!(previous, Prefix::Agent(_)) {
+                        let ui = crate::agent::settings::Ui::load();
+                        color = self.settings.highlight && ui.color;
                         let preview = session.preview_model();
                         model = if !ui.model {
                             String::new()

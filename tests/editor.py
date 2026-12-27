@@ -95,6 +95,48 @@ if len(sys.argv) > 2 and sys.argv[2] == 'onboard':
     sys.exit(0)
 
 
+theme_root = home / 'theme'
+theme_dir = theme_root / 'rush'
+theme_dir.mkdir(parents=True)
+(theme_dir / 'config').write_text('highlight=true\n')
+theme_cfg = theme_dir / 'config.toml'
+plain = '''version = 2
+[agent]
+provider = "demo"
+model = "fixture"
+[providers.demo]
+protocol = "openai-chat"
+base_url = "https://unused.invalid"
+api_key_env = "UNUSED"
+[ui]
+theme = "plain"
+'''
+theme_cfg.write_text(plain)
+theme_cfg.chmod(0o600)
+sgr = re.compile(rb'\x1b\[[0-9;]*m')
+with shell(root=theme_root) as run:
+    run()
+    menu = run(b'@@\n', b'Esc')
+    assert not sgr.search(menu), menu
+    run(b'\x1b')
+    # Reload the theme at menu open even if it changed after typing @@.
+    theme_cfg.write_text(plain.replace('"plain"', '"default"'))
+    run(b'@@', b'\x1b[8C')
+    theme_cfg.write_text(plain)
+    menu = run(b'\n', b'Esc')
+    assert not sgr.search(menu), menu
+    run(b'\x1b')
+
+with shell(root=theme_root) as run:
+    run()
+    bar = run(b'@', b'\x1b[7C')
+    assert b'AUTO MODE' in bar and not sgr.search(bar), bar
+    run(b'\x7f', b'\x1b[6C')
+    command = run(b'probe', b'\x1b[11C')
+    assert b'\x1b[36mprobe' in command, command
+    run(b'\x03')
+
+
 with shell() as run:
     run()
     data = run(b'pro\t ac\x1b[Db\n')
@@ -177,10 +219,10 @@ history.chmod(0o600)
 with shell() as run:
     run()
     assert b'result:one\r\ntwo' in run(b'probe "one\ntwo"\n')
-    assert b'rush: ' in run(b'probe bad ;\n')
+    assert b'rush: ' in run(b'probe bad ;;\n')
     assert b'rush: ' in run(b'\x1b[A\n')
     run(b'probe "api_key\nhidden"\n')
-assert history.read_bytes() == b'probe saved\nprobe "one\x1etwo"\nprobe bad ;\n'
+assert history.read_bytes() == b'probe saved\nprobe "one\x1etwo"\nprobe bad ;;\n'
 with shell() as run:
     run()
     assert b'result:one\r\ntwo' in run(b'\x1b[A\x1b[A\n')
@@ -243,6 +285,27 @@ with socket.socket() as sock:
     sock.settimeout(3)
     (config.parent / 'config.toml').write_text(
         f'provider="openai-chat"\nmodel="fixture"\nbase_url="http://127.0.0.1:{sock.getsockname()[1]}/v1"\n')
+    import ctypes
+    libc = ctypes.CDLL(None)
+    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    assert fd >= 0
+    try:
+        assert libc.inotify_add_watch(fd, os.fsencode(config.with_suffix('.toml')), 0x20) >= 0
+        for name in ('@local', '@@help'):
+            (home / name).symlink_to(probe)
+        for term in ('xterm', 'dumb'):
+            with shell(term) as run:
+                run()
+                assert b'result:two\r\n' in run(b'probe one; @@help two # @unused\n')
+                assert b'result:three\r\n' in run(b'probe ok &&\n@local three\n')
+                assert b'result:four\r\n' in run(b'probe ok &&\n@@help four\n')
+                run(b'probe bad >discarded; probe "open\n', b'\r\n> ')
+                run(b'\x03')
+                assert b'result:130\r\n' in run(b'probe $?\n')
+                assert not (home / 'discarded').exists()
+        assert not select.select([sock, fd], [], [], 0)[0]
+    finally:
+        os.close(fd)
     with shell() as run:
         run()
         task = "请原样解释 $HOME | probe 'hello"

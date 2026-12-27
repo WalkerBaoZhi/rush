@@ -35,6 +35,12 @@ impl Word {
         }
         if matches!(
             self.bare(),
+            Some(b"export" | b"unset" | b"alias" | b"unalias" | b":")
+        ) {
+            return Err("暂不支持该内置命令");
+        }
+        if matches!(
+            self.bare(),
             Some(
                 b"!" | b"if"
                     | b"then"
@@ -146,10 +152,9 @@ const DOUBLE_ESCAPE: &str = "双引号内行尾反斜杠缺少转义字符";
 
 pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
     let mut word = Word::default();
-    while let Some(byte) = input.next_if(|b| !b" \t|&<>".contains(b)) {
+    while let Some(byte) = input.next_if(|b| !b" \t\n;|&<>".contains(b)) {
         match byte {
-            b'\n' => return Err("引号外不支持换行"),
-            b'#' | b'~' if word.parts.is_empty() => return Err("暂不支持注释或波浪号展开"),
+            b'~' if word.parts.is_empty() => return Err("暂不支持波浪号展开"),
             b'\'' => {
                 let mut text = Vec::new();
                 loop {
@@ -166,7 +171,7 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
             b'\\' => word
                 .parts
                 .push(Part::Literal(vec![input.next().ok_or(ESCAPE)?])),
-            b if b";`()*?[]{}".contains(&b) => return Err("暂不支持该操作符或展开语法"),
+            b if b"`()*?[]{}".contains(&b) => return Err("暂不支持该操作符或展开语法"),
             b => match word.parts.last_mut() {
                 Some(Part::Bare(bytes)) => bytes.push(b),
                 _ => word.parts.push(Part::Bare(vec![b])),

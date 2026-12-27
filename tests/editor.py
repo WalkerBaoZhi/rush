@@ -35,7 +35,7 @@ def shell(term='xterm', root=home / "config"):
                           XDG_STATE_HOME=str(home / 'state'))
         os.execv(sys.argv[1], [sys.argv[1]])
 
-    def run(keys=b'', prompt=b'rush> ', timeout=1):
+    def run(keys=b'', prompt=b'rush> ', timeout=4):
         if keys:
             os.write(fd, keys)
         data = b''

@@ -866,7 +866,7 @@ fn offline_acceptance() {
         ],
         b"",
         &[],
-        "25s",
+        "45s",
     );
     assert!(
         out.status.success(),

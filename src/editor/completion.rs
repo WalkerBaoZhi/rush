@@ -2,6 +2,7 @@
 use crate::{agent::models, shell::Session};
 
 const COMMANDS: &[&str] = &[
+    "@@permissions",
     "@@help",
     "@@status",
     "@@doctor",
@@ -34,6 +35,14 @@ pub(super) fn candidates(text: &str, session: &Session) -> Vec<String> {
     let mut add = |values: &[&str]| items.extend(values.iter().map(|s| s.to_string()));
     match args {
         [] => add(COMMANDS),
+        ["@@permissions"] => add(&["show", "mode", "revoke", "reset-full"]),
+        ["@@permissions", "mode"] => add(&["ask", "auto", "full"]),
+        ["@@permissions", "revoke"] => {
+            add(&["all"]);
+            if let Some((names, _)) = session.completion_data(None) {
+                items.extend(names);
+            }
+        }
         ["@@doctor"] => add(&["--full"]),
         ["@@providers" | "@@provider"] => add(&["show", "use", "remove"]),
         ["@@connect" | "@@login" | "@@disconnect" | "@@logout"]
@@ -98,7 +107,14 @@ mod tests {
     fn grammar() {
         let session = Session::default();
         let complete = |s: &str| candidates(s, &session);
-        assert_eq!(complete("@@").len(), 12);
+        assert_eq!(complete("@@").len(), 13);
+        assert_eq!(complete("@@per"), ["missions"]);
+        assert_eq!(
+            complete("@@permissions "),
+            ["mode", "reset-full", "revoke", "show"]
+        );
+        assert_eq!(complete("@@permissions mode "), ["ask", "auto", "full"]);
+        assert!(complete("@@settings").is_empty());
         assert_eq!(complete("@@doc"), ["tor"]);
         assert_eq!(complete("@@doctor "), ["--full"]);
         assert_eq!(complete("@@doctor --"), ["full"]);

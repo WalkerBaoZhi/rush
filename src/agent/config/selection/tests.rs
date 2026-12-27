@@ -210,6 +210,16 @@ fn d9_driver() {
         other.target = Some(("second".into(), "other".into()));
         assert!(!effective(draft, Some(&other)).unwrap().0.permissions.bound);
     }
+    if !ask {
+        assert_eq!(
+            management(b"@@permissions revoke first", &mut shell, false).unwrap(),
+            0
+        );
+        let retained = shell.selection.as_ref().unwrap();
+        assert_eq!(retained.target, view.target);
+        assert!(local(Some(retained)).unwrap().0.permissions.bound);
+        assert!(!local(None).unwrap().0.permissions.bound);
+    }
     management(b"@@status", &mut shell, false).unwrap();
     management(b"@@models --current", &mut shell, false).unwrap();
     let input = editor::Editor::new()

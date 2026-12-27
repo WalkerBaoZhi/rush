@@ -113,6 +113,9 @@ actions=["run_command"]
                 os.write(fd, dict(ask=answer.replace(b'yes', b'ask'), cancel=b'cancel\n',
                               bad=b'yes\n', eof=b'\x04', interrupt=b'\x03').get(case, answer))
             if case in ('yes', 'ask'):
+                if case == 'yes':
+                    until(rb'yes/N\] > ')
+                    os.write(fd, b'yes\n')
                 until(b'SHELL MODE')
                 assert '当前模型：chosen'.encode() in data and data.count('提供商 second'.encode()) >= 3
                 if case == 'ask':

@@ -1,4 +1,4 @@
-//! 先解析整行，执行到相应管道时再展开变量和打开文件。
+//! 先解析完整单元，执行到相应管道时再展开变量和打开文件。
 use crate::word::{Input, Word, next_word};
 
 pub enum Condition {
@@ -38,7 +38,7 @@ const TRAILING: &str = "操作符后缺少命令";
 pub enum Continuation {
     Complete,
     Join,
-    More,
+    More(&'static str),
 }
 
 // 先去掉未引用的反斜杠和物理换行，变量名等词法单元可能跨行。
@@ -47,8 +47,19 @@ fn joins_next_line(line: &[u8]) -> bool {
         return false;
     }
     let mut quote = None;
+    // 注释里的引号和反斜杠都不参与续行判断。
+    let mut start = true;
     let mut bytes = line.iter().copied();
     while let Some(byte) = bytes.next() {
+        if quote.is_none() && start && byte == b'#' {
+            for c in bytes.by_ref() {
+                if c == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        start = quote.is_none() && b" \t\n;|&<>".contains(&byte);
         match byte {
             b'\\' if quote != Some(b'\'') => {
                 if bytes.next().is_none() {
@@ -63,26 +74,26 @@ fn joins_next_line(line: &[u8]) -> bool {
     false
 }
 
-pub fn continue_line(line: &mut Vec<u8>) -> Continuation {
+pub type Unit = Result<Vec<Pipeline>, &'static str>;
+
+pub fn read_unit(line: &mut Vec<u8>) -> Result<Unit, Continuation> {
     use crate::word::{DOUBLE, SINGLE};
     if joins_next_line(line) {
         line.pop();
-        return Continuation::Join;
+        return Err(Continuation::Join);
     }
-    match parse(line, true) {
-        Err(SINGLE | DOUBLE) => line.push(b'\n'),
-        Err(TRAILING) => line.push(b' '),
-        _ => return Continuation::Complete,
+    match parse(line) {
+        Err(reason @ (SINGLE | DOUBLE | TRAILING)) => {
+            line.push(b'\n');
+            Err(Continuation::More(reason))
+        }
+        unit => Ok(unit),
     }
-    Continuation::More
 }
 
-pub fn parse(line: &[u8], interactive: bool) -> Result<Vec<Pipeline>, &'static str> {
-    if line
-        .iter()
-        .any(|b| matches!(b, 0 | b'\r') || (!interactive && *b == b'\n'))
-    {
-        return Err("命令不能包含 NUL 或换行");
+pub fn parse(line: &[u8]) -> Unit {
+    if line.iter().any(|b| matches!(b, 0 | b'\r')) {
+        return Err("命令不能包含 NUL 或回车");
     }
     let mut input = line.iter().copied().peekable();
     let mut list = Vec::new();
@@ -92,11 +103,11 @@ pub fn parse(line: &[u8], interactive: bool) -> Result<Vec<Pipeline>, &'static s
         commands: Vec::new(),
     };
     loop {
-        skip_spaces(&mut input);
+        skip_layout(&mut input);
         if input.peek().is_none() && list.is_empty() && pipeline.commands.is_empty() {
             return Ok(list);
         }
-        if input.peek().is_none() && interactive {
+        if input.peek().is_none() {
             return Err(TRAILING);
         }
         pipeline.commands.push(command(&mut input)?);
@@ -105,11 +116,19 @@ pub fn parse(line: &[u8], interactive: bool) -> Result<Vec<Pipeline>, &'static s
                 list.push(pipeline);
                 return Ok(list);
             }
+            Some(b';') => {
+                skip_layout(&mut input);
+                if input.peek().is_none() {
+                    list.push(pipeline);
+                    return Ok(list);
+                }
+                Condition::Always
+            }
             Some(b'|') if input.next_if_eq(&b'|').is_some() => Condition::Failure,
             Some(b'|') => continue,
             Some(b'&') if input.next_if_eq(&b'&').is_some() => Condition::Success,
             Some(b'&') => {
-                skip_spaces(&mut input);
+                skip_layout(&mut input);
                 if input.peek().is_some() || !list.is_empty() {
                     return Err("仅支持在单条管道末尾使用 &");
                 }
@@ -128,14 +147,20 @@ pub fn parse(line: &[u8], interactive: bool) -> Result<Vec<Pipeline>, &'static s
     }
 }
 
-fn skip_spaces(input: &mut Input<'_>) {
-    while input.next_if(|b| matches!(b, b' ' | b'\t')).is_some() {}
+fn skip_layout(input: &mut Input<'_>) {
+    loop {
+        while input.next_if(|b| b" \t\n".contains(b)).is_some() {}
+        if input.next_if_eq(&b'#').is_none() {
+            break;
+        }
+        while input.next_if(|b| *b != b'\n').is_some() {}
+    }
 }
 
 fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
     let mut cmd = SimpleCommand::default();
     loop {
-        skip_spaces(input);
+        skip_layout(input);
         let mut fd = None;
         if let Some(word) = next_word(input)? {
             // 只有紧贴重定向符的未引用数字才是文件描述符。
@@ -164,6 +189,11 @@ fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
     if cmd.words.is_empty() {
         return Err("缺少命令");
     }
+    if cmd.words.first().and_then(Word::bare) == Some(b"cd")
+        && cmd.words.get(1).and_then(Word::bare) == Some(b"-")
+    {
+        return Err("暂不支持 cd -");
+    }
     Ok(cmd)
 }
 
@@ -175,7 +205,7 @@ fn redirect(input: &mut Input<'_>, fd: Option<u8>) -> Result<Redirect, &'static 
     let stderr = fd == Some(2);
     let append = !read && input.next_if_eq(&b'>').is_some();
     let duplicate = !read && !append && input.next_if_eq(&b'&').is_some();
-    skip_spaces(input);
+    skip_layout(input);
     let path = next_word(input)?.ok_or("缺少重定向目标或操作符不受支持")?;
     if duplicate {
         let source_stderr = match path.bare() {

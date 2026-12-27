@@ -23,7 +23,7 @@ use std::process::ExitCode;
 const HELP: &str = "用法:
   rush                  终端进入交互模式，否则逐行读取 stdin
   rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
-  rush -c COMMAND       执行一行 Shell 命令
+  rush -c COMMAND       按完整换行执行 Shell 单元
   rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
   rush --permissions ask|auto|full -a TASK  单次选择待我审批、自动审批或完全权限
   rush -h, --help       显示帮助
@@ -42,7 +42,9 @@ const HELP: &str = "用法:
 单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
 fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
-交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
+未引用、未转义的词首 # 注释到行末。用分号 ; 顺序执行逻辑链，例如 false; echo $?。
+完整换行结束单元。先检查整个单元的语法，出错返回 2。中断或挂起跳过本单元剩余命令。
+未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 @@connect [实例]（@@login）添加连接或轮换认证，@@disconnect [实例]（@@logout）本地解除认证。
@@ -79,16 +81,12 @@ fn run(
     start_agent: impl FnOnce(&str, Option<agent::Mode>) -> io::Result<u8>,
 ) -> io::Result<u8> {
     Ok(match args {
-        [] => return read_commands(),
+        [] => return read_commands(None),
         [flag] if flag == "-h" || flag == "--help" => {
             writeln!(io::stdout(), "{HELP}")?;
             0
         }
-        [flag, line] if flag == "-c" => {
-            let mut session = Session::default();
-            let _ = session.execute(line.as_bytes(), false);
-            session.status
-        }
+        [flag, line] if flag == "-c" => return read_commands(Some(line.as_bytes())),
         [flag, program, rest @ ..] if flag == "--" => executor::external(program, rest),
         [opt, mode, flag, task] if opt == "--permissions" && flag == "-a" => {
             if let Some(mode) = mode.to_str().and_then(agent::Mode::parse)
@@ -120,12 +118,17 @@ fn run(
     })
 }
 
-fn read_commands() -> io::Result<u8> {
+fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
     let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
+    let interactive = script.is_none() && stdin.is_terminal();
     // 不预读下一行，子进程可能需要从同一个 stdin 读取数据。
-    let file = File::from(stdin.as_fd().try_clone_to_owned()?);
-    let mut reader = BufReader::with_capacity(1, file);
+    let mut reader: Box<dyn BufRead + '_> = match script {
+        Some(data) => Box::new(data),
+        None => Box::new(BufReader::with_capacity(
+            1,
+            File::from(stdin.as_fd().try_clone_to_owned()?),
+        )),
+    };
     let mut session = Session::default();
     if interactive {
         session.jobs.tty = terminal::init()?;
@@ -149,14 +152,6 @@ fn read_commands() -> io::Result<u8> {
         } else {
             let mut hung_up = false;
             if interactive {
-                if continuation == Continuation::Complete {
-                    session.preview = Some(
-                        session
-                            .selection
-                            .clone()
-                            .unwrap_or_else(agent::selection::View::current),
-                    );
-                }
                 write!(io::stderr(), "{prompt}")?;
                 io::stderr().flush()?;
                 loop {
@@ -230,6 +225,9 @@ fn read_commands() -> io::Result<u8> {
                     continue;
                 }
                 session.status = management(&line, &mut session, editor.is_some())?;
+                if let Some(editor) = &mut editor {
+                    editor.theme_color = agent::settings::Ui::load().color;
+                }
                 continue;
             }
             editor::Input::Agent(task, mode) => {
@@ -253,28 +251,34 @@ fn read_commands() -> io::Result<u8> {
                 }
                 continue;
             }
-            editor::Input::CtrlD if continuation == Continuation::More => {
-                if let Err(message) = parser::parse(&pending, true) {
-                    eprintln!("rush: {message}");
-                    session.status = 2;
+            editor::Input::CtrlD | editor::Input::Eof => {
+                match continuation {
+                    Continuation::Complete => break,
+                    Continuation::More(message) => eprintln!("rush: {message}"),
+                    Continuation::Join => eprintln!("rush: 行尾反斜杠缺少续行"),
+                }
+                session.status = 2;
+                if matches!(input, editor::Input::Eof) {
+                    break;
                 }
                 pending.clear();
                 continuation = Continuation::Complete;
                 continue;
             }
-            editor::Input::CtrlD | editor::Input::Eof => break,
             editor::Input::Line(line) => pending.extend(line),
         }
-        if interactive {
-            continuation = parser::continue_line(&mut pending);
-            if continuation != Continuation::Complete {
+        let unit = match parser::read_unit(&mut pending) {
+            Ok(unit) => unit,
+            Err(reason) => {
+                continuation = reason;
                 continue;
             }
-        }
-        match session.execute(&pending, interactive) {
+        };
+        continuation = Continuation::Complete;
+        match session.execute(unit) {
             Outcome::Exit => break,
             Outcome::SyntaxError if !interactive => break,
-            Outcome::SyntaxError | Outcome::Continue => {
+            Outcome::Interrupted | Outcome::Stopped | Outcome::SyntaxError | Outcome::Continue => {
                 if let Some(editor) = &mut editor
                     && let Ok(text) = std::str::from_utf8(&pending)
                 {

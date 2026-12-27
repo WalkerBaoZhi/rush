@@ -187,12 +187,12 @@ fn session_driver() {
         crate::management(b"@@models", &mut shell, false).unwrap(),
         0
     );
-    shell.execute(b"/usr/bin/printenv | /bin/cat", false);
+    shell.execute(crate::parser::parse(b"/usr/bin/printenv | /bin/cat"));
     assert_eq!(shell.status, 0);
-    shell.execute(b"/usr/bin/python3 inspect_fds.py &", false);
-    shell.execute(b"fg", false);
+    shell.execute(crate::parser::parse(b"/usr/bin/python3 inspect_fds.py &"));
+    shell.execute(crate::parser::parse(b"fg"));
     assert_eq!(shell.status, 0);
-    shell.execute(b"/usr/bin/python3 inspect_fds.py", false);
+    shell.execute(crate::parser::parse(b"/usr/bin/python3 inspect_fds.py"));
     assert_eq!(shell.status, 0);
     shell.switch(None).unwrap();
     fs::write(&path, original).unwrap();

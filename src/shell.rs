@@ -13,6 +13,8 @@ use std::os::unix::ffi::OsStrExt;
 
 pub enum Outcome {
     Continue,
+    Interrupted,
+    Stopped,
     SyntaxError,
     Exit,
 }
@@ -38,7 +40,7 @@ enum Stage<'a> {
 
 impl Session {
     pub(crate) fn wizard_job(&mut self, run: impl FnOnce() -> io::Result<u8>) -> io::Result<u8> {
-        self.jobs.cancelled = false;
+        self.jobs.interruption = None;
         self.launch(std::iter::once(Stage::Wizard(Box::new(run))), false)?;
         Ok(self.status)
     }
@@ -76,7 +78,7 @@ impl Session {
     }
     pub(crate) fn apply_switch(&mut self, plan: Switch) -> io::Result<()> {
         let (reader, writer) = io::pipe()?;
-        self.jobs.cancelled = false;
+        self.jobs.interruption = None;
         self.launch(std::iter::once(Stage::Switch(&plan, writer)), false)?;
         if self.status != 0 {
             return Err(io::Error::other("切换未完成"));
@@ -96,7 +98,7 @@ impl Session {
     }
 
     pub fn doctor(&mut self, full: bool) -> io::Result<u8> {
-        self.jobs.cancelled = false;
+        self.jobs.interruption = None;
         let view = self.selection.clone().unwrap_or_else(View::current);
         self.launch(
             std::iter::once(Stage::Models(&view, Query::Doctor { full })),
@@ -112,7 +114,7 @@ impl Session {
         enhanced: bool,
     ) -> io::Result<u8> {
         use nix::sys::memfd::{MFdFlags, memfd_create};
-        self.jobs.cancelled = false;
+        self.jobs.interruption = None;
         self.status = 1;
         let view = self.selection.clone().unwrap_or_else(View::current);
         let ((provider, model), plan) = if let Some(id) = id {
@@ -166,7 +168,11 @@ impl Session {
             let Some(model) =
                 crate::editor::menu::model(&cfg.model, page, &recent, &mut self.jobs)?
             else {
-                return Ok(if self.jobs.cancelled { 130 } else { 0 });
+                return Ok(if self.jobs.interruption.is_some() {
+                    130
+                } else {
+                    0
+                });
             };
             let target = (cfg.instance.ok_or_else(|| io::Error::other(RETRY))?, model);
             let plan = Switch::new(Some(target.clone()), Some(&view)).map_err(io::Error::other)?;
@@ -209,7 +215,7 @@ impl Session {
             .collect(),
             redirects: vec![],
         };
-        self.jobs.cancelled = false;
+        self.jobs.interruption = None;
         if let Err(error) = self.launch(std::iter::once(Stage::Agent(command)), false) {
             eprintln!("rush: 启动 Agent 失败，{error}");
             self.status = 1;
@@ -217,9 +223,9 @@ impl Session {
         eprintln!();
     }
 
-    pub fn execute(&mut self, line: &[u8], interactive: bool) -> Outcome {
+    pub fn execute(&mut self, unit: parser::Unit) -> Outcome {
         self.jobs.refresh();
-        let list = match parser::parse(line, interactive) {
+        let list = match unit {
             Ok(list) => list,
             Err(message) => {
                 eprintln!("rush: {message}");
@@ -233,11 +239,14 @@ impl Session {
                 Condition::Failure if self.status == 0 => continue,
                 _ => {}
             }
-            self.jobs.cancelled = false;
+            self.jobs.interruption = None;
             match self.pipeline(pipeline.commands, pipeline.background) {
-                Ok(Outcome::Exit) => return Outcome::Exit,
-                Ok(_) if self.jobs.cancelled => break,
-                Ok(_) => {}
+                Ok(Outcome::Continue) => {
+                    if let Some(reason) = self.jobs.interruption.take() {
+                        return reason;
+                    }
+                }
+                Ok(control) => return control,
                 Err(error) => {
                     eprintln!("rush: 启动作业: {error}");
                     self.status = 1;
@@ -433,7 +442,7 @@ impl Session {
         for redirect in redirects {
             if let Err(error) = streams.redirect(redirect, self.status) {
                 if parent && terminal::interrupted() {
-                    self.jobs.cancelled = true;
+                    self.jobs.interruption = Some(Outcome::Interrupted);
                     eprintln!();
                     return (130, false);
                 }

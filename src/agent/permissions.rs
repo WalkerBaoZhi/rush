@@ -290,6 +290,8 @@ impl Reviewer {
             permissions: Permissions::default(),
         };
         let runtime = super::runtime().ok()?;
+        // 审查器有独立身份，其协议错误不能归入主模型。
+        let primary = super::OBSERVED.get();
         let result = (|| {
             let mut provider =
                 chat::Chat::new(&runtime, cfg, reqwest::Client::builder(), &chat::LIMITS).ok()?;
@@ -320,6 +322,7 @@ impl Reviewer {
                 _ => None,
             }
         })();
+        super::OBSERVED.set(primary);
         runtime.shutdown_background();
         result
     }

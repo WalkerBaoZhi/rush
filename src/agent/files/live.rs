@@ -516,6 +516,14 @@ pub(in crate::agent) fn run(
         let mut response = chat
             .round(&messages, &definitions, deadline)
             .map_err(|e| failure(control, e))?;
+        if response
+            .reasoning
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || response.details.iter().any(wire::has_reasoning_detail)
+        {
+            crate::agent::observe(crate::agent::REASONED)
+        }
         let turn = wire::decode(&response, &mut seen, control, CALLS - used, |name, raw| {
             let call = Call::parse_for(&cwd, &paths, name, raw, full)?;
             if scope.listing
@@ -559,6 +567,9 @@ pub(in crate::agent) fn run(
                     )
                     .map_err(|_| End::Failed)?;
                     return Err(End::Unverified);
+                }
+                if used > 0 && round > 0 {
+                    crate::agent::observe(crate::agent::TOOL_LOOP)
                 }
                 return Ok(text);
             }

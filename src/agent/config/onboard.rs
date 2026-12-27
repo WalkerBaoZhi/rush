@@ -480,9 +480,15 @@ impl Wizard<'_> {
             |f, b| f.write_all(b),
         )?;
         self.session.saved_default();
+        self.session.prune(Some(&name));
         if let Some(e) = warning {
             return Err(e.into());
         }
+        self.session.remember_view(Some(selection::View {
+            stamp: snapshot.connection_stamp(true)?,
+            target: None,
+            ask: false,
+        }));
         Ok(())
     }
     fn review(&mut self, draft: &mut Table, cfg: &super::Config, source: &Source) -> Result<()> {

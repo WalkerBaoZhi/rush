@@ -124,6 +124,7 @@ pub(in crate::agent) fn run(
     let mut chat = chat::Chat::new(&rt, cfg, reqwest::Client::builder(), &models::LIMITS)?;
     match probe(&mut chat) {
         Ok(()) => {
+            crate::agent::OBSERVED.set(crate::agent::STREAMED);
             println!("合成推理流完整结束");
             Ok(0)
         }

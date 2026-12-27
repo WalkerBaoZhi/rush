@@ -47,13 +47,35 @@ fn current(cfg: &Config) -> Result<String, String> {
     {
         return Err("配置中的模型名无法安全显示".into());
     }
-    Ok(format!("当前模型：{}\n", cfg.model))
+    Ok(format!(
+        "{}{}\n",
+        super::settings::Ui::load().tr("当前模型：", "Current model: "),
+        cfg.model
+    ))
 }
 
 pub(crate) fn current_model(view: Option<&config::selection::View>) -> io::Result<u8> {
     match config::selection::local(view)
         .map_err(|e| format!("配置无效，{e}，可使用 @@onboard"))
         .and_then(|(cfg, _)| {
+            let ui = super::settings::Ui::load();
+            if ui.en {
+                return Ok(format!(
+                    "{}Provider {} ({}{})\n",
+                    current(&cfg)?,
+                    cfg.permissions.instance,
+                    if view.is_some() {
+                        "session override"
+                    } else {
+                        "persistent default"
+                    },
+                    if view.is_some_and(|v| v.ask) || cfg.permissions.needs_review() {
+                        ", manual approval only"
+                    } else {
+                        ""
+                    }
+                ));
+            }
             Ok(format!(
                 "{}提供商 {}（{}{}）\n",
                 current(&cfg)?,
@@ -71,7 +93,13 @@ pub(crate) fn current_model(view: Option<&config::selection::View>) -> io::Resul
             ))
         }) {
         Ok(line) => {
-            write!(io::stdout(), "{line}")?;
+            for row in line.lines() {
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    crate::editor::menu::clip(row, crate::editor::dimensions().0)
+                )?;
+            }
             Ok(0)
         }
         Err(e) => {
@@ -155,20 +183,32 @@ fn parse(body: &[u8], cfg: &Config) -> Result<Listing, String> {
 }
 
 impl Listing {
-    fn render(&self, cfg: &Config) -> Result<String, String> {
+    fn render(&self, cfg: &Config, recent: &[String]) -> Result<String, String> {
         let mut result = current(cfg)?;
+        let ui = super::settings::Ui::load();
         for id in &self.ids {
             if id != &cfg.model {
-                result.push_str(&format!("  {id}\n"));
+                let label = if recent.contains(id) {
+                    ui.tr(" 最近使用", " Recent")
+                } else {
+                    ""
+                };
+                result.push_str(&format!("  {id}{label}\n"));
             }
         }
         if self.ids.is_empty() {
-            result.push_str("可用模型列表为空\n");
+            result.push_str(ui.tr("可用模型列表为空\n", "Empty model list\n"));
         } else if !self.ids.contains(&cfg.model) {
-            result.push_str("当前模型未出现在返回列表中\n");
+            result.push_str(ui.tr(
+                "当前模型未出现在返回列表中\n",
+                "Current model missing from list\n",
+            ));
         }
         if self.partial {
-            result.push_str("列表不完整，存在分页、截断或无效条目\n");
+            result.push_str(ui.tr(
+                "列表不完整，存在分页、截断或无效条目\n",
+                "Incomplete list (pagination, truncation or invalid entries)\n",
+            ));
         }
         Ok(result)
     }
@@ -279,6 +319,7 @@ pub(crate) enum Query<'a> {
     Verify,
     List {
         file: &'a std::fs::File,
+        recent: &'a [String],
         enhanced: bool,
     },
 }
@@ -323,10 +364,17 @@ pub(super) fn discover(cfg: Config, query: Query<'_>) -> io::Result<u8> {
                 result = fetch(&cfg) => result,
             }
         })
-        .and_then(|page| {
+        .and_then(|mut page| {
+            let recent = if let Query::List { recent, .. } = query {
+                page.ids
+                    .sort_by_key(|id| recent.iter().position(|m| m == id).unwrap_or(usize::MAX));
+                recent
+            } else {
+                &[]
+            };
             let (file, render) = match query {
                 Query::Onboard(file) => (file, false),
-                Query::List { file, enhanced } => (file, !enhanced || page.ids.is_empty()),
+                Query::List { file, enhanced, .. } => (file, !enhanced || page.ids.is_empty()),
                 Query::Verify | Query::Doctor { .. } => return Ok(page),
             };
             serde_json::to_writer(file, &page)
@@ -334,7 +382,7 @@ pub(super) fn discover(cfg: Config, query: Query<'_>) -> io::Result<u8> {
             if !render {
                 return Ok(page);
             }
-            let text = page.render(&cfg).map_err(Failure::Error)?;
+            let text = page.render(&cfg, recent).map_err(Failure::Error)?;
             out.write_all(text.as_bytes())
                 .and_then(|_| out.flush())
                 .map_err(|e| match e.kind() {

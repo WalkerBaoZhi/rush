@@ -1,3 +1,4 @@
+mod recent;
 use crate::agent::models::{Listing, Query, valid_id};
 use crate::agent::selection::{RETRY, Switch, View};
 use crate::executor::Streams;
@@ -18,6 +19,7 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    records: recent::Records,
     pub status: u8,
     listing: Option<(View, Listing)>,
     pub jobs: Jobs,
@@ -80,6 +82,7 @@ impl Session {
             return Err(io::Error::other("切换未完成"));
         }
         self.selection = plan.validate(reader).map_err(io::Error::other)?;
+        self.remember();
         self.preview = None;
         Ok(())
     }
@@ -131,12 +134,14 @@ impl Session {
             (target, plan)
         } else {
             // 列表可能大于管道容量。匿名文件只传过滤后的 ID，父进程在子进程退出后限长读取。
+            let recent = self.recent_ids(&view);
             let file = std::fs::File::from(memfd_create("rush-models", MFdFlags::MFD_CLOEXEC)?);
             self.launch(
                 std::iter::once(Stage::Models(
                     &view,
                     Query::List {
                         file: &file,
+                        recent: &recent,
                         enhanced,
                     },
                 )),
@@ -154,7 +159,9 @@ impl Session {
                 return Ok(0);
             }
             let cfg = crate::agent::summary(Some(&view)).ok_or_else(|| io::Error::other(RETRY))?;
-            let Some(model) = crate::editor::menu::model(&cfg.model, page, &mut self.jobs)? else {
+            let Some(model) =
+                crate::editor::menu::model(&cfg.model, page, &recent, &mut self.jobs)?
+            else {
                 return Ok(if self.jobs.cancelled { 130 } else { 0 });
             };
             let target = (cfg.instance.ok_or_else(|| io::Error::other(RETRY))?, model);
@@ -253,6 +260,7 @@ impl Session {
         let (mut gate, release) = io::pipe()?;
         // 收齐子进程的就绪通知再交出终端，避免首次 Ctrl+C 被继承的处理器吞掉。
         let (mut ready, preparing) = io::pipe()?;
+        let mut report = None;
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
             let mut wizard = None;
@@ -272,6 +280,12 @@ impl Session {
                 .unwrap_or_else(View::current);
                 if !view.fresh() {
                     return Err(io::Error::other(RETRY));
+                }
+                if matches!(
+                    stage,
+                    Stage::Agent(_) | Stage::Models(_, Query::Doctor { full: true })
+                ) {
+                    report = Some(recent::Report::new(view.clone(), query.is_some())?);
                 }
                 delivery = self.vault.prepare_for(&view)?;
                 channel = Some(view.pipe()?);
@@ -370,7 +384,9 @@ impl Session {
                         eprintln!("rush: 子进程: {e}");
                         1
                     });
-                    // SAFETY: 仅在 fork 子进程退出，跳过继承的作业表和缓冲区清理。
+                    if let Some(r) = &report {
+                        r.send()
+                    } // SAFETY: 仅在 fork 子进程退出，跳过继承的作业表和缓冲区清理。
                     unsafe { nix::libc::_exit(code.into()) }
                 }
                 Ok(ForkResult::Parent { child }) => {
@@ -397,6 +413,9 @@ impl Session {
         }
         drop(ready);
         self.status = self.jobs.launch(job, background, release);
+        if let Some(r) = report {
+            r.receive(self)
+        }
         Ok(Outcome::Continue)
     }
 

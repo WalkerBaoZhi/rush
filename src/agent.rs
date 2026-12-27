@@ -235,3 +235,16 @@ mod approval;
 mod files;
 mod turns;
 mod wire;
+
+// 前台子进程专用。位序对应聊天、流式、工具、多轮、视觉、推理。
+// 确定性错误单独编码，低位为维度下标，不能与成功证据合并。
+pub(crate) const STREAMED: u8 = 0b000011;
+pub(crate) const TOOL_LOOP: u8 = 0b001100;
+pub(crate) const REASONED: u8 = 0b100000;
+pub(crate) const UNSUPPORTED: u8 = 0b1000000;
+thread_local! {
+ pub(crate) static OBSERVED: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
+}
+pub(super) fn observe(bits: u8) {
+    OBSERVED.set(OBSERVED.get() | bits)
+}

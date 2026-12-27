@@ -114,7 +114,12 @@ def check_models(shell, cfg, history):
             tab(b'@@providers sh', b'ow')
             tab(b'@@model --r', b'e')
             tab(b'@@model --re', shown=b'--refresh  --reset')
-            tab(b'@@models --c', b'urrent')
+            tab(b'@@models --c', shown=b'--capabilities  --current')
+            tab(b'@@models --cu', b'rrent')
+            tab(b'@@model --ca', b'pabilities')
+            tab(b'@@models --rec', b'ent')
+            tab(b'@@models --recent ')
+            tab(b'@@model --capabilities ')
             tab(b'@@provider remove ot', b'her')
             tab(b'@@providers show of', b'fice')
             tab(b'@@providers use o', shown=b'office  other')
@@ -236,6 +241,8 @@ def check_models(shell, cfg, history):
                         assert b'office' in menu and b'other' in menu and host.encode() not in menu
                         run(key)
                         status(code)
+                    assert "暂无".encode() in run(b"@@models --recent\n")
+                    assert run(b"@@model --capabilities\n").count("未知".encode()) == 6
                     assert slot.stat().st_atime_ns == 10**9
                     assert '命中' in reply(start('@@doctor'), b'{"data":[{"id":"local-id"}]}')
                     status(0)
@@ -329,7 +336,7 @@ def check_models(shell, cfg, history):
                     os.write(run.fd, b'@@models')
                     assert not select.select([sock], [], [], .05)[0]
                     run(b'\x03')
-                for args, stdin in [(['-c', '@@models'], b''), ([], b'@@models\n'),
+                for args, stdin in [(['-c', '@@model --recent'], b''), ([], b'@@models --capabilities\n'), (['-c', '@@models'], b''), ([], b'@@models\n'),
                                     (['-c', '@@providers use office next'], b''),
                                     ([], b'@@provider use office next\n')]:
                     p = subprocess.run([sys.argv[1], *args], input=stdin, capture_output=True,
@@ -384,6 +391,59 @@ def check_models(shell, cfg, history):
         prompt = b'] > '
         found = b'{"data":[{"id":"next"}]}'
         pair()
+        cfg.chmod(0o600)
+        with shell() as run:
+            run()
+            modes = termios.tcgetattr(run.fd)
+            before = history.read_bytes()
+
+            def recent_menu(query=b''):
+                type_line(b'@@model --recent')
+                data = run(b'\n', b'Esc')
+                for byte in query:
+                    data = run(bytes([byte]), b'Esc')
+                return data
+
+            reply(start('@@models --session other/next', '/target/models'), found)
+            for key in (b'\x1b', b'\x04', b'\x03', b'\n'):
+                assert b'other / next' in recent_menu()
+                run(key)
+                assert termios.tcgetattr(run.fd) == modes
+                assert not select.select([sock], [], [], 0)[0]
+            assert history.read_bytes() == before
+            recent_menu()
+            run(b'\x03')
+            status(130)
+            run(b'@@models --reset\n')
+            assert b'other / next' in recent_menu(b'next')
+            reply(start('', '/target/models'), found)
+            status(0)
+            assert tomllib.loads(cfg.read_text())['agent']['provider'] == 'other'
+            assert not select.select([sock], [], [], 0)[0]
+
+        configure()
+        with shell('dumb') as run:
+            run()
+            for i in [*range(12), 5]:
+                reply(start(f'@@model --session m{i}'), json.dumps(dict(data=[dict(id=f'm{i}')])).encode())
+            data = run(b'@@models --recent\n').decode()
+            assert re.findall(r'default / m(\d+)', data) == '5 11 10 9 8 7 6 4 3 2'.split()
+            data = reply(start(), b'{"data":[{"id":"a"},{"id":"m3"},{"id":"m11"},{"id":"m3"},{"id":"b"}]}')
+            assert data.index('m5') < data.index('m11 最近使用') < data.index('m3 最近使用') < data.index('  a')
+            assert data.count('m3') == 1
+            for args in ('--recent x', '--recent --current', '--session --recent', '--capabilities | x', '--refresh --capabilities'):
+                run(f'@@models {args}\n'.encode())
+                status(2)
+            fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 14, 0, 0))
+            assert b'default / m5' in run(b'@@models --capabilities\n')
+            assert "当前 default /".encode() in run(b"@@models --recent\n")
+            configure('/changed')
+            assert '暂无'.encode() in run(b'@@model --recent\n')
+            status(0)
+            assert not select.select([sock], [], [], 0)[0]
+
+        pair()
+        cfg.chmod(0o600)
         with shell() as run:
             run()
             before = history.read_bytes()
@@ -472,6 +532,8 @@ def check_models(shell, cfg, history):
             status(0)
             assert b'manual' in run(b'@@models --current\n')
             assert 'other' not in tomllib.loads(cfg.read_text())['providers']
+            recent = run(b"@@models --recent\n")
+            assert b"other / next" not in recent and b"office / manual" in recent
             reply(start(), found)  # The retained instance still uses the same environment variable.
             status(0)
             pair()
@@ -692,4 +754,22 @@ actions=["run_command"]
                     data = run(cmd+b'\n')
                     assert '配置'.encode() in data and b'private' not in data
                     status(1)
+            assert not select.select([sock], [], [], 0)[0]
+
+        pair()
+        cfg.chmod(0o600)
+        with shell() as run:
+            run()
+            reply(start('@@model --session judge'), b'{"data":[{"id":"judge"}]}')
+            reply(start('@@model --session other/next', '/target/models'), found)
+            run(b'@@model --reset\n')
+            cfg.write_text(cfg.read_text()+rules)
+            recent_menu(b'judge')
+            assert '独立审查器'.encode() in run(b'\n')
+            status(1)
+            assert not select.select([sock], [], [], 0)[0]
+            recent_menu(b'next')
+            send(start('', '/target/models'), found)
+            answer(b'cancel', '信任并记住')
+            status(1)
             assert not select.select([sock], [], [], 0)[0]

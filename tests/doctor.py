@@ -85,6 +85,7 @@ def check_doctor(shell, cfg, history):
                 send()
                 data = run()
                 assert '命中'.encode() in data and url.encode() not in data
+                assert run(b"@@model --capabilities\n").count("未知".encode()) == 6
                 status(0, data)
                 prompt()
                 status(0, run(b'no\n'))
@@ -135,6 +136,7 @@ def check_doctor(shell, cfg, history):
                     with accept(True) as conn:
                         conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n'+stream)
                     status(result, run())
+                    assert run(b"@@models --capabilities\n").count("已验证".encode()) == 2
                 for chat in (False, True):
                     for interrupt in (True, False):
                         if chat:
@@ -149,6 +151,7 @@ def check_doctor(shell, cfg, history):
                             except ConnectionResetError:
                                 pass  # unread SSE bytes can cause RST on cancellation
                             status(130 if interrupt else 124, data)
+                            assert run(b'@@models --capabilities\n').count("已验证".encode()) == 2
         assert b'@@doctor' not in history.read_bytes() and fixture not in history.read_bytes()
         env = dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))
         for args, stdin in [(['-c', '@@doctor'], b''), ([], full)]:

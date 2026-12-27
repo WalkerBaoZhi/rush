@@ -107,6 +107,8 @@ impl Wizard<'_> {
         };
         selection::forget(draft, &name);
         let list = self.verify(&snapshot, &name, pending.as_ref())?;
+        // 非默认实例没有持久模型。仅复用本次列表仍包含的最近目标。
+        let previous = self.session.last_listed(&name, &list.ids);
         let draft = &mut snapshot.draft;
         if !updating {
             let model = self.model(list)?;
@@ -152,6 +154,19 @@ impl Wizard<'_> {
             |f, b| f.write_all(b),
         )?;
         self.finish_connection(&snapshot, &name, warning, true)?;
+        let stamp = snapshot.connection_stamp(true)?;
+        let target = if cfg.permissions.instance == name {
+            None
+        } else {
+            previous
+        };
+        if cfg.permissions.instance == name || target.is_some() {
+            self.session.remember_view(Some(selection::View {
+                stamp,
+                target,
+                ask: false,
+            }));
+        }
         println!("配置已保存");
         Ok(())
     }
@@ -203,6 +218,7 @@ impl Wizard<'_> {
             .take()
             .filter(|v| v.target.as_ref().is_some_and(|t| t.0 != name));
         self.session.saved_default();
+        self.session.prune(Some(name));
         if let Some(e) = warning {
             eprintln!("rush: {e}");
         }

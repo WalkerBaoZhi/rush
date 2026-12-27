@@ -83,6 +83,8 @@ def check_settings(shell, cfg, history):
             assert backup.stat().st_mode & 0o777 == 0o600 and backup.read_text() == base+'# race\n'
             assert b'Local help' in command(b'@@help')
             assert b'Configured' in command(b'@@status')
+            assert command(b"@@model --capabilities").count(b"unknown") == 6
+            assert b"No recent" in command(b"@@models --recent")
             assert b'effective language en' in command(b'@@settings show')
             save(b'@@settings set language zh-CN')
             assert '本地帮助'.encode() in command(b'@@help')
@@ -110,6 +112,9 @@ def check_settings(shell, cfg, history):
             run()
             modes = termios.tcgetattr(run.fd)
             save(b'@@settings set theme plain')
+            for option in (b"--current", b"--recent", b"--capabilities"):
+                assert not re.search(rb"\x1b\[[0-9;]*m", command(b"@@model "+option))
+                status(0)
             for change, expected in [(None, b' - demo / default'), (b'show_provider false', b' - demo'),
                                      (b'show_model false', b''), (b'show_provider true', b'')]:
                 if change:

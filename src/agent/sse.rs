@@ -120,6 +120,15 @@ impl Decoder {
         {
             return Err(invalid());
         }
+        if delta["reasoning_content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            || delta["reasoning_details"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(super::wire::has_reasoning_detail))
+        {
+            super::observe(super::REASONED)
+        }
         match &choice["finish_reason"] {
             Value::Null => {}
             reason if reason == "stop" => self.stopped = true,

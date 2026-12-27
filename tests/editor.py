@@ -130,6 +130,11 @@ assert history.read_text() == 'probe saved\n'
 config.write_text('history=off\ncompletion=false\n')
 with shell() as run:
     run()
+    for i, byte in enumerate(b'@@st', 7):
+        run(bytes([byte]), f'\x1b[{i}C'.encode())
+    os.write(run.fd, b'\t')
+    assert not select.select([run.fd], [], [], .05)[0]
+    run(b'\x03')
     run(b'probe ignored\n')
     assert b'result:' not in run(b'\x1b[A\n')
     assert b'result:' not in run(b'pro\t test\n')

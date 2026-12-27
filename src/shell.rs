@@ -46,6 +46,14 @@ impl Session {
         self.listing = None;
     }
 
+    pub(crate) fn completion_data(&self, target: Option<&str>) -> Option<(Vec<String>, &[String])> {
+        crate::agent::selection::completion_data(
+            self.selection.as_ref(),
+            self.listing.as_ref(),
+            target,
+        )
+    }
+
     pub fn preview_model(&mut self) -> Option<crate::agent::Summary> {
         self.preview = Some(self.selection.clone().unwrap_or_else(View::current));
         crate::agent::summary(self.preview.as_ref())

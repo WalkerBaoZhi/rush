@@ -1,349 +1,142 @@
 # Rush
 
+[![Version: 0.8.0](https://img.shields.io/badge/version-0.8.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](docs/guide.md#从源码构建与测试)
 
-Rush 是用 Rust 编写的独立 Linux Shell。它的长期目标是让 Unix 命令和多步 AI Agent 共用一个提示符。无论是否联网、是否配置模型密钥，普通命令都应能独立执行。
+> **Rush** is a standalone Linux shell written in Rust that lets standard Unix commands and an explicit, multi-step AI Agent share one prompt. Ordinary commands always work offline with zero model calls and zero credential loading.
+>
+> - **Independent Shell**: Raw argv execution, quoting, variables, pipelines, redirects, job control (`jobs`/`fg`/`bg`), line editing, history, highlighting, and Tab completion.
+> - **Explicit Agent & Permissions**: Invoke via `@task` (interactive) or `rush -a TASK` (CLI) with three permission modes (`ask`, `auto`, `full`), independent outbound approval, unified budgets, bounded context trimming, and commit-point recovery reporting.
+> - **Built-in `@@` Config TUI**: Interactive provider onboarding (`@@onboard`), switching (`@@models`), diagnostics (`@@doctor`), permissions (`@@permissions`), settings/i18n (`@@settings`), and session-isolated capability badges.
+>
+> ```sh
+> cargo build --release --locked
+> ./target/release/rush
+> ```
+>
+> Full documentation is maintained in Simplified Chinese below and in the [User Reference Guide](docs/guide.md).
 
-**已完成 v0.5 Shell 和 v0.6 的显式入口、模型配置和流式文本适配（A1–A5）。** 你可以直接运行外部程序，也可以让 Rush 解析管道、重定向和逻辑运算。v0.7 已在 [显式 Agent](#显式请求-agent) 接通受控文件工具和字节统计。普通命令不会自动转给模型。
+---
 
-[快速开始](#快速开始) · [交互编辑](#交互编辑) · [作业控制](#作业控制) · [开发路线](#开发路线) · [进度与测试记录](docs/progress.md)
+Rush 是用 Rust 编写的独立 Linux Shell，让传统 Unix 命令与受控的多步 AI Agent 共用同一个提示符。**断网、无密钥或模型故障时，普通命令始终独立运行，零模型请求、不读取凭据。**
+
+[快速开始](#快速开始) · [核心特性](#核心特性) · [安全与权限](#安全与权限) · [常用命令速查](#常用命令速查) · [用户参考手册](docs/guide.md) · [更新日志](CHANGELOG.md)
+
+## 核心特性
+
+- **独立 Linux Shell**：原样透传 argv（保留空格、空参数与非 UTF-8 字节），支持引号与转义、环境变量展开、重定向、并发管道、`&&`/`||` 短路逻辑、作业控制（`&`、`jobs`、`fg`、`bg`）、交互行编辑、高亮、历史与 `Tab` 补全。
+- **显式 Agent 双入口**：交互主提示符输入行首 `@任务`，或 CLI 执行 `rush -a '任务'`；普通命令、拼写错误、`-c`、脚本与续行绝不自动转给模型。
+- **三种隔离权限模式**：支持 `ask`（默认逐项确认）、`auto`（精确规则 + 可选独立审查器）、`full`（显式风险确认后放行）；本地执行与结果外发独立授权。
+- **内建 `@@` 管理与配置 TUI**：支持 DeepSeek 预设与自定义 OpenAI Chat Completions 兼容端点，提供多提供商管理、多后端凭据（环境变量 / 系统密钥环 / `0600` 文件 / 会话临时值）、离线状态查看、连接诊断、权限审核、最近使用与六维模型能力展示（中英文跟随 Locale）。
+- **可控预算与可信报告**：统一管理总时长/网络/审批/命令/请求/工具预算与 `128 KiB` 有界上下文裁剪；写入按提交点报告状态，异常结束或输出管道关闭（`EPIPE`）时向 `stderr` 输出脱敏的六类动作事实清单。
 
 ## 快速开始
 
-在 Linux 上准备稳定版 Rust、Cargo 和系统链接器。项目使用 Rust 2024 edition，已在 Debian WSL2 上验证。首次构建时，Cargo 需要下载本地尚未缓存的依赖。
+### 环境与构建
 
-在仓库根目录执行以下命令，启动独立的 Rush 会话。
+需要 Linux、稳定版 Rust（2024 edition）、C 编译器与归档工具（Debian/Ubuntu 可安装 `build-essential`）：
 
 ```sh
-cargo build --locked
-./target/debug/rush
+cargo build --release --locked
+./target/release/rush
 ```
 
-看到 `rush>` 后，试着统计两行文本，再查看管道的退出状态。
+### 1. 日常 Shell 命令（无需配置模型）
 
 ```text
 rush> printf '%s\n' 'hello world' '你好' | wc -l
 2
 rush> echo $?
 0
-rush> exit
 ```
 
-使用 `exit` 或在空行按 Ctrl+D 返回原来的 Shell。登录和 SSH 兼容性尚未验证，建议先作为普通程序运行，保留现有登录 Shell。
+也可直接传参（`rush -- printf '<%s>\n' 'a b' '' '$HOME'`）、执行单行（`rush -c 'pwd | wc -l'`）或逐行消费标准输入。
 
-## 选择命令入口
+### 2. 配置模型提供商（可选）
 
-以下示例在原来的 Shell 中执行。关键区别是**由谁解析命令**。
-
-### 直接传参
-
-```sh
-./target/debug/rush -- printf '<%s>\n' 'a b' '' '*' '$HOME'
-```
-
-外层 Shell 先处理引号。Rush 把收到的参数原样交给外部程序，保留空参数、空格和非 UTF-8 字节。上例会逐行输出 `<a b>`、`<>`、`<*>` 和 `<$HOME>`。程序名以短横线开头时，用 `--` 结束选项解析。
-
-### 让 Rush 解析一行命令
-
-```sh
-./target/debug/rush -c 'pwd | wc -l && echo "状态 $?"'
-```
-
-外层单引号将整行交给 Rush。若写成 `./target/debug/rush pwd | wc -l`，则由外层 Shell 建立管道。`cd`、`pwd`、`exit` 等内置命令可以在 `-c`、交互会话和标准输入中使用。
-
-### 从标准输入逐行执行
-
-```sh
-printf '%s\n' 'cd src' 'pwd' 'cd ..' 'pwd' | ./target/debug/rush
-```
-
-两次 `pwd` 会依次输出源码目录和仓库根目录的绝对路径。重定向标准输入时不显示提示符。语法错误会阻止整行执行，非交互模式停止读取，交互模式返回提示符。
-
-### 在交互提示符中使用 @
-
-在 Rush 中输入普通命令时，输入行下方显示 `SHELL MODE`。在第一个字符位置输入 `@` 即可开始自然语言任务，无需空格。
+在交互提示符输入 `@@onboard`，按引导选择 **DeepSeek** 预设或自定义 OpenAI Chat Completions 兼容服务、绑定凭据引用（推荐环境变量引用）、验证一次模型列表并保存为 v2 配置（详情见[多提供商配置](docs/guide.md#多提供商配置)）：
 
 ```text
-rush> ls -alh
-SHELL MODE
-
-rush> @给我列出此目录的文件
-AUTO MODE
+rush> @@onboard
+rush> @@doctor --full
 ```
 
-- 输入期间按 Shift+Tab 循环切换 `AUTO MODE → ASK MODE → FULL MODE → AUTO MODE`。删除开头的 `@` 或取消输入就会恢复 Shell。选中 FULL 后提交仍须确认风险。
-- 回车后把第一个 `@` 后的文本原样作为单次任务发送给配置的模型。默认使用单次 auto 覆盖。命令及读取结果能否自动外发由 auto 规则决定。任务不写入 Shell 历史，任务参数可能在系统进程列表中可见，请勿输入密钥。
-- 仅主提示符识别前缀。空任务或无效 UTF-8 返回 2。续行、脚本、`-c`、普通参数中的 `@` 保持 Shell 语义。执行以 `@` 开头的程序可输入 `./@程序` 或引用程序名。基础终端支持前缀，实时模式行与快捷键需要启用交互编辑器。
-
-### 显式请求 Agent
+### 3. 显式调用 Agent
 
 ```sh
-./target/debug/rush -a '解释管道'
+# 命令行入口（默认使用用户配置模式，未指定时为 ask）
+./target/release/rush -a '阅读 ./greeting.txt，把 helo 替换为 hello 并用 /usr/bin/wc -c 统计字节数'
+
+# 单次覆盖权限模式
+./target/release/rush --permissions ask -a '运行 /usr/bin/uname -s'
 ```
 
-任务必须是一个非空白 UTF-8 参数。空格和 Shell 操作符按收到的文本保留，标准输入不会追加到任务中。缺参、多参或无效任务返回 2。
+在交互主提示符输入行首 `@` 即可进入 Agent（默认 `AUTO MODE`，输入期间按 `Shift+Tab` 循环切换 `AUTO / ASK / FULL`，删除 `@` 返回 `SHELL MODE`）：
 
-**合法的 `-a TASK` 会把任务原文发送给配置的模型端点。** 请勿在任务中填写密钥。Rush 在 stderr 的请求提示中只显示目标协议。普通文本问答逐段写入 stdout，工具任务缓冲每轮响应，只输出最终回答。模型文本不会交给 Shell 执行。
-
-在可信、无并发写入的目录中，准备一份不含私密信息的 UTF-8 普通文件。用空格或标点隔开路径，无扩展名请加 `./`，含空格请在任务内加双引号。例如有一个内容为 `helo` 加换行的文件时，可以分别试用下面的任务。
-
-```sh
-./target/debug/rush -a '阅读 ./greeting.txt'
-./target/debug/rush -a '用 search_text 在 greeting.txt 中搜索 helo，告诉我行号'
-./target/debug/rush -a '先读取 greeting.txt，再把 helo 替换成 hello，最后用 /usr/bin/wc -c 统计该文件的字节数'
+```text
+rush> @阅读 ./test.in
+AUTO MODE - deepseek-flash / deepseek
 ```
 
-### Agent 权限
+## 安全与权限
 
-| 单次选择 | 行为 |
-| --- | --- |
-| `rush --permissions ask -a '阅读 ./test.in'` | 默认。写入、运行命令和外发结果逐项确认 |
-| `rush --permissions auto -a '运行 /usr/bin/uname -s'` | 按用户配置匹配工作区、模型、端点和完整参数。执行和结果外发独立授权 |
-| `rush --permissions full -a '阅读 /tmp/test.in'` | 先确认风险，任务内允许跨目录、任意程序、联网和外发。程序拥有当前账户权限，可能删除数据或访问私密文件 |
-
-单次参数优先于用户配置。参考[配置样例](examples/config.toml)和[权限规则与验收](PLAN.MD#6-三种权限模式)。旧版不识别权限表。切回旧程序前请恢复旧配置。
-
-- ask 和 auto 只处理任务中点名的启动目录内文件。支持相对路径、目录内绝对路径和 `阅读/绝对路径`。拒绝隐藏路径、上级目录、链接、跨挂载点、特殊文件及已识别的敏感数据。文件上限 8192 字节、256 行。搜索区分大小写。修改仅支持读取后替换唯一匹配，须本人所有且满足[文件权限限制](PLAN.MD#v07-b4-文本替换验收)。
-- ask 每次修改、执行命令 和每项工具结果外发均独立询问。检查完整差异、命令或外发内容，按提示输入本次的 `yes 动作号 随机码`。回车默认拒绝。只从前台控制终端读取答复。预览超过 2048 字节时拒绝，可缩小读取范围。过滤不能识别所有秘密，请仔细核对。获准内容会在同一任务的后续请求中重发。
-- 每个显式任务总时限 180 秒，连接 10 秒、空闲 30 秒、单条受控命令 3 秒、每次人工审批 60 秒。审批计入总时长，各步骤受剩余时间约束。
-- 单个 SSE 事件最多 64 KiB，整轮响应最多 2 MiB。单个工具结果最多 8192 字节、256 行。命令的标准输出和错误输出各保留至多 2048 字节。结果超限时用 `[truncated]` 代替内容。文件读取仍先检查整份文件，超限拒绝。
-- 每次发送的 `messages` 最多 128 KiB。保留系统指令、任务、最新调用组以及涉及修改或命令的组，从最早的只读组开始整组删除。仍超限则停止，不发送该请求。
-- 输出管道关闭时停止任务并返回 1。异常结束时 stderr 按任务内目标编号列出已有动作，区分提议、拒绝、已执行、已验证、未验证与失败。替换前失败表示本次未改原文件。替换后若目录同步或内容核验失败，请核对磁盘现状。取消不会回滚文件修改。
-- 工具调用最多 6 次，模型请求最多 7 次（含独立审批模型）。拒绝或取消后停止，之前已提交的修改会保留。字节统计只允许固定程序和参数，文件由 `stdin_file` 指定，不读取用户的标准输入。受限模式支持[固定命令](src/agent/commands.txt)，full 支持结构化绝对路径和参数。
-- 正常完成返回 0，配置、请求、协议、工具或验证失败及拒绝返回 1，超时返回 124，Ctrl+C 取消返回 130。退出码不能证明任意自然语言答案正确。运行名为 `-a` 的程序请用 `rush -- -a`。
-
-### 模型配置
-
-使用 `$XDG_CONFIG_HOME/rush/config.toml`。若变量未设置或不是绝对路径，则用 `$HOME/.config/rush/config.toml`。不会搜索当前项目或读取编辑器的 `config`。以下示例需要你在对应端口运行可信的 Chat Completions 流式服务。
-
-```toml
-provider = "openai-chat"
-model = "fixture"
-base_url = "http://127.0.0.1:18080/v1"
-# api_key_env = "RUSH_TEST_KEY"
-```
-
-- 请求路径在 `base_url` 末尾补齐一次 `/chat/completions`。使用单候选 SSE 流，要求 `stop` 或工具轮的 `tool_calls` 及 `[DONE]`。工具任务需要支持 Chat Completions 函数调用。不跟随重定向，不自动重试，不使用环境代理。HTTPS 使用内置 WebPKI 根证书。
-- 暂定连接时限 10 秒、空闲读取 30 秒、总时限 180 秒。等待 stdout 管道、流式套接字或终端输出也计入总时限，仍可用 Ctrl+C 取消。任务结束后，若 stderr 已满或读端关闭，诊断可能无法显示，退出码保留。
-- 在 Linux 上通过 procfs 判断输出类型，管道和终端需要重新打开描述符的权限。PTY 作为输出时请连接从端。直接向 PTY 主端输出不受支持。
-- 纯文本 SSE 只忽略流首的一个 UTF-8 BOM。单个事件的非空行连同行尾最多 64 KiB，CRLF 按两个字节计，分隔事件的空行不计。
-- 无版本号的 v1 支持上述四个字段和可选的 `[permissions]` 表，provider 限 `openai-chat`。模型名必须非空白且不含控制字符。
-- 只有显式回环 IP（如 `127.0.0.1` 或 `[::1]`）允许 HTTP 和省略密钥。其他地址要求 HTTPS 和有效的凭据引用。v1 使用 `api_key_env`。地址不能包含凭据、查询或片段。
-- `api_key_env` 填环境变量名。指定后必须能读到非空且只含可见 ASCII 字符的值。请勿把密钥写入 TOML 或任务文本。
-- 使用不超过 64 KiB 的 UTF-8 普通文件。配置文件及其所在的 `rush` 目录须归当前用户所有，且不允许组或其他用户写入。路径逐层检查，拒绝符号链接及 `..`。
-
-#### 多提供商配置
-
-同一路径也接受 v2。使用下例时，将整个 v1 配置替换为 v2，并在末尾保留已有的 `[permissions]` 表及子表。普通读取不会改写文件。
-
-```toml
-version = 2
-
-[agent]
-provider = "local"
-model = "fixture"
-
-[providers.local]
-protocol = "openai-chat"
-base_url = "http://127.0.0.1:18080/v1"
-
-[providers.remote]
-protocol = "openai-chat"
-base_url = "https://example.invalid/v1"
-api_key_env = "RUSH_REMOTE_KEY"
-```
-
-实例名限 1–64 个 ASCII 字母、数字、下划线或连字符。每个实例都要通过协议、地址及凭据引用校验。只在发起请求时读取选中实例的凭据。`@@status` 可离线查看实例名、模型、端点类型、认证来源和默认权限。可选的 `[credentials]` 和 `[ui]` 当前只校验并保留[策略字段](PLAN.MD#d3-配置格式与迁移)。
-
-v2 可用 `credential` 代替 `api_key_env`，两者互斥。引用由后端名、冒号和 32 位小写十六进制编号组成。编号由保存接口随机生成，不能填入密钥。可在 `@@onboard` 中创建或更换引用。
-
-- `file` 仅供显式选择。明文文件与 config.toml 同目录，名为 `credential-实例名-编号`，须由当前用户持有且权限为 0600。内容为 1–1024 字节可见 ASCII，不含换行。
-- `keyring` 使用 Linux 内核用户密钥环，重启后需要重新配置。无桌面环境或内核拒绝访问时，`auto` 提示另选存储方式，不写明文文件。
-- `session` 只在创建它的 Shell 会话中有效。前台任务通过专用匿名管道读取。另行启动的 Rush 无法访问该会话的凭据。
-
-### 初始化或编辑提供商
-
-在 Rush 交互主提示符输入 `@@onboard`，无需参数。增强终端也可从裸 `@@` 菜单进入，输入文字过滤、用方向键选择并回车。基础终端按编号选择。Esc 或 Ctrl+D 取消，Ctrl+C 中断。
-
-1. 选择 DeepSeek 预设、自定义 OpenAI Chat Completions 服务，或编辑已有实例。DeepSeek 默认使用 `https://api.deepseek.com`。远程服务必须使用 HTTPS，仅字面回环 IP 可以使用 HTTP 或无认证。
-2. 选择环境变量引用、自动检测密钥环、系统密钥环、独立文件或会话临时凭据。编辑时可以保留原引用。会话凭据绑定端点，换地址须重新提供。只在无回显提示中输入密钥，切勿把密钥粘贴到命令行、地址或变量名中。
-3. 核对凭据将发往的完整目标，输入 `yes` 后只请求一次模型列表，不发起推理。选择默认模型。列表为空、不完整或接口返回 404、405、501 时，可手填 ID 并确认使用未验证模型。
-4. 核对配置路径、备份、端点、认证和模型。已有自动审批规则时按提示复核新目标，最后输入 `yes` 保存。保存成功会清除本会话的临时模型覆盖。用 `@@models --current` 本地检查。并发冲突时重新运行向导。
-
-### 设置与本地化
-
-在交互主提示符输入 `@@settings` 或完整别名 `@@config`。基础终端显示摘要，增强终端打开菜单。`@@settings show` 在两种终端都显示配置值、生效语言、Locale 对应语言和实际颜色状态。未初始化时可查看默认值。
-
-| 命令示例 | 可选值（首项为默认） |
-| --- | --- |
-| `@@settings set language en` | `auto`、`zh-CN`、`en` |
-| `@@config set theme plain` | `default`、`plain` |
-| `@@settings set show_model false` | `true`、`false` |
-| `@@settings set show_provider false` | `true`、`false` |
-| `@@settings set credentials.store env` | `auto`、`env`、`keyring`、`file`、`session` |
-
-前四项写入 v2 配置的 `[ui]` 表，显示开关使用 TOML 布尔值。最后一项写入 `[credentials]` 的 `store`，只记录偏好，不迁移凭据、不探测密钥环，也不会自动降级为明文文件。设置操作均离线完成。
-
-`auto` 依次取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中首个非空值。以 `en` 开头时使用英文（忽略大小写），其他情况使用简体中文。模式名始终为英文。`plain` 或设置了 `NO_COLOR` 时关闭颜色。隐藏模型时状态栏只显示模式名，单独隐藏提供商则保留模型名。
-
-`@@settings reset` 恢复以上五项默认值。写入需要前台控制终端及可信配置，首次使用可先运行 `@@onboard` 或 `@@connect`。核对差异后输入小写 `yes` 保存，下一提示符生效。Esc 或 Ctrl+D 取消，Ctrl+C 中断。在 CONFIG MODE 按 Tab 可逐段补全命令、子命令、键和值。
-
-### 离线审核与撤销权限
-
-在交互主提示符输入 `@@permissions`。基础终端直接显示报告，增强终端打开菜单。所有操作均在本机完成，不读取凭据文件、不探测密钥环。配置不可用时请先检查配置或运行 `@@onboard`。
-
-| 命令 | 行为 |
-| --- | --- |
-| `@@permissions show` | 查看默认模式、当前目标及来源、工作区匹配、允许与拒绝项、审查器摘要、信任记录和完全权限确认标记 |
-| `@@permissions mode ask` | 将持久默认改为人工审批 |
-| `@@permissions mode auto` | 先展示已有规则。缺少规则时拒绝，不新增信任 |
-| `@@permissions mode full` | 允许跨目录读写、任意程序、联网和外发。须在 30 秒内输入完整随机挑战。下一次使用该默认模式执行任务仍须独立确认 |
-| `@@permissions revoke` | 选择撤销范围。也可指定 `revoke all` 或 `revoke 实例名`。保留规则，单独撤销时保留其他实例的授权和会话覆盖 |
-| `@@permissions reset-full` | 清除当前及历史持久确认标记，保留默认模式。遇到异常标记时拒绝删除 |
-
-写入需要前台控制终端。除 full 挑战外，按提示输入小写 `yes` 确认。Esc 或 Ctrl+D 取消，Ctrl+C 中断。首次改写 v1 配置会生成 0600 备份。配置变更会使旧确认失效。持久默认用于 `rush -a TASK`，行首 `@` 仍从 auto 开始。
-
-### 检查当前连接
-
-在交互主提示符输入以下命令。会话临时选择优先于持久默认。
-
-| 命令 | 检查范围 |
-| --- | --- |
-| `@@status` | 离线显示配置摘要、来源、人工审批限制和提供商数量。不读取凭据文件、不探测密钥环。配置不可用时提示 `@@onboard` 或 `@@connect`，仍返回 0 |
-| `@@doctor` | 检查本地配置、凭据和权限，再请求一次模型列表，无推理费用。完整命中返回 0。未命中可用 `@@models` 切换 |
-| `@@doctor --full` | 先做相同检查。命中、列表为空或不完整、接口不支持时，核对终端显示的目标和费用提示，输入小写 `yes` 才会发送一次可能收费的合成推理请求 |
-
-前台等待 `@@models` 列表、`@@doctor` 发现或 `@@doctor --full` 合成推理时，Esc 取消等待并返回 0，Ctrl+C 中断返回 130。已发出的请求仍可能计费。取消列表查询保留原缓存。
-
-推理只发送指定模型和固定的简短测试消息，不带工具、文件、环境变量或历史。返回成功表示流完整结束。完整列表未命中或认证、连接等检查失败会直接停止。诊断失败或无法确认返回 1，参数错误返回 2，超时返回 124，Ctrl+C 返回 130。在费用提示处输入 `no`、直接回车、Esc 或 Ctrl+D 取消并返回 0。
-
-### 连接与解除认证
-
-在交互主提示符输入 `@@connect`（完整别名 `@@login`）。首次连接选择预设或自定义地址，填写实例名和认证方式。已有配置时可新建并设为默认，或选择已有实例更新认证。基础终端输入编号，增强终端可过滤并用方向键选择。只在隐藏提示中输入密钥。
-
-- `@@connect office` 保留 office 的地址和协议。核对目标并输入 `yes` 后仅请求一次模型列表。更新非默认实例不切换默认提供商或模型。完整列表缺少当前默认模型时重新选择，列表不完整、为空或接口不支持时可确认保留原模型。最后确认保存。
-- 重连时重新复核适用的自动审批规则。同名环境变量的值变化无法在本地识别。系统密钥环不可用时需重新选择存储方式。
-- `@@disconnect`（完整别名 `@@logout`）全程离线。可直接指定实例，如 `@@logout office`。核对目标后输入 `yes` 删除受管凭据值，保留失效引用。此后请求会被拦截，请用 `@@connect office` 重新绑定。
-- 环境变量始终保留。字面回环地址可确认移除引用，之后匿名访问。远程地址拒绝解除此类引用，请先切换默认再用 `@@providers remove office`，或在外部终端取消该变量后重新启动 Rush。
-
-轮换或解除认证会清除针对该实例的临时模型覆盖。Esc 或 Ctrl+D 取消，Ctrl+C 中断。配置并发变化时重新核对后再试。
-
-### 管理已有提供商
-
-在交互主提示符输入 `@@providers` 或别名 `@@provider`。基础终端按实例名列出配置，增强终端可过滤并用方向键或 Tab 选择，回车查看详情和操作。Esc 或空过滤时 Ctrl+D 返回。旧版配置显示为 `default`。
-
-| 命令示例 | 行为 |
-| --- | --- |
-| `@@providers show office` | 本地查看协议、端点、认证方式和持久默认、会话覆盖标记。浏览与查看均不读取凭据 |
-| `@@providers use office` | 仅向 office 请求一次模型列表，选择默认模型。列表为空、不完整或接口不支持时可手填并确认 |
-| `@@provider use office vendor/model` | 将整个 `vendor/model` 作为模型 ID 精确校验。按需复核自动授权后一起保存实例和模型，清除会话覆盖 |
-| `@@providers remove office` | 在前台核对详情并输入 `yes` 删除。唯一实例和持久默认受保护，请先添加或切换默认提供商 |
-
-切回当前持久默认且模型不变时只清除临时覆盖，不联网。删除成功后清理该实例的受管凭据，保留用户环境变量。若它是临时覆盖目标，会话恢复持久默认。并发冲突时重新查看配置再重试。新版信任记录带实例摘要，旧版 Rush 无法读取含此格式的配置。
-
-### 在主提示符切换模型
-
-`@@model` 与 `@@models` 完全等价。命令不写入历史，也不展开变量或重定向。请勿在命令中输入密钥。
-
-| 输入 | 效果 |
-| --- | --- |
-| `@@models` 或 `@@models --refresh` | 联网刷新。基础终端打印列表，增强终端可输入过滤词、用方向键或 Tab 选择、回车持久保存。选择当前项、Esc 或空过滤时 Ctrl+D 均不保存，Ctrl+C 返回 130 |
-| `@@models remote/fixture` | 校验并持久切换，成功后清除临时覆盖。首次写入旧配置会备份到同目录的 `config.toml.v1.*.bak` 并迁移为 v2 |
-| `@@models --session fixture` | 只覆盖当前 Shell 的后续 `@` 任务，保留文件中的默认选择 |
-| `@@models --current` | 离线查看实际提供商、模型、临时覆盖、人工审批限制和能力 |
-| `@@models --recent` | 离线查看本会话最近 10 个不同目标。基础终端打印，增强终端可过滤。Esc 或 Ctrl+D 返回，Ctrl+C 返回 130。回车选择当前项不发请求，选择其他项会联网校验一次、复核授权并持久保存 |
-| `@@models --capabilities` | 离线查看当前目标的聊天、流式、工具、多轮、视觉和推理能力。优先使用会话覆盖，`@@status` 也显示这些状态 |
-| `@@models --reset` | 离线清除临时覆盖，重复执行也成功 |
-
-列表先显示当前模型，再按最近使用顺序显示本次返回的同实例模型，其余按返回顺序去重。最近使用和能力记录只保存在本次 Shell 内存，切换实例、端点或认证引用后不会沿用其他目标的证据。
-
-**列表可见不代表工具可用。** 每项初始为未知。普通诊断不改变能力。确认并完成 `@@doctor --full` 只验证聊天和流式。成功的 `@任务` 还可按实际响应验证工具闭环、多轮和推理。只有明确的协议错误才标为不支持。查看记录无需密钥，不访问凭据文件或密钥环。
-
-ID 区分大小写，不含空白或控制字符。若 ID 的第一段与实例名重合，先用 `@@models` 刷新当前提供商。当前模型和同配置、同实例下最近列出的完整 ID 优先。其余已声明的 `实例/ID` 直接查询该实例，未声明的前缀保留为 ID 的一部分。每次按 ID 切换只查询解析出的目标，完整列表未命中时只给建议。分页、截断、异常条目导致无法确认，或服务不支持列表时，须在前台单独确认。
-
-目标未获现有自动审批规则授权时，按控制终端提示选择信任并记住、仅人工审批或取消。会话切换选择记住会保存信任记录，选择仅人工审批不写文件且无法用 Shift+Tab 提权。持久切换选择仅人工审批会保存默认值，原目标的自动授权不会转给新目标。遇到配置冲突，先用 `@@models --current` 核对再重试。
-
-## 交互编辑
-
-在有控制终端的交互会话中，标准错误也连接终端且 `TERM` 已设置、非空并且不是 `dumb` 时，Rush 启用单行编辑器。其他环境保留基础输入模式。直接执行、`-c` 和重定向标准输入均不会读写编辑器配置和历史。
-
-| 按键 | 操作 |
-| --- | --- |
-| Shift+Tab | 在行首 @ 任务中切换本次权限 |
-| ↑ / ↓ | 浏览历史，回到最新位置时恢复草稿 |
-| ← / →、Home / End | 移动光标，Ctrl+A / Ctrl+E 跳到行首或行尾 |
-| Backspace / Delete | 删除光标前或光标处的字符 |
-| Ctrl+U / Ctrl+K | 删除光标前或光标后的内容 |
-| Tab | 在行尾补全内置命令、PATH 中的程序或路径。唯一匹配自动补齐，多项匹配最多列出 30 个 |
-
-例如在仓库根目录输入 `cd sr` 后按 Tab，可补成 `cd src/`。补全适用于简单的未引用前缀，自动转义补入的空格。命令名、引号内容和操作符使用不同颜色，设置 `NO_COLOR` 可以关闭颜色。
-
-在增强终端主提示符输入 `@@` 后按 Tab 列出管理命令，按回车仍打开菜单。行尾输入 `@@st` 可补成 `@@status`，`@@doc` 可补成 `@@doctor`，`@@doctor --` 可补成 `@@doctor --full`，`@@providers sh` 可补成 `@@providers show`。多项匹配先补最长公共前缀，再按 Tab 按字典序列出最多 30 项。
-
-`@@permissions` 可补全子命令，`mode` 后补全模式，`revoke` 后补全 `all` 和实例名。CONFIG MODE 仅从可信配置读取实例名（旧版为 `default`）。`@@models --session ` 可补出 `实例/`，也可补出当前实例最近发现的模型 ID。`@@providers use 实例 ` 只匹配指定实例。列表仅保存在会话内存，配置变化后失效。Tab 不联网、不读取凭据、不查找路径，管理输入不记入历史。设置 `completion=false` 可同时关闭 Shell 和管理命令补全。
-
-### 可选配置
-
-默认无需配置。可在 `$XDG_CONFIG_HOME/rush/config`（默认 `~/.config/rush/config`）按行填写以下默认值。配置在新会话启动时读取，格式错误会给出提示并使用默认值。
-
-```ini
-history=memory
-completion=true
-highlight=true
-```
-
-- `history=memory` 仅在当前会话保留历史，`off` 关闭历史，`file` 启用跨会话保存。
-- 已提交的语法错误命令按相同配置和过滤规则保存，可按 ↑ 调出修改。交互输入未闭合单、双引号时显示 `> `，引号内保留换行。单引号外未转义的行尾反斜杠在变量解析前拼接下一行，此时空行按 Ctrl+D 保留待拼接内容并继续等待，尾随 `|`、`&&`、`||` 时等待下一条命令。Ctrl+C 取消整条输入。多行命令保存为一条历史，召回时用 ↵ 显示换行。
-- 文件模式在 `$XDG_STATE_HOME/rush/history`（默认 `~/.local/state/rush/history`）保存最近 500 条记录，新文件权限为 `0600`。文件损坏或权限过宽时回退到内存。
-- **含敏感内容的命令请在行首加空格**，或关闭历史。Rush 会跳过以空白开头的行并过滤部分常见敏感字段，但无法识别所有密钥或口令。历史文件为明文。
-
-## 作业控制
-
-在连接控制终端的 Rush 会话中输入 `sleep 60`，按 Ctrl+Z 挂起它。接下来可以逐条尝试以下操作。
-
-| 操作 | 效果 |
-| --- | --- |
-| `jobs` | 查看作业编号、程序名和状态 |
-| `bg %1` | 让 1 号作业在后台继续运行 |
-| `fg %1` | 将 1 号作业切回前台 |
-| Ctrl+C | 中断前台作业，或清空正在输入的命令 |
-| `sleep 30 &` | 直接在后台启动新作业 |
-
-请按 `jobs` 输出替换编号。省略编号时，`fg` 和 `bg` 选择编号最大的活动作业。当前仅支持在单条命令或管道末尾加 `&`。**退出 Rush 会终止仍由该会话管理的作业**，包括 `-c` 启动的后台作业。
-
-## 支持范围
-
-- **参数与变量** 支持单引号、双引号、反斜杠转义和相邻片段拼接。可读取 `$NAME`、`${NAME}`、`$PWD`、`$?` 和 `$$`。单引号内保留字面值。
-- **管道与逻辑运算** 管道各段并发启动，状态取最后一段。`|` 优先于 `&&` 和 `||`。短路跳过的分支不会打开重定向文件。
-- **重定向** 支持 `<`、`>`、`>>`、`2>`、`2>>`、`2>&1` 和 `1>&2`。先接管道，再从左到右处理重定向。
-- **退出状态** 用法或语法错误返回 `2`，无法执行返回 `126`，找不到程序返回 `127`。无参数的 `exit` 返回上一条状态。
-
-尚不支持变量赋值、命令替换、通配符、分号分隔的命令和跨行语法。完整脚本兼容性未验证。更多细节见[输入契约](PLAN.MD#3-输入契约)。
-
-## 构建与验证
-
-构建需要 C 编译器和归档工具（TLS 依赖 `ring` 需要编译原生代码，Debian 可安装 `build-essential`）。依赖缓存后可离线构建。B6 测试还需 Python 的 os.memfd_create。B5 命令测试需要 close_range(CLOEXEC)、waitid 和子进程托管支持。B3/B4 文件测试要求内核允许 openat2 和 flistxattr 并可访问 /proc/self/fd 和 /dev/null。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、OpenSSL、回环随机端口、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
-
-```sh
-cargo build --locked --offline
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked --offline
-```
-
-[集成测试](tests/shell.rs)运行真实的 Rush 二进制，在临时目录中核对参数、输出流、退出状态和工作目录。[控制终端测试](tests/job_control.py)验证前台进程组、信号、终端回显恢复和子进程回收。
-
-## 开发路线
-
-| 版本 | 状态 | 范围 |
+| 模式 | 确认时机 | 执行与外发边界 |
 | --- | --- | --- |
-| v0.1–v0.4 | 已通过首轮验收 | 命令执行、解析、变量展开、重定向、管道和作业控制 |
-| v0.5 | 已通过首轮验收 | 历史记录、补全、高亮和配置文件 |
-| v0.6–v0.8 | 开发中 | 已验证 `-a` 入口、模型配置、回环文本流和控制终端中断，已通过正式入口的历史多步工具复验。新一轮采用 [DeepSeek 测试基线](PLAN.MD#8-agent-配置-tui) |
-| v0.9–v1.0 | 计划中 | 本地意图识别、共享会话、上下文管理和登录兼容性验证 |
+| `ask`（默认） | 写入、执行命令与结果外发均逐项输入随机挑战码确认 | 启动目录内点名文件与固定安全命令 |
+| `auto` | 按用户 TOML 规则匹配放行，未命中仍询问，拒绝优先 | 与 `ask` 相同；本地操作与外发独立授权 |
+| `full` | 经风险确认后任务内不再逐项询问 | 当前账户可达的跨目录文件、任意绝对路径程序、联网与外发 |
 
-[文档索引](docs/README.md) · [项目计划](PLAN.MD) · [进度与待办](docs/progress.md) · [开发指南](AGENTS.md)
+- **普通命令零外发**：无 `@` 前缀、`-c`、脚本、续行、未知 `@@` 命令以及所有离线查看入口均零模型请求、零凭据打开。
+- **执行与隐私边界**：模型文本不会直接交给 Shell 执行；敏感路径与凭据不会写入历史或日志；任务异常结束或取消时，`stderr` 分类列出动作事实，且**取消不会回滚已提交的文件修改**。
+
+完整限额、审批挑战与提交点说明见[权限与安全边界](docs/guide.md#权限与安全边界)。
+
+## 常用命令速查
+
+### `@@` 管理命令（仅交互主提示符，不入历史）
+
+| 命令 | 作用 |
+| --- | --- |
+| `@@` / `@@help` | 打开管理菜单（增强终端）或显示本地帮助 |
+| `@@status` | 离线查看脱敏配置摘要与当前目标六维能力状态 |
+| `@@onboard` | 初始化或编辑提供商，验证模型列表并保存 |
+| `@@models` / `@@model` | 联网刷新并切换模型；支持 `--current`、`--recent`、`--capabilities`、`--session`、`--reset`、`--refresh` |
+| `@@providers` / `@@provider` | 本地浏览、`show` 详情、`use` 切换默认、`remove` 删除实例 |
+| `@@connect` / `@@disconnect` | 添加或轮换认证（别名 `@@login`），以及离线解除认证（别名 `@@logout`） |
+| `@@doctor` / `@@doctor --full` | 联网检查列表；加 `--full` 经 `yes` 确认后验证合成流式推理 |
+| `@@permissions` | 离线审核规则、切换默认模式、撤销信任与清理 `full` 确认标记 |
+| `@@settings` / `@@config` | 离线设置语言、主题、状态栏开关与默认凭据存储偏好 |
+
+### 常用快捷键
+
+| 按键 | 作用 |
+| --- | --- |
+| `Shift+Tab` | 在行首 `@` 任务中切换本次权限（`AUTO / ASK / FULL`） |
+| `Tab` | 行尾补全命令/路径，或在 `@@` 模式本地补全命令、实例与已发现模型 |
+| `↑` / `↓` | 浏览历史（`@` 与 `@@` 输入不入历史） |
+| `Esc` / `Ctrl+D` | 取消菜单、向导或前台等待（`Esc` 返回 `0`） |
+| `Ctrl+C` / `Ctrl+Z` | 中断前台作业或输入（返回 `130`）/ 挂起前台作业 |
+
+完整参数与选项参考见[用户参考手册](docs/guide.md#交互管理命令)。
+
+## 适用范围与当前限制
+
+- **平台与登录 Shell**：目前已在 Linux（含 Debian WSL2）完成验证；**建议作为普通交互 Shell 使用，暂不建议设为系统默认登录 Shell**（物理登录与 SSH 非交互环境尚未完成独立验收）。
+- **Shell 兼容边界**：暂不支持变量赋值、命令替换、通配符、分号分隔命令与完整 POSIX 脚本。
+- **Agent 入口与协议**：当前仅支持显式入口（行首 `@` 与 `rush -a`），无前缀自然语言自动路由尚未开放；模型协议目前支持 OpenAI Chat Completions 兼容端点（真机重点实测 DeepSeek 官方端点，其余兼容服务通过离线回环验证）。
+- **凭据与会话**：尚未提供磁盘模型列表缓存及跨会话对话持久化；Linux 内核桌面密钥环需目标环境支持。
+
+更多设计细节与长期演进见 [PLAN.MD](PLAN.MD)。
+
+## 文档导航
+
+- [用户参考手册](docs/guide.md) — 完整配置格式、凭据后端、权限规则与管理命令参考
+- [更新日志](CHANGELOG.md) — 各版本正式发版说明
+- [配置样例](examples/config.toml) — 带 50 组安全命令规则的 `auto` 权限示例
+- [文档索引](docs/README.md) — 验证报告与技术文档目录
+- [参与开发](CONTRIBUTING.md) · [开发指南](AGENTS.md) · [项目计划](PLAN.MD)
 
 ## 许可证
 
-Rush 采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识符 `GPL-3.0-only`），仅适用第 3 版。第三方依赖按各自的许可证授权。
+Rush 采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识符 `GPL-3.0-only`），第三方依赖按各自许可证授权。

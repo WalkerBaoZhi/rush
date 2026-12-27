@@ -501,6 +501,7 @@ pub(super) fn ask(
         }
     );
     let ctl = Control {
+        budget: Default::default(),
         cancelled: &|| false,
         now: &Instant::now,
         deadline: Some(Instant::now() + Duration::from_secs(60)),

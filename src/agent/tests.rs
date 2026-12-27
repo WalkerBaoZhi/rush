@@ -45,6 +45,7 @@ fn doctor_requires_complete_text_stream_without_retry() {
 
 fn control() -> Control<'static> {
     Control {
+        budget: Default::default(),
         cancelled: &|| false,
         now: &Instant::now,
         deadline: None,
@@ -355,7 +356,18 @@ fn full_pipe_deadline() {
             total: Duration::from_secs(1),
             ..chat::LIMITS
         };
-        std::process::exit(run_task("deadline", config, &limits).unwrap().into());
+        std::process::exit(
+            run_task(
+                "deadline",
+                config,
+                Budget {
+                    network: limits,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into(),
+        );
     }
     let status = std::process::Command::new("/usr/bin/timeout")
         .args(["12s", "/usr/bin/python3", "-I", "tests/agent_http.py"])
@@ -378,4 +390,32 @@ fn closed_diagnostic_writer_keeps_task_status() {
         drop(reader);
         assert_eq!(end.report(Ok(writer)), code);
     }
+}
+
+#[test]
+fn task_budget_charges_before_work_and_prioritizes_cancel() {
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let cancel = Cell::new(false);
+    let ctl = Control {
+        now: &|| now.get(),
+        cancelled: &|| cancel.get(),
+        deadline: Some(start + Duration::from_millis(5)),
+        budget: Budget {
+            approval: Duration::from_millis(10),
+            ..Default::default()
+        },
+    };
+    for counter in [&ctl.budget.requests, &ctl.budget.tools] {
+        counter.set(1);
+        assert_eq!(ctl.charge(counter), Ok(()));
+        assert_eq!(ctl.stopped(), None);
+        assert_eq!(ctl.charge(counter), Err(End::OverBudget));
+        assert_eq!(counter.get(), 0);
+    }
+    now.set(start + Duration::from_millis(5));
+    assert!(ctl.approval_expired(start));
+    assert_eq!(ctl.stopped(), Some(End::TimedOut));
+    cancel.set(true);
+    assert_eq!(ctl.charge(&ctl.budget.tools), Err(End::Cancelled));
 }

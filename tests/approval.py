@@ -30,7 +30,7 @@ def check(case):
 
 
 check("none")
-for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout"):
+for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout", "short"):
     pid, master = pty.fork()
     if not pid:
         check(case)

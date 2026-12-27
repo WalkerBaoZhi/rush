@@ -233,6 +233,7 @@ fn driver() {
     println!("root {}", temp.0.display());
     let ws = temp.workspace(&[FILE]);
     let ctl = Control {
+        budget: Default::default(),
         now: &Instant::now,
         cancelled: &|| CANCEL.load(Ordering::Relaxed),
         deadline: Some(Instant::now() + Duration::from_secs(180)),

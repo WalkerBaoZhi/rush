@@ -52,6 +52,7 @@ fn d9_pty() {
 
 fn check_gate(mut cfg: Config, ask: bool) {
     let ctl = Control {
+        budget: Default::default(),
         cancelled: &|| false,
         now: &Instant::now,
         deadline: None,

@@ -225,7 +225,10 @@ with shell() as run:
     assert b'result:@next' in run(b"probe \\\n@next\n")
     assert b'result:ok' in run(b'@probe ok\x01\x04\n')
     assert b'result:ok' in run(b'\x1b[Zprobe ok\n')
-    modes = run(b'@\x1b[Z\x1b[Z\x1b[Z\n')
+    modes = run(b'@', b'\x1b[7C')
+    for _ in range(3):
+        modes += run(b'\x1b[Z', b'\x1b[7C')
+    modes += run(b'\n')
     for label in (b'AUTO MODE', b'ASK MODE', b'FULL MODE', b'AUTO MODE', b'SHELL MODE'):
         assert label in modes, modes
         modes = modes.split(label, 1)[1]
@@ -267,13 +270,16 @@ with socket.socket() as sock:
             assert b'result:0' in run(b'probe $?\n')
         target.write_text(saved)
         assert b'agent_ok' not in run(b'\x1b[A\n')
-        os.write(run.fd, b'@stop\x1b[Z\x1b[Z\n')
+        for i, byte in enumerate(b'@stop', 7):
+            run(bytes([byte]), f'\x1b[{i}C'.encode())
+        assert b'ASK MODE' in run(b'\x1b[Z', b'\x1b[11C')
+        assert b'FULL MODE' in run(b'\x1b[Z', b'\x1b[11C')
+        os.write(run.fd, b'\n')
         data = b''
         until = time.monotonic() + 3
         while b'yes 0 ' not in data:
             assert select.select([run.fd], [], [], max(0, until-time.monotonic()))[0], data
             data += os.read(run.fd, 4096)
-        assert b'FULL MODE' in data
         assert b'SHELL MODE' in run(b'\n')
         assert b'result:1' in run(b'probe $?\n')
         os.write(run.fd, b'@cancel\n')

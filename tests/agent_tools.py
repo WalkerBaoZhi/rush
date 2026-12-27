@@ -46,6 +46,10 @@ REJECT = {
 }
 
 
+# Four reads + wc + independent review leave one main request.
+SHARED = ('review_shared', 'review_spent')
+
+
 def serve(listener, step, responses, task, history, case):
     with listener.accept()[0] as conn, conn.makefile('rb') as stream:
         conn.settimeout(3)
@@ -64,10 +68,10 @@ def serve(listener, step, responses, task, history, case):
             raise AssertionError('unexpected temperature')
         if body['model'] == 'independent':
             assert b'hidden-' not in raw
-            assert case.startswith('review_') and 'tools' not in body and step == 3
+            assert case.startswith('review_') and 'tools' not in body and step == (5 if case in SHARED else 3)
             assert b'authorization' not in headers and len(body['messages']) == 2
             assert '/usr/bin/wc' in body['messages'][1]['content'] and task.encode() not in raw
-            verdict = {'review_allow': 'ALLOW', 'review_deny': 'DENY', 'review_unknown': 'unclear'}[case]
+            verdict = 'ALLOW' if case in SHARED else {'review_allow': 'ALLOW', 'review_deny': 'DENY', 'review_unknown': 'unclear'}[case]
             conn.sendall(HEADER + event(dict(content=verdict), 'stop') + DONE)
             return False
         assert headers[b'authorization'] == b'Bearer fixture-key'
@@ -135,10 +139,11 @@ def run(case, root, listener, env):
     if case == 'marker':
         responses = [calls(read), answer]
         history = [[('r', '[truncated]')]]
-    if case in ('exact', 'exhausted'):
-        responses = [calls((str(i), *read[1:])) for i in range(5)]
-        responses += [calls(count), answer if case == 'exact' else calls(edit)]
-        history = [[(str(i), '[[1,"helo"]]')] for i in range(5)] + [[('c', '5')]]
+    if case in ('exact', 'exhausted', 'reserved', *SHARED):
+        reads = 4 if case in SHARED else 5
+        responses = [calls((str(i), *read[1:])) for i in range(reads)]
+        responses += [calls(count), calls(edit) if case in ('exhausted', 'review_spent') else answer]
+        history = [[(str(i), '[[1,"helo"]]')] for i in range(reads)] + [[('c', '5')]]
     if case == 'pinned':
         responses[0] = event(dict(reasoning_content='x'*43690))*3 + responses[0]
     if case == 'trim':
@@ -160,6 +165,7 @@ def run(case, root, listener, env):
         **dict.fromkeys(REJECT, (1, 0, 1)), 'extra_key': (1, 0, 1), 'pinned': (1, 2, 1),
         **dict.fromkeys(('trim', 'deepseek', 'gemini', 'router'), (4, 6, 0)),
         'marker': (2, 1, 1), 'exact': (7, 7, 0), 'exhausted': (7, 7, 1),
+        'reserved': (7, 1, 0), 'review_shared': (6, 0, 0), 'review_spent': (6, 0, 1),
         'review_allow': (4, 0, 0), 'review_deny': (3, 0, 1), 'review_unknown': (3, 0, 1),
         'same_model': (0, 0, 1), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
         'wrong_model': (1, 0, 1), 'wrong_workspace': (1, 0, 1), 'wrong_endpoint': (1, 0, 1),
@@ -215,7 +221,7 @@ def run(case, root, listener, env):
                 assert time.monotonic() - start < 6, (case, step, answered)
                 ready = select.select([tty, listener], [], [], .1)[0]
                 if listener in ready:
-                    assert step < requests or case.startswith("review_"), case
+                    assert step + reviewed < 7, case
                     if serve(listener, step, responses, task, history, case):
                         step += 1
                     else:
@@ -273,7 +279,7 @@ def run(case, root, listener, env):
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
             expected = {'interrupt': b'hello\n', 'pipe': b'hello\n', 'stale': b'hullo\n', 'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
-            assert file.read_bytes() == (b'hello\n' if status == 0 and case != 'exact' else expected.get(case, before)), case
+            assert file.read_bytes() == (b'hello\n' if status == 0 and case not in ('exact', 'reserved', *SHARED) else expected.get(case, before)), case
             assert not select.select([listener], [], [], 0)[0]
         finally:
             if reader is not None:
@@ -333,8 +339,11 @@ actions=["run_command"]
 policy="Only byte counting"
 """
     config.write_text(base + reviewer)
-    for case in ('review_allow', 'review_deny', 'review_unknown'):
+    for case in ('review_allow', 'review_deny', 'review_unknown', *SHARED):
         run(case, root, sock, env)
+    # Five reads + wc leave only the final request. Expect one manual fallback.
+    config.write_text(base + reviewer.replace('fallback="deny"', 'fallback="ask"'))
+    run('reserved', root, sock, env)
     config.write_text(base + reviewer.replace('independent', 'fixture'))
     run('same_model', root, sock, env)
     full = base + '[permissions]\nmode="full"\n'

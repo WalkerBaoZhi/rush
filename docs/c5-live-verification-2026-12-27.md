@@ -58,16 +58,16 @@
 
 ## C5-8 至 C5-15 确定性补验逐项核对
 
-按 `PLAN.MD §11`“缺测不得写通过”原则逐项映射本次实跑通过的测试证据：
+C5-11 与 C5-13 于同日在 `db5ed08` 上离线补验，未新增真机样本。按 `PLAN.MD §11`“缺测不得写通过”原则逐项映射本次实跑通过的测试证据：
 
 | 编号 | 要求 | 当前基线证据 | 状态 |
 | --- | --- | --- | --- |
 | C5-8 | 连接、响应头、流空闲、命令及总期限分别耗尽 | `agent::tests::stalled_handshake_headers_and_total_time_are_bounded`、`agent::tests::full_pipe_deadline`、`agent::tests::timeout_or_prior_cancellation_never_opens_a_stream`、`agent::files::command::tests::timeout_and_cancellation_stop_the_group` | 已通过 |
 | C5-9 | 审批超时和总期限先到 | `agent::tests::task_budget_charges_before_work_and_prioritizes_cancel`、`agent::approval::controlling_terminal`（`tests/approval.py` 含 `timeout` / `cancel`） | 已通过 |
 | C5-10 | `messages` 在 128 KiB 边界及超界（含转义与推理元数据） | `agent::files::live::result_limits_and_pinned_context`、`tests/agent_tools.py`（`trim` / `pinned`） | 已通过 |
-| C5-11 | 7 请求、6 工具耗尽及**审批模型争用** | `exact` / `exhausted` 已覆盖主模型 7/6 耗尽；代码 `src/agent/permissions.rs` 已检查 `requests <= 1` 为主模型保留末轮，但**缺少审批模型与主模型在 7 次请求边界争用的专项自动化测试** | **部分缺测** |
+| C5-11 | 7 请求、6 工具耗尽及审批模型争用 | `tests/agent_tools.py` 的 `reserved` 在 5 次读取后请求 wc，回退人工一次，主模型 7 次、审查 0 次。`review_shared` 为主模型 6 次、审查 1 次，末轮正常回答。`review_spent` 末轮提议替换，文件不变，无第 8 请求。沿用 `review_deny`、`exact`、`exhausted` 验证拒绝与工具上限 | 已通过 |
 | C5-12 | 替换前等长改写、换链接 | `agent::files::replace::tests::stale_approval_never_overwrites_changed_target`、`failed_staging_cleans_up_and_rechecks_before_rename`、`tests/agent_tools.py`（`stale` / `late`）；保留“最终检查至 `rename` 间存在竞争窗口、仅限可信无并发写入目录”前提 | 已通过 |
-| C5-13 | `rename` 前后取消、**目录同步失败**、回读不一致 | `agent::files::replace::tests::cancellation_after_rename_reports_committed`、`readback_failure_reports_changed_disk_without_retry`、`tests/agent_tools.py`（`late`）已覆盖；**缺少父目录 `sync_all()` 失败的独立故障注入单测** | **部分缺测** |
+| C5-13 | rename 前后取消、目录同步失败、回读不一致 | `agent::files::replace::tests` 中 `parent_sync_failure_reports_committed_without_retry` 在 rename 后注入 EIO，断言已提交、核验未通过、同步一次、新文件 inode 与内容保留、无残留。复跑 `failed_staging_cleans_up_and_rechecks_before_rename`、`cancellation_after_rename_reports_committed`、`readback_failure_reports_changed_disk_without_retry` 和回环 `late` | 已通过 |
 | C5-14 | SSE 事件和整轮刚好达限、超限、截断、损坏 | `agent::sse::tests::raw_event_limit_counts_line_endings_but_excludes_empty_separator`、`crlf_comments_cannot_bypass_event_limit`、`reject_bad_order_invalid_frames_and_oversize_comments`、`agent::wire::tests::bounded_details_and_raw_stream`、`tests/agent_tools.py`（`truncated` 等） | 已通过 |
 | C5-15 | 取消、超时、`EPIPE` 交错 | `agent::tests::epipe_stops_before_next_event`、`broken_output_stops_the_stream`、`closed_diagnostic_writer_keeps_task_status`、`tests/agent_http.py`（`full_pipe` / `closed_stderr` / `controlling_terminal`）、`tests/agent_tools.py`（`pipe` / `interrupt`） | 已通过 |
 
@@ -79,7 +79,7 @@
 | 流式空闲超时 | `30 s` | C5-1 块间最大空闲 `0.28 s`（余量 > 100×） | 保留当前默认，单时段真机健康 |
 | 单次人工审批时限 | `60 s` | 自动化审批 `0.22 ms`（未测真实人工阅读停顿分布） | 保留候选默认值，待真实人工审批样本 |
 | 任务总时限 | `180 s` | C5-4 最大 `3.36 s`，C5-5 最大 `13.76 s`（远低于 `126 s` 候选目标与 `180 s` 上限） | 保留当前默认，单时段真机健康（待跨时段复测） |
-| 模型请求 / 工具上限 | `7` / `6` | C5-4/C5-5 正常闭环均顺利完成；审批器争用边界缺专项单测（C5-11） | 保留候选默认值，建议后续补 C5-11 单测 |
+| 模型请求 / 工具上限 | `7` / `6` | C5-4/C5-5 正常闭环与 C5-11 回环争用均通过 | 保留候选默认值 |
 | 单 SSE 事件 / 整轮 SSE | `64 KiB` / `2 MiB` | C5-1 完整输出 `719 B`；离线已测 1 MiB 长流与超限拒绝 | 保留当前默认，离线与真机均健康 |
 | 单工具结果 | `8192 B` / `256` 行 | 合成文件 `6 B`；离线已测边界截断 | 保留当前默认 |
 | 外发 `messages` 上限 | `128 KiB` | 离线已测 `trim` / `pinned` 边界裁剪 | 保留当前默认 |
@@ -88,7 +88,5 @@
 ## 已知限制与后续建议
 
 1. 本次真机数据为同一时段 5 样本采集（`deepseek-flash` 与 `deepseek-v4-pro`），未覆盖网络高峰时段波动、其他 OpenAI 兼容提供商与真实人工审批停顿分布。
-2. 确定性补验中 **C5-11**（审批模型 7 请求边界争用）和 **C5-13**（父目录 `sync_all()` 失败故障注入）尚无独立自动化单测，已如实标为部分缺测。
-3. 所有真机恢复断言与零密钥检查均通过，无未解决的安全或正确性缺陷。建议由维护者决定：
-   - 直接接受上述单时段证据与保留默认值，先合入本报告 PR 后按 `PLAN.MD §11` 进入 **S1（解析单元与控制结果）**；或
-   - 先单开极小 `test` PR 补齐 C5-11 与 C5-13 两项故障注入单测，再进入 S1。
+2. 检错对照中，移除末轮保留触发 `reserved` 的意外审查请求，去掉审查扣费触发 `review_spent` 的第 8 请求，忽略目录同步结果使故障用例错误返回成功。恢复保护后均通过。故障注入仅验证错误处理，未模拟断电。
+3. 默认值仍待维护者确认。后续按 `PLAN.MD §11` 推进 S1。

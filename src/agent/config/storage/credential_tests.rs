@@ -89,20 +89,25 @@ fn file_atomic_and_private() {
     let stale = f.snapshot();
     fs::write(f.path(), &before).unwrap();
     assert_eq!(save(stale, &mut vault), Err(CONFLICT));
-    assert!(
-        f.snapshot()
-            .rotate_with(
-                Store::File,
-                b"short-write",
-                &mut vault,
-                &ring,
-                |file, data| {
-                    file.write_all(&data[..2])?;
-                    Err(io::Error::from_raw_os_error(nix::libc::ENOSPC))
-                }
-            )
-            .is_err()
-    );
+    for fault in [nix::libc::ENOSPC, nix::libc::EINTR] {
+        assert!(
+            f.snapshot()
+                .rotate_with(
+                    Store::File,
+                    b"short-write",
+                    &mut vault,
+                    &ring,
+                    |file, data| {
+                        file.write_all(&data[..2])?;
+                        Err(io::Error::from_raw_os_error(fault))
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(f.path()).unwrap(), before);
+        assert_eq!(read().unwrap().0, "first-value");
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 3);
+    }
     let mut invalid = f.snapshot();
     invalid.draft.insert("extra".into(), true.into());
     assert!(save(invalid, &mut vault).is_err());

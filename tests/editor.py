@@ -62,6 +62,13 @@ def shell(term='xterm', root=home / "config"):
         os.close(fd)
 
 
+if len(sys.argv) > 2 and sys.argv[2] == 'offline_acceptance':
+    from offline_acceptance import check_offline_acceptance
+    config.write_text('history=file\n')
+    check_offline_acceptance(shell, config.with_suffix('.toml'), history)
+    sys.exit(0)
+
+
 if len(sys.argv) > 2 and sys.argv[2] == 'settings':
     from settings import check_settings
     config.write_text('history=file\n')

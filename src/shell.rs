@@ -92,6 +92,16 @@ impl Session {
         Ok(())
     }
 
+    pub fn doctor(&mut self, full: bool) -> io::Result<u8> {
+        self.jobs.cancelled = false;
+        let view = self.selection.clone().unwrap_or_else(View::current);
+        self.launch(
+            std::iter::once(Stage::Models(&view, Query::Doctor { full })),
+            false,
+        )?;
+        Ok(self.status)
+    }
+
     pub fn manage_models(
         &mut self,
         id: Option<&str>,

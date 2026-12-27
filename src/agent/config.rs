@@ -22,6 +22,7 @@ pub(super) struct Config {
     pub(super) api_key: Option<String>,
 }
 
+pub(super) mod doctor;
 mod onboard;
 pub(crate) mod selection;
 pub(super) fn load(
@@ -186,7 +187,42 @@ fn authenticate(
     Ok(config)
 }
 
+// 摘要和诊断共用同一次安全读取。会话 ask 限制不改变持久默认模式。
+struct Inspection {
+    cfg: Config,
+    source: Source,
+    count: usize,
+    mode: super::Mode,
+}
+
+fn inspect(path: &Path, view: Option<&selection::View>) -> Result<Inspection, String> {
+    let (text, meta) = read(path).map_err(|e| format!("配置读取失败，{e}"))?;
+    if view.is_some_and(|v| v.stamp != selection::stamp(&text, &meta)) {
+        return Err(selection::RETRY.into());
+    }
+    let table = document(&text)?;
+    let count = table
+        .get("providers")
+        .and_then(toml::Value::as_table)
+        .map_or(1, toml::Table::len);
+    let mode = table
+        .get("permissions")
+        .and_then(|p| p.get("mode"))
+        .and_then(toml::Value::as_str)
+        .and_then(super::Mode::parse)
+        .unwrap_or_default();
+    let (cfg, source) = selection::effective(table, view)?;
+    Ok(Inspection {
+        cfg,
+        source,
+        count,
+        mode,
+    })
+}
+
 pub(crate) struct Summary {
+    pub count: usize,
+    pub origin: &'static str,
     pub auth: &'static str,
     pub instance: Option<String>,
     pub model: String,
@@ -196,7 +232,13 @@ pub(crate) struct Summary {
 
 pub(crate) fn summary(view: Option<&selection::View>) -> Option<Summary> {
     use unicode_width::UnicodeWidthChar;
-    let (cfg, source) = selection::local(view).ok()?;
+    let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
+    let Inspection {
+        cfg,
+        source,
+        count,
+        mode,
+    } = inspect(&path, view).ok()?;
     // escape_debug 也识别 Unicode 格式控制符，保留普通引号与反斜杠。
     let model = cfg
         .model
@@ -210,6 +252,8 @@ pub(crate) fn summary(view: Option<&selection::View>) -> Option<Summary> {
         })
         .collect();
     Some(Summary {
+        count,
+        origin: origin(&cfg, view),
         auth: source.label(),
         instance: Some(cfg.permissions.instance.clone()),
         model,
@@ -218,8 +262,18 @@ pub(crate) fn summary(view: Option<&selection::View>) -> Option<Summary> {
         } else {
             "HTTPS"
         },
-        mode: cfg.permissions.mode,
+        mode,
     })
+}
+
+fn origin(cfg: &Config, view: Option<&selection::View>) -> &'static str {
+    let manual = view.is_some_and(|v| v.ask) || cfg.permissions.needs_review();
+    match (view.is_some_and(|v| v.target.is_some()), manual) {
+        (true, true) => "会话临时覆盖，仅人工审批",
+        (true, false) => "会话临时覆盖",
+        (false, true) => "持久默认，仅人工审批",
+        (false, false) => "持久默认",
+    }
 }
 
 fn document(text: &str) -> Result<toml::Table, &'static str> {

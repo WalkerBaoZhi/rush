@@ -187,6 +187,15 @@ with shell() as run:
     assert b'\x1b[3' not in run(b'probe saved\n')
     run(b' probe private\n')
     run(b'probe token=example\n')
+    run(b'LOCAL=sentinel\n')
+    run(b'probe ok; LOCAL=sentinel probe temporary\n')
+    run(b'export PERSIST="line\nsentinel"\n')
+    run(b'probe still-local\n')
+    assert history.read_text().endswith('probe still-local\n')
+    run(b'export XDG_STATE_HOME=/missing\n')
+    run(b'probe detached\n')
+assert history.read_text() == 'probe saved\nprobe still-local\n'
+history.write_text('probe saved\n')
 assert history.read_text() == 'probe saved\n'
 assert history.stat().st_mode & 0o077 == 0
 with shell() as run:
@@ -227,6 +236,17 @@ with shell() as run:
     run()
     assert b'result:one\r\ntwo' in run(b'\x1b[A\x1b[A\n')
     assert b'result:bad\r\n' in run(b'\x1b[A\x1b[A\x7f\n')
+
+bin_dir = home / 'newbin'
+bin_dir.mkdir()
+(bin_dir / 's2unique').symlink_to(probe)
+with shell() as run:
+    run()
+    run(b'PATH=newbin\n')
+    assert b'result:found\r\n' in run(b's2uniq\t found\n')
+    run(b'A=sentinel /bin/sleep 5 &\n')
+    jobs = run(b'jobs\n')
+    assert b'Running' in jobs and b'sentinel' not in jobs
 
 with shell(term='dumb') as run:
     run()
@@ -285,12 +305,23 @@ with socket.socket() as sock:
     sock.settimeout(3)
     (config.parent / 'config.toml').write_text(
         f'provider="openai-chat"\nmodel="fixture"\nbase_url="http://127.0.0.1:{sock.getsockname()[1]}/v1"\n')
+    cfg = config.with_suffix('.toml')
+    saved_config = cfg.read_text()
+    version = "1" * 32
+    slot = cfg.parent / f'credential-chosen-{version}'
+    slot.touch(mode=0o600)
+    slot.write_text('fixture')
+    cfg.write_text('version=2\n[agent]\nprovider="chosen"\nmodel="fixture"\n'
+                   '[providers.chosen]\nprotocol="openai-chat"\n' +
+                   saved_config.split('\n', 2)[2] + f'credential="file:{version}"\n')
+    cfg.chmod(0o600)
     import ctypes
     libc = ctypes.CDLL(None)
     fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
     assert fd >= 0
     try:
-        assert libc.inotify_add_watch(fd, os.fsencode(config.with_suffix('.toml')), 0x20) >= 0
+        ids = {libc.inotify_add_watch(fd, os.fsencode(p), 0x21) for p in (cfg, slot)}
+        assert len(ids) == 2 and -1 not in ids
         for name in ('@local', '@@help'):
             (home / name).symlink_to(probe)
         for term in ('xterm', 'dumb'):
@@ -303,11 +334,26 @@ with socket.socket() as sock:
                 run(b'\x03')
                 assert b'result:130\r\n' in run(b'probe $?\n')
                 assert not (home / 'discarded').exists()
+                run(b'LOCAL=1; export FUTURE; unset FUTURE\n')
+                assert b'result:ok\r\n' in run(b'LOCAL=2 probe ok\n')
+                run(b'export HOME=/missing\n')
+                run(b'@blocked\n')
+                assert b'result:1\r\n' in run(b'probe $?\n')
+                run(b'@@\n')
+                assert b'result:1\r\n' in run(b'probe $?\n')
+                run(b'@@model \t\n')
+                assert b'result:1\r\n' in run(b'probe $?\n')
         assert not select.select([sock, fd], [], [], 0)[0]
+        cfg.read_bytes()
+        slot.read_bytes()
+        assert {wd for wd, _, _, _ in struct.iter_unpack('iIII', os.read(fd, 4096))} == ids
     finally:
         os.close(fd)
+    cfg.write_text(saved_config)
+    slot.unlink()
     with shell() as run:
         run()
+        run(b'LOCAL=1; HOME=/missing probe temporary\n')
         task = "请原样解释 $HOME | probe 'hello"
         target = config.parent / 'config.toml'
         saved = target.read_text()
@@ -358,6 +404,23 @@ with socket.socket() as sock:
             assert b'SHELL MODE' in run(b'\x03')
         assert b'result:130' in run(b'probe $?\n')
         assert task not in history.read_text()
+        # 停止的 Agent 不能在导出环境变化后通过 fg 恢复旧授权。
+        os.write(run.fd, b'@suspended\n')
+        with sock.accept()[0] as conn:
+            conn.settimeout(2)
+            assert conn.recv(1024).startswith(b'POST ')
+            group = os.tcgetpgrp(run.fd)
+            assert group > 0 and group != run.pid
+            os.killpg(group, signal.SIGSTOP)
+            assert b'Stopped' in run()
+            run(b'/bin/sleep 5 &\n')
+            run(b'export CHILD=1 | /bin/cat\n')
+            assert b'Stopped' in run(b'jobs\n')
+            run(b'export CHANGED=1\n')
+            jobs = run(b'jobs\n')
+            assert b'Stopped' not in jobs and b'Running /bin/sleep' in jobs
+
+
         assert not select.select([sock], [], [], 0)[0]
 
     with shell() as run:

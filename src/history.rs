@@ -103,6 +103,8 @@ pub struct History {
 fn keep(line: &str) -> bool {
     if line.is_empty()
         || line.starts_with('@')
+        || line.contains('=')
+        || line.contains("alias")
         || line.len() > MAX_LINE
         || line.starts_with(char::is_whitespace)
         || line.chars().any(|c| c.is_control() && c != '\n')
@@ -173,6 +175,10 @@ impl History {
             }
         }
         history
+    }
+
+    pub fn detach(&mut self) {
+        self.path = None;
     }
 
     pub fn record(&mut self, line: &str) {

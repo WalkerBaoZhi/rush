@@ -15,6 +15,7 @@ pub struct Pipeline {
 
 #[derive(Default)]
 pub struct SimpleCommand {
+    pub assignments: Vec<Word>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
 }
@@ -175,6 +176,10 @@ fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
                 });
             } else {
                 if cmd.words.is_empty() {
+                    if word.assignment().is_some() {
+                        cmd.assignments.push(word);
+                        continue;
+                    }
                     word.validate_program()?;
                 }
                 cmd.words.push(word);
@@ -186,7 +191,7 @@ fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
         }
         cmd.redirects.push(redirect(input, fd)?);
     }
-    if cmd.words.is_empty() {
+    if cmd.words.is_empty() && cmd.assignments.is_empty() {
         return Err("缺少命令");
     }
     if cmd.words.first().and_then(Word::bare) == Some(b"cd")

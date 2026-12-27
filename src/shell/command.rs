@@ -1,0 +1,131 @@
+//! 前缀用于查找和执行。普通参数和重定向始终读取原环境。
+use super::*;
+use crate::parser::Redirect;
+use std::os::unix::ffi::OsStringExt;
+
+pub(super) struct Command {
+    pub argv: Vec<OsString>,
+    pub redirects: Vec<Redirect>,
+    pub overlay: Option<Environment>,
+    pub hidden_program: bool,
+    pub hidden_args: bool,
+}
+
+impl Command {
+    pub fn prepare(
+        cmd: SimpleCommand,
+        status: u8,
+        original: &Environment,
+    ) -> Result<Self, &'static str> {
+        let mut argv = Vec::<OsString>::new();
+        let mut hidden_program = false;
+        let mut hidden_args = false;
+        for word in cmd.words {
+            if argv.is_empty() {
+                if word.assigns_special() {
+                    return Err("特殊变量不可赋值");
+                }
+                hidden_program |= word.expanded();
+            }
+            hidden_args |= word.expanded();
+            if argv.first().is_some_and(|name| name == "export") && word.assignment().is_some() {
+                argv.push(word.path(status, original));
+            } else {
+                for field in word.fields(status, original) {
+                    if field.as_bytes().contains(&b'=') {
+                        if argv.first().is_some_and(|name| name == "export") {
+                            return Err("export 赋值须使用源码中的合法名称和等号");
+                        }
+                        hidden_program |= argv.is_empty();
+                    }
+                    argv.push(field);
+                }
+            }
+        }
+        let mut overlay = None;
+        for assignment in cmd.assignments {
+            let env = overlay.get_or_insert_with(|| original.clone());
+            let bytes = assignment.path(status, env).into_vec();
+            let (name, value) = split_assignment(&bytes).ok_or("无效赋值")?;
+            env.set(name, value, !argv.is_empty())?;
+        }
+        Ok(Self {
+            argv,
+            redirects: cmd.redirects,
+            overlay,
+            hidden_program,
+            hidden_args,
+        })
+    }
+
+    pub fn builtin(&self) -> bool {
+        matches!(
+            self.argv.first().map(|p| p.as_bytes()),
+            None | Some(b"cd" | b"pwd" | b"exit" | b"jobs" | b"fg" | b"bg" | b"export" | b"unset")
+        )
+    }
+}
+
+fn split_assignment(bytes: &[u8]) -> Option<(&OsStr, OsString)> {
+    let index = bytes.iter().position(|&b| b == b'=')?;
+    Some((
+        OsStr::from_bytes(&bytes[..index]),
+        OsString::from_vec(bytes[index + 1..].to_vec()),
+    ))
+}
+
+impl Session {
+    // S3 接入快照前，导出值发生变化后不得继续沿用启动配置和授权。
+    pub(super) fn commit_environment(&mut self, next: Environment) {
+        // 管道及后台内置在 fork 子进程中运行，不能操作从父会话继承的作业表。
+        if self.environment.main_pid != std::process::id() {
+            return;
+        }
+        self.history_stale |= ["HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
+            .iter()
+            .any(|name| self.environment.exported(name) != next.exported(name));
+        if !self.agent_stale && self.environment.envp() != next.envp() {
+            self.jobs.expire_internal();
+            self.agent_stale = true;
+            self.saved_default();
+            self.records = Default::default();
+            self.vault = Default::default();
+        }
+        self.environment = next;
+    }
+
+    pub(super) fn change_variables(
+        &mut self,
+        export: bool,
+        args: &[OsString],
+        overlay: Option<&Environment>,
+        streams: &mut Streams,
+    ) -> u8 {
+        if export && args.is_empty() {
+            for name in overlay.unwrap_or(&self.environment).names() {
+                if writeln!(streams.output, "{}", name.as_bytes().escape_ascii()).is_err() {
+                    let _ = writeln!(streams.error, "rush: export: 输出失败");
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        let mut next = self.environment.clone();
+        for arg in args {
+            let result = if !export {
+                next.unset(arg)
+            } else if let Some((name, value)) = split_assignment(arg.as_bytes()) {
+                next.set(name, value, true)
+            } else {
+                // export NAME 只改变属性，不从前缀恢复已被显式赋值覆盖的值。
+                next.export(arg)
+            };
+            if let Err(message) = result {
+                let _ = writeln!(streams.error, "rush: {message}");
+                return 2;
+            }
+        }
+        self.commit_environment(next);
+        0
+    }
+}

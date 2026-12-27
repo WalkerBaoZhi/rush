@@ -1,165 +1,142 @@
 # Rush
 
+[![Version: 0.8.0](https://img.shields.io/badge/version-0.8.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](docs/guide.md#从源码构建与测试)
 
-Rush 是用 Rust 编写的独立 Linux Shell。它的长期目标是让 Unix 命令和多步 AI Agent 共用一个提示符。无论是否联网、是否配置模型密钥，普通命令都应能独立执行。
+> **Rush** is a standalone Linux shell written in Rust that lets standard Unix commands and an explicit, multi-step AI Agent share one prompt. Ordinary commands always work offline with zero model calls and zero credential loading.
+>
+> - **Independent Shell**: Raw argv execution, quoting, variables, pipelines, redirects, job control (`jobs`/`fg`/`bg`), line editing, history, highlighting, and Tab completion.
+> - **Explicit Agent & Permissions**: Invoke via `@task` (interactive) or `rush -a TASK` (CLI) with three permission modes (`ask`, `auto`, `full`), independent outbound approval, unified budgets, bounded context trimming, and commit-point recovery reporting.
+> - **Built-in `@@` Config TUI**: Interactive provider onboarding (`@@onboard`), switching (`@@models`), diagnostics (`@@doctor`), permissions (`@@permissions`), settings/i18n (`@@settings`), and session-isolated capability badges.
+>
+> ```sh
+> cargo build --release --locked
+> ./target/release/rush
+> ```
+>
+> Full documentation is maintained in Simplified Chinese below and in the [User Reference Guide](docs/guide.md).
 
-**已完成 v0.5 Shell 和 v0.6 的显式入口与模型配置（A1–A3）。** 你可以直接运行外部程序，也可以让 Rush 解析管道、重定向和逻辑运算。当前构建可校验模型配置，尚未接入模型或启用自然语言自动分发。
+---
 
-[快速开始](#快速开始) · [交互编辑](#交互编辑) · [作业控制](#作业控制) · [开发路线](#开发路线) · [进度与测试记录](docs/progress.md)
+Rush 是用 Rust 编写的独立 Linux Shell，让传统 Unix 命令与受控的多步 AI Agent 共用同一个提示符。**断网、无密钥或模型故障时，普通命令始终独立运行，零模型请求、不读取凭据。**
+
+[快速开始](#快速开始) · [核心特性](#核心特性) · [安全与权限](#安全与权限) · [常用命令速查](#常用命令速查) · [用户参考手册](docs/guide.md) · [更新日志](CHANGELOG.md)
+
+## 核心特性
+
+- **独立 Linux Shell**：原样透传 argv（保留空格、空参数与非 UTF-8 字节），支持引号与转义、环境变量展开、重定向、并发管道、`&&`/`||` 短路逻辑、作业控制（`&`、`jobs`、`fg`、`bg`）、交互行编辑、高亮、历史与 `Tab` 补全。
+- **显式 Agent 双入口**：交互主提示符输入行首 `@任务`，或 CLI 执行 `rush -a '任务'`；普通命令、拼写错误、`-c`、脚本与续行绝不自动转给模型。
+- **三种隔离权限模式**：支持 `ask`（默认逐项确认）、`auto`（精确规则 + 可选独立审查器）、`full`（显式风险确认后放行）；本地执行与结果外发独立授权。
+- **内建 `@@` 管理与配置 TUI**：支持 DeepSeek 预设与自定义 OpenAI Chat Completions 兼容端点，提供多提供商管理、多后端凭据（环境变量 / 系统密钥环 / `0600` 文件 / 会话临时值）、离线状态查看、连接诊断、权限审核、最近使用与六维模型能力展示（中英文跟随 Locale）。
+- **可控预算与可信报告**：统一管理总时长/网络/审批/命令/请求/工具预算与 `128 KiB` 有界上下文裁剪；写入按提交点报告状态，异常结束或输出管道关闭（`EPIPE`）时向 `stderr` 输出脱敏的六类动作事实清单。
 
 ## 快速开始
 
-在 Linux 上准备稳定版 Rust、Cargo 和系统链接器。项目使用 Rust 2024 edition，已在 Debian WSL2 上验证。首次构建时，Cargo 需要下载本地尚未缓存的依赖。
+### 环境与构建
 
-在仓库根目录执行以下命令，启动独立的 Rush 会话。
+需要 Linux、稳定版 Rust（2024 edition）、C 编译器与归档工具（Debian/Ubuntu 可安装 `build-essential`）：
 
 ```sh
-cargo build --locked
-./target/debug/rush
+cargo build --release --locked
+./target/release/rush
 ```
 
-看到 `rush>` 后，试着统计两行文本，再查看管道的退出状态。
+### 1. 日常 Shell 命令（无需配置模型）
 
 ```text
 rush> printf '%s\n' 'hello world' '你好' | wc -l
 2
 rush> echo $?
 0
-rush> exit
 ```
 
-使用 `exit` 或在空行按 Ctrl+D 返回原来的 Shell。登录和 SSH 兼容性尚未验证，建议先作为普通程序运行，保留现有登录 Shell。
+也可直接传参（`rush -- printf '<%s>\n' 'a b' '' '$HOME'`）、执行单行（`rush -c 'pwd | wc -l'`）或逐行消费标准输入。
 
-## 选择命令入口
+### 2. 配置模型提供商（可选）
 
-以下示例在原来的 Shell 中执行。关键区别是**由谁解析命令**。
+在交互提示符输入 `@@onboard`，按引导选择 **DeepSeek** 预设或自定义 OpenAI Chat Completions 兼容服务、绑定凭据引用（推荐环境变量引用）、验证一次模型列表并保存为 v2 配置（详情见[多提供商配置](docs/guide.md#多提供商配置)）：
 
-### 直接传参
+```text
+rush> @@onboard
+rush> @@doctor --full
+```
+
+### 3. 显式调用 Agent
 
 ```sh
-./target/debug/rush -- printf '<%s>\n' 'a b' '' '*' '$HOME'
+# 命令行入口（默认使用用户配置模式，未指定时为 ask）
+./target/release/rush -a '阅读 ./greeting.txt，把 helo 替换为 hello 并用 /usr/bin/wc -c 统计字节数'
+
+# 单次覆盖权限模式
+./target/release/rush --permissions ask -a '运行 /usr/bin/uname -s'
 ```
 
-外层 Shell 先处理引号。Rush 把收到的参数原样交给外部程序，保留空参数、空格和非 UTF-8 字节。上例会逐行输出 `<a b>`、`<>`、`<*>` 和 `<$HOME>`。程序名以短横线开头时，用 `--` 结束选项解析。
+在交互主提示符输入行首 `@` 即可进入 Agent（默认 `AUTO MODE`，输入期间按 `Shift+Tab` 循环切换 `AUTO / ASK / FULL`，删除 `@` 返回 `SHELL MODE`）：
 
-### 让 Rush 解析一行命令
-
-```sh
-./target/debug/rush -c 'pwd | wc -l && echo "状态 $?"'
+```text
+rush> @阅读 ./test.in
+AUTO MODE - deepseek-flash / deepseek
 ```
 
-外层单引号将整行交给 Rush。若写成 `./target/debug/rush pwd | wc -l`，则由外层 Shell 建立管道。`cd`、`pwd`、`exit` 等内置命令可以在 `-c`、交互会话和标准输入中使用。
+## 安全与权限
 
-### 从标准输入逐行执行
-
-```sh
-printf '%s\n' 'cd src' 'pwd' 'cd ..' 'pwd' | ./target/debug/rush
-```
-
-两次 `pwd` 会依次输出源码目录和仓库根目录的绝对路径。重定向标准输入时不显示提示符。语法错误会阻止整行执行，非交互模式停止读取，交互模式返回提示符。
-
-### 显式请求 Agent
-
-```sh
-./target/debug/rush -a '检查当前项目'
-```
-
-任务必须是一个非空白 UTF-8 参数。空格和 Shell 操作符按收到的文本保留，标准输入不会追加到任务中。缺参、多参或无效任务返回 2。
-
-只有合法的 `-a TASK` 会读取模型配置。当前构建只做本地校验，不联网、不执行任务。配置有误时提示修复方法，通过时提示“配置校验通过，此构建尚未接入模型”。两种情况均写入标准错误，标准输出为空，返回 1。假模型仅用于单元测试。运行名为 `-a` 的外部程序请用 `rush -- -a`。
-
-### 模型配置
-
-使用 `$XDG_CONFIG_HOME/rush/config.toml`。若变量未设置或不是绝对路径，则用 `$HOME/.config/rush/config.toml`。不会搜索当前项目或读取编辑器的 `config`。以下示例只用于本地配置校验，无需启动服务。
-
-```toml
-provider = "openai-chat"
-model = "fixture"
-base_url = "http://127.0.0.1:18080/v1"
-# api_key_env = "RUSH_TEST_KEY"
-```
-
-- 目前只接受上述四个字段和 `openai-chat`。模型名必须非空白且不含控制字符。
-- 只有显式回环 IP（如 `127.0.0.1` 或 `[::1]`）允许 HTTP 和省略密钥。其他地址要求 HTTPS 和 `api_key_env`。地址不能包含凭据、查询或片段。
-- `api_key_env` 填环境变量名。指定后必须能读到非空且只含可见 ASCII 字符的值。请勿把密钥写入 TOML 或任务文本。
-- 使用不超过 64 KiB 的 UTF-8 普通文件。配置文件及其所在的 `rush` 目录须归当前用户所有，且不允许组或其他用户写入。路径逐层检查，拒绝符号链接及 `..`。
-
-## 交互编辑
-
-在有控制终端的交互会话中，标准错误也连接终端且 `TERM` 已设置、非空并且不是 `dumb` 时，Rush 启用单行编辑器。其他环境保留基础输入模式。直接执行、`-c` 和重定向标准输入均不会读写编辑器配置和历史。
-
-| 按键 | 操作 |
-| --- | --- |
-| ↑ / ↓ | 浏览历史，回到最新位置时恢复草稿 |
-| ← / →、Home / End | 移动光标，Ctrl+A / Ctrl+E 跳到行首或行尾 |
-| Backspace / Delete | 删除光标前或光标处的字符 |
-| Ctrl+U / Ctrl+K | 删除光标前或光标后的内容 |
-| Tab | 在行尾补全内置命令、PATH 中的程序或路径。唯一匹配自动补齐，多项匹配最多列出 30 个 |
-
-例如在仓库根目录输入 `cd sr` 后按 Tab，可补成 `cd src/`。补全适用于简单的未引用前缀，自动转义补入的空格。命令名、引号内容和操作符使用不同颜色，设置 `NO_COLOR` 可以关闭颜色。
-
-### 可选配置
-
-默认无需配置。可在 `$XDG_CONFIG_HOME/rush/config`（默认 `~/.config/rush/config`）按行填写以下默认值。配置在新会话启动时读取，格式错误会给出提示并使用默认值。
-
-```ini
-history=memory
-completion=true
-highlight=true
-```
-
-- `history=memory` 仅在当前会话保留历史，`off` 关闭历史，`file` 启用跨会话保存。
-- 文件模式在 `$XDG_STATE_HOME/rush/history`（默认 `~/.local/state/rush/history`）保存最近 500 条记录，新文件权限为 `0600`。文件损坏或权限过宽时回退到内存。
-- **含敏感内容的命令请在行首加空格**，或关闭历史。Rush 会跳过以空白开头的行并过滤部分常见敏感字段，但无法识别所有密钥或口令。历史文件为明文。
-
-## 作业控制
-
-在连接控制终端的 Rush 会话中输入 `sleep 60`，按 Ctrl+Z 挂起它。接下来可以逐条尝试以下操作。
-
-| 操作 | 效果 |
-| --- | --- |
-| `jobs` | 查看作业编号、程序名和状态 |
-| `bg %1` | 让 1 号作业在后台继续运行 |
-| `fg %1` | 将 1 号作业切回前台 |
-| Ctrl+C | 中断前台作业，或清空正在输入的命令 |
-| `sleep 30 &` | 直接在后台启动新作业 |
-
-请按 `jobs` 输出替换编号。省略编号时，`fg` 和 `bg` 选择编号最大的活动作业。当前仅支持在单条命令或管道末尾加 `&`。**退出 Rush 会终止仍由该会话管理的作业**，包括 `-c` 启动的后台作业。
-
-## 支持范围
-
-- **参数与变量** 支持单引号、双引号、反斜杠转义和相邻片段拼接。可读取 `$NAME`、`${NAME}`、`$PWD`、`$?` 和 `$$`。单引号内保留字面值。
-- **管道与逻辑运算** 管道各段并发启动，状态取最后一段。`|` 优先于 `&&` 和 `||`。短路跳过的分支不会打开重定向文件。
-- **重定向** 支持 `<`、`>`、`>>`、`2>`、`2>>`、`2>&1` 和 `1>&2`。先接管道，再从左到右处理重定向。
-- **退出状态** 用法或语法错误返回 `2`，无法执行返回 `126`，找不到程序返回 `127`。无参数的 `exit` 返回上一条状态。
-
-尚不支持变量赋值、命令替换、通配符、分号分隔的命令和跨行语法。完整脚本兼容性未验证。更多细节见[输入契约](docs/project-plan-2026-12-18.md#3-输入契约)。
-
-## 构建与验证
-
-依赖缓存后可离线构建。集成测试需要 Linux procfs、伪终端（PTY）、Python 3、`/bin/sh` 和 GNU coreutils，具体路径见[环境检查](AGENTS.md#4-按环境选择命令)。
-
-```sh
-cargo build --locked --offline
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked --offline
-```
-
-[集成测试](tests/shell.rs)运行真实的 Rush 二进制，在临时目录中核对参数、输出流、退出状态和工作目录。[控制终端测试](tests/job_control.py)验证前台进程组、信号、终端回显恢复和子进程回收。
-
-## 开发路线
-
-| 版本 | 状态 | 范围 |
+| 模式 | 确认时机 | 执行与外发边界 |
 | --- | --- | --- |
-| v0.1–v0.4 | 已通过首轮验收 | 命令执行、解析、变量展开、重定向、管道和作业控制 |
-| v0.5 | 已通过首轮验收 | 历史记录、补全、高亮和配置文件 |
-| v0.6–v0.8 | 开发中 | 已验证 `-a` 入口、假模型文本流和模型配置。下一步验证兼容端点，随后接入工具和审批 |
-| v0.9–v1.0 | 计划中 | 本地意图识别、共享会话、上下文管理和登录兼容性验证 |
+| `ask`（默认） | 写入、执行命令与结果外发均逐项输入随机挑战码确认 | 启动目录内点名文件与固定安全命令 |
+| `auto` | 按用户 TOML 规则匹配放行，未命中仍询问，拒绝优先 | 与 `ask` 相同；本地操作与外发独立授权 |
+| `full` | 经风险确认后任务内不再逐项询问 | 当前账户可达的跨目录文件、任意绝对路径程序、联网与外发 |
 
-[文档索引](docs/README.md) · [项目计划](docs/project-plan-2026-12-18.md) · [进度与待办](docs/progress.md) · [开发指南](AGENTS.md)
+- **普通命令零外发**：无 `@` 前缀、`-c`、脚本、续行、未知 `@@` 命令以及所有离线查看入口均零模型请求、零凭据打开。
+- **执行与隐私边界**：模型文本不会直接交给 Shell 执行；敏感路径与凭据不会写入历史或日志；任务异常结束或取消时，`stderr` 分类列出动作事实，且**取消不会回滚已提交的文件修改**。
+
+完整限额、审批挑战与提交点说明见[权限与安全边界](docs/guide.md#权限与安全边界)。
+
+## 常用命令速查
+
+### `@@` 管理命令（仅交互主提示符，不入历史）
+
+| 命令 | 作用 |
+| --- | --- |
+| `@@` / `@@help` | 打开管理菜单（增强终端）或显示本地帮助 |
+| `@@status` | 离线查看脱敏配置摘要与当前目标六维能力状态 |
+| `@@onboard` | 初始化或编辑提供商，验证模型列表并保存 |
+| `@@models` / `@@model` | 联网刷新并切换模型；支持 `--current`、`--recent`、`--capabilities`、`--session`、`--reset`、`--refresh` |
+| `@@providers` / `@@provider` | 本地浏览、`show` 详情、`use` 切换默认、`remove` 删除实例 |
+| `@@connect` / `@@disconnect` | 添加或轮换认证（别名 `@@login`），以及离线解除认证（别名 `@@logout`） |
+| `@@doctor` / `@@doctor --full` | 联网检查列表；加 `--full` 经 `yes` 确认后验证合成流式推理 |
+| `@@permissions` | 离线审核规则、切换默认模式、撤销信任与清理 `full` 确认标记 |
+| `@@settings` / `@@config` | 离线设置语言、主题、状态栏开关与默认凭据存储偏好 |
+
+### 常用快捷键
+
+| 按键 | 作用 |
+| --- | --- |
+| `Shift+Tab` | 在行首 `@` 任务中切换本次权限（`AUTO / ASK / FULL`） |
+| `Tab` | 行尾补全命令/路径，或在 `@@` 模式本地补全命令、实例与已发现模型 |
+| `↑` / `↓` | 浏览历史（`@` 与 `@@` 输入不入历史） |
+| `Esc` / `Ctrl+D` | 取消菜单、向导或前台等待（`Esc` 返回 `0`） |
+| `Ctrl+C` / `Ctrl+Z` | 中断前台作业或输入（返回 `130`）/ 挂起前台作业 |
+
+完整参数与选项参考见[用户参考手册](docs/guide.md#交互管理命令)。
+
+## 适用范围与当前限制
+
+- **平台与登录 Shell**：目前已在 Linux（含 Debian WSL2）完成验证；**建议作为普通交互 Shell 使用，暂不建议设为系统默认登录 Shell**（物理登录与 SSH 非交互环境尚未完成独立验收）。
+- **Shell 兼容边界**：暂不支持变量赋值、命令替换、通配符、分号分隔命令与完整 POSIX 脚本。
+- **Agent 入口与协议**：当前仅支持显式入口（行首 `@` 与 `rush -a`），无前缀自然语言自动路由尚未开放；模型协议目前支持 OpenAI Chat Completions 兼容端点（真机重点实测 DeepSeek 官方端点，其余兼容服务通过离线回环验证）。
+- **凭据与会话**：尚未提供磁盘模型列表缓存及跨会话对话持久化；Linux 内核桌面密钥环需目标环境支持。
+
+更多设计细节与长期演进见 [PLAN.MD](PLAN.MD)。
+
+## 文档导航
+
+- [用户参考手册](docs/guide.md) — 完整配置格式、凭据后端、权限规则与管理命令参考
+- [更新日志](CHANGELOG.md) — 各版本正式发版说明
+- [配置样例](examples/config.toml) — 带 50 组安全命令规则的 `auto` 权限示例
+- [文档索引](docs/README.md) — 验证报告与技术文档目录
+- [参与开发](CONTRIBUTING.md) · [开发指南](AGENTS.md) · [项目计划](PLAN.MD)
 
 ## 许可证
 
-Rush 采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识符 `GPL-3.0-only`），仅适用第 3 版。第三方依赖按各自的许可证授权。
+Rush 采用 [GNU 通用公共许可证第 3 版](LICENSE)（SPDX 标识符 `GPL-3.0-only`），第三方依赖按各自许可证授权。

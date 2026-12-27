@@ -1,6 +1,6 @@
 [package]
 name = "rush"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -9,3 +9,10 @@ http = "1"
 nix = { version = "0.32.0", default-features = false, features = ["signal", "term", "process", "poll", "fs", "user"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = { version = "0.2.3", default-features = false }
+reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt", "time", "signal", "macros"] }
+signal-hook-registry = "1"
+serde = { version = "1", features = ["derive"] }

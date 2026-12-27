@@ -10,6 +10,7 @@ mod terminal;
 mod word;
 
 use nix::poll::{PollFd, PollFlags, poll};
+use parser::Continuation;
 use shell::{Outcome, Session};
 use std::env;
 use std::ffi::OsString;
@@ -24,10 +25,15 @@ const HELP: &str = "用法:
   rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
   rush -c COMMAND       执行一行 Shell 命令
   rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
+  rush --permissions ask|auto|full -a TASK  单次选择待我审批、自动审批或完全权限
   rush -h, --help       显示帮助
 
-例如 rush -a '检查当前项目'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
-（默认 ~/.config/rush/config.toml）。当前只校验配置，不联网，合法任务返回 1。
+例如 rush -a '解释管道'。仅合法任务读取 $XDG_CONFIG_HOME/rush/config.toml
+（默认 ~/.config/rush/config.toml）。任务会发送给配置端点，勿填写密钥。
+例如 rush -a '阅读 ./test.in'。在可信工作目录中点名文件，可读取、搜索、替换和用 /usr/bin/wc -c 统计。
+默认 ask 逐次确认，auto 依用户配置，full 允许跨目录、任意程序和联网，谨慎启用。工具失败或拒绝返回 1。
+模型失败返回 1，超时返回 124，Ctrl+C 取消返回 130。等待管道、流式套接字或终端输出也计入总时限。
+输出管道关闭时停止任务并返回 1。异常结束时向 stderr 列出已有工具动作，取消不会回滚已提交的修改。
 运行名为 -a 的程序请用 rush -- -a。
 命令文本支持单引号、双引号和反斜杠转义，例如 cd 'my project'。
 支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。
@@ -36,9 +42,23 @@ const HELP: &str = "用法:
 单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
 fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
-暂不支持变量赋值、命令替换、通配符和多行命令。
+交互模式下未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\n暂不支持变量赋值、命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
+@@connect [实例]（@@login）添加连接或轮换认证，@@disconnect [实例]（@@logout）本地解除认证。
+@@providers（别名 @@provider）本地浏览，show 实例 查看详情，use 实例 [模型ID] 切换默认，remove 实例 确认删除。
+交互主提示符 @@onboard 初始化或编辑提供商，确认后联网验证并保存。
+增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
+增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。
+@@settings / @@config [show | set 键 值 | reset]  本地设置语言、主题、状态栏与凭据存储偏好。
+基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置。
+@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认。
+@@doctor 检查连接和模型列表（不推理），@@doctor --full 经 yes 确认后验证推理（可能收费）。
+@@models（别名 @@model）联网选模型。
+@@models --recent 本地查看最近使用，选择其他目标将联网验证并保存。
+@@models --capabilities 离线查看六项能力，列表可见不代表工具可用。
+@@models ID 持久切换，--session ID 临时切换，--reset 恢复默认，--current 查看当前模型，--refresh 刷新列表。
+交互行首 @任务 进入 AUTO MODE，Shift+Tab 切换 ASK / FULL / AUTO，删除 @ 返回 SHELL MODE。
 交互编辑: ↑↓ 历史、←→ 移动、Tab 补全。默认仅在内存保留历史。
 配置: $XDG_CONFIG_HOME/rush/config（默认 ~/.config/rush/config）。
 用法或语法错误返回 2，无法执行返回 126，找不到程序返回 127。";
@@ -48,13 +68,16 @@ fn main() -> ExitCode {
     match run(&args, agent::start) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("rush: 标准输入输出错误: {error}");
+            let _ = writeln!(io::stderr(), "rush: 标准输入输出错误: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> io::Result<u8> {
+fn run(
+    args: &[OsString],
+    start_agent: impl FnOnce(&str, Option<agent::Mode>) -> io::Result<u8>,
+) -> io::Result<u8> {
     Ok(match args {
         [] => return read_commands(),
         [flag] if flag == "-h" || flag == "--help" => {
@@ -63,16 +86,25 @@ fn run(args: &[OsString], start_agent: impl FnOnce(&str) -> io::Result<u8>) -> i
         }
         [flag, line] if flag == "-c" => {
             let mut session = Session::default();
-            let _ = session.execute(line.as_bytes());
+            let _ = session.execute(line.as_bytes(), false);
             session.status
         }
         [flag, program, rest @ ..] if flag == "--" => executor::external(program, rest),
+        [opt, mode, flag, task] if opt == "--permissions" && flag == "-a" => {
+            if let Some(mode) = mode.to_str().and_then(agent::Mode::parse)
+                && let Some(text) = task.to_str().filter(|s| !s.trim().is_empty())
+            {
+                return start_agent(text, Some(mode));
+            }
+            eprintln!("rush: 用法 rush --permissions ask|auto|full -a TASK");
+            2
+        }
         [flag, rest @ ..] if flag == "-a" => {
             if let [task] = rest
                 && let Some(text) = task.to_str()
                 && !text.trim().is_empty()
             {
-                return start_agent(text);
+                return start_agent(text, None);
             }
             writeln!(
                 io::stderr(),
@@ -98,61 +130,338 @@ fn read_commands() -> io::Result<u8> {
     if interactive {
         session.jobs.tty = terminal::init()?;
     }
-    if interactive
+    let mut editor = (interactive
         && session.jobs.tty
         && io::stderr().is_terminal()
-        && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty())
-    {
-        let mut editor = editor::Editor::new();
-        loop {
-            match editor.read(&mut reader, &mut session)? {
-                editor::Input::Cancel => session.status = 130,
-                editor::Input::Eof => break,
-                editor::Input::Line(line) => {
-                    let outcome = session.execute(&line);
-                    if matches!(outcome, Outcome::Exit) {
-                        break;
-                    }
-                    if matches!(outcome, Outcome::Continue)
-                        && let Ok(text) = std::str::from_utf8(&line)
-                    {
-                        editor.history.record(text);
-                    }
-                }
-            }
-        }
-        return Ok(session.status);
-    }
-    let mut line = Vec::new();
+        && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty()))
+    .then(editor::Editor::new);
+    let mut pending = Vec::new();
+    let mut continuation = Continuation::Complete;
     'repl: loop {
-        if interactive {
-            write!(io::stderr(), "rush> ")?;
-            io::stderr().flush()?;
-            loop {
-                session.jobs.refresh();
-                if terminal::interrupted() {
-                    session.status = 130;
-                    eprintln!();
-                    continue 'repl;
+        let prompt = if continuation == Continuation::Complete {
+            "rush> "
+        } else {
+            "> "
+        };
+        session.preview = None;
+        let input = if let Some(editor) = &editor {
+            editor.read(&mut reader, &mut session, prompt)?
+        } else {
+            let mut hung_up = false;
+            if interactive {
+                if continuation == Continuation::Complete {
+                    session.preview = Some(
+                        session
+                            .selection
+                            .clone()
+                            .unwrap_or_else(agent::selection::View::current),
+                    );
                 }
-                let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-                match poll(&mut fds, 100u16) {
-                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                    Ok(_) => break,
-                    Err(e) => return Err(e.into()),
+                write!(io::stderr(), "{prompt}")?;
+                io::stderr().flush()?;
+                loop {
+                    session.jobs.refresh();
+                    if terminal::interrupted() {
+                        session.status = 130;
+                        pending.clear();
+                        continuation = Continuation::Complete;
+                        eprintln!();
+                        continue 'repl;
+                    }
+                    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+                    match poll(&mut fds, 100u16) {
+                        Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                        Ok(_) => {
+                            hung_up = fds[0].revents().is_some_and(|flags| {
+                                flags.intersects(PollFlags::POLLHUP | PollFlags::POLLERR)
+                            });
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                if interactive && !hung_up {
+                    editor::Input::CtrlD
+                } else {
+                    editor::Input::Eof
+                }
+            } else {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                if interactive && continuation == Continuation::Complete {
+                    editor::primary_input(line)
+                } else {
+                    editor::Input::Line(line)
+                }
+            }
+        };
+        match input {
+            editor::Input::Config(line) => {
+                session.prune(None);
+                if matches!(
+                    line.as_slice(),
+                    b"@@model --recent"
+                        | b"@@models --recent"
+                        | b"@@models --capabilities"
+                        | b"@@model --capabilities"
+                ) && session.selection.as_ref().is_some_and(|v| !v.fresh())
+                {
+                    session.selection = None;
+                    session.preview = None;
+                }
+                if !line.starts_with(b"@@settings")
+                    && !line.starts_with(b"@@config")
+                    && !line.starts_with(b"@@help")
+                    && line != b"@@"
+                    && !line.starts_with(b"@@permissions")
+                    && !line.starts_with(b"@@doctor")
+                    && !line.starts_with(b"@@status")
+                    && !line.starts_with(b"@@onboard")
+                    && !line.starts_with(b"@@provider")
+                    && !matches!(line.as_slice(), b"@@models --reset" | b"@@model --reset")
+                    && let Err(e) = session.refresh_selection()
+                {
+                    eprintln!("rush: {e}");
+                    session.status = 1;
+                    continue;
+                }
+                session.status = management(&line, &mut session, editor.is_some())?;
+                continue;
+            }
+            editor::Input::Agent(task, mode) => {
+                session.prune(None);
+                session.agent(&task, mode);
+                continue;
+            }
+            editor::Input::Dismiss => {
+                session.status = 0;
+                continue;
+            }
+            editor::Input::Cancel => {
+                pending.clear();
+                continuation = Continuation::Complete;
+                session.status = 130;
+                continue;
+            }
+            editor::Input::CtrlD if continuation == Continuation::Join => {
+                if editor.is_none() {
+                    eprintln!();
+                }
+                continue;
+            }
+            editor::Input::CtrlD if continuation == Continuation::More => {
+                if let Err(message) = parser::parse(&pending, true) {
+                    eprintln!("rush: {message}");
+                    session.status = 2;
+                }
+                pending.clear();
+                continuation = Continuation::Complete;
+                continue;
+            }
+            editor::Input::CtrlD | editor::Input::Eof => break,
+            editor::Input::Line(line) => pending.extend(line),
         }
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
+        if interactive {
+            continuation = parser::continue_line(&mut pending);
+            if continuation != Continuation::Complete {
+                continue;
+            }
         }
-        let line = line.strip_suffix(b"\n").unwrap_or(&line);
-        match session.execute(line) {
+        match session.execute(&pending, interactive) {
             Outcome::Exit => break,
             Outcome::SyntaxError if !interactive => break,
-            Outcome::SyntaxError | Outcome::Continue => {}
+            Outcome::SyntaxError | Outcome::Continue => {
+                if let Some(editor) = &mut editor
+                    && let Ok(text) = std::str::from_utf8(&pending)
+                {
+                    editor.history.record(text);
+                }
+            }
         }
+        pending.clear();
     }
     Ok(session.status)
+}
+
+const HELP_EN: &str = "@@ / @@help  Local help. Tab completes commands in CONFIG MODE.
+@@settings / @@config [show | set KEY VALUE | reset]  Local settings: language, theme, show_model, show_provider, credentials.store
+@@status  Local configuration summary
+@@permissions [show | mode ask|auto|full | revoke [all|instance] | reset-full]  Manage permissions offline
+@@onboard  Configure providers
+@@connect (@@login)  Connect or rotate credentials
+@@disconnect (@@logout)  Disconnect locally
+@@providers (@@provider) [show | use | remove]  Manage providers
+@@doctor [--full]  Check connection online. Full inference may incur charges after confirmation.
+@@models --recent  Browse recent models offline. Selecting another model verifies it online and saves it.
+@@models --capabilities  Local capability evidence. Listing a model does not guarantee tool support.
+@@models (@@model) [--current | --refresh | ID | --session ID | --reset]  List models online or change selection";
+
+fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::Result<u8> {
+    match line {
+        cmd if cmd.starts_with(b"@@settings") || cmd.starts_with(b"@@config") => {
+            return Ok(session.settings(cmd, enhanced));
+        }
+        b"@@" | b"@@help" if agent::settings::Ui::load().en => writeln!(io::stdout(), "{HELP_EN}")?,
+        b"@@" | b"@@help" => writeln!(
+            io::stdout(),
+            "@@ / @@help  本地帮助\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --recent  本地查看最近使用，选择其他目标将联网验证并保存\n@@models --capabilities  本地查看模型能力，列表可见不代表工具可用\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+        )?,
+        cmd if cmd.starts_with(b"@@permissions") => return Ok(session.permissions(cmd, enhanced)),
+        cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),
+        cmd if matches!(
+            cmd.split(|b| *b == b' ').next(),
+            Some(b"@@connect" | b"@@login" | b"@@disconnect" | b"@@logout")
+        ) =>
+        {
+            return Ok(session.connection(cmd, enhanced));
+        }
+        b"@@onboard" => return Ok(session.onboard(enhanced)),
+        cmd if cmd.starts_with(b"@@model") => {
+            let words = std::str::from_utf8(cmd)
+                .unwrap_or_default()
+                .splitn(4, ' ')
+                .collect::<Vec<_>>();
+            let ["@@models" | "@@model", args @ ..] = words.as_slice() else {
+                eprintln!(
+                    "rush: {}",
+                    agent::settings::Ui::load().tr(
+                        "不支持此管理命令或参数，请查看 @@help",
+                        "Unsupported command or arguments. See @@help"
+                    )
+                );
+                return Ok(2);
+            };
+            let valid = |id: &str| {
+                agent::models::valid_id(id)
+                    && !id.starts_with('-')
+                    && !id.contains(['>', '<', '|', ';', '&', '$'])
+            };
+            let (id, temporary) = match args {
+                [] | ["--refresh"] => (None, false),
+                ["--recent"] => {
+                    return Ok(session.recent(enhanced).unwrap_or_else(|e| {
+                        eprintln!("rush: {e}");
+                        1
+                    }));
+                }
+                ["--capabilities"] => {
+                    session.capabilities();
+                    return Ok(0);
+                }
+                ["--current"] => {
+                    let code = agent::current_model(session.selection.as_ref())?;
+                    if code == 0 {
+                        session.capabilities()
+                    }
+                    return Ok(code);
+                }
+                ["--reset"] => {
+                    if session.selection.take().is_some() {
+                        session.remember();
+                        println!(
+                            "{}",
+                            agent::settings::Ui::load().tr(
+                                "已清除会话临时覆盖，恢复持久默认",
+                                "Session override cleared. Using persistent default."
+                            )
+                        )
+                    } else {
+                        println!(
+                            "{}",
+                            agent::settings::Ui::load()
+                                .tr("没有会话临时覆盖", "No session override")
+                        )
+                    }
+                    session.preview = None;
+                    return Ok(0);
+                }
+                [id] if valid(id) => (Some(*id), false),
+                ["--session", id] if valid(id) => (Some(*id), true),
+                _ => {
+                    eprintln!(
+                        "rush: {}",
+                        agent::settings::Ui::load().tr(
+                            "@@models 参数无效，请查看 @@help（--current 查看当前模型）",
+                            "Invalid @@models arguments. See @@help or use --current."
+                        )
+                    );
+                    return Ok(2);
+                }
+            };
+            return Ok(session
+                .manage_models(id, temporary, enhanced)
+                .unwrap_or_else(|e| {
+                    eprintln!("rush: {e}");
+                    1
+                }));
+        }
+        b"@@doctor" | b"@@doctor --full" => {
+            return Ok(session
+                .doctor(line == b"@@doctor --full")
+                .unwrap_or_else(|e| {
+                    eprintln!("rush: 诊断启动失败，{e}");
+                    1
+                }));
+        }
+        b"@@status" => {
+            let active = session.selection.as_ref().filter(|view| view.fresh());
+            let ui = agent::settings::Ui::load();
+            let mut status = Vec::new();
+            match agent::summary(active) {
+                Some(cfg) if ui.en => writeln!(
+                    status,
+                    "Configured (credentials unverified)\nProvider {} ({}), {} providers\nProtocol openai-chat\nModel {}\nEndpoint source config.toml / {}\nDefault permissions {:?}\nAuthentication {}\n@@doctor checks connectivity. @@doctor --full may incur charges.",
+                    cfg.instance.unwrap_or_default(),
+                    cfg.origin_en,
+                    cfg.count,
+                    cfg.model,
+                    cfg.endpoint,
+                    cfg.mode,
+                    cfg.auth_en
+                )?,
+                None if ui.en => writeln!(
+                    status,
+                    "Not configured. Run @@onboard or @@connect or check rush/config.toml and its permissions."
+                )?,
+                Some(cfg) => writeln!(
+                    status,
+                    "配置可用（未验证密钥）{}（{}），共 {} 个提供商\n协议 openai-chat\n模型 {}\n端点来源 config.toml / {}\n默认权限 {:?}\n认证 {}\n@@doctor 检查连接和列表，@@doctor --full 验证推理（可能收费）",
+                    cfg.instance
+                        .map(|name| format!("\n提供商 {name}"))
+                        .unwrap_or_default(),
+                    cfg.origin,
+                    cfg.count,
+                    cfg.model,
+                    cfg.endpoint,
+                    cfg.mode,
+                    cfg.auth
+                )?,
+                None => writeln!(
+                    status,
+                    "Not configured：使用 @@onboard 初始化或 @@connect 添加连接，或检查用户 rush/config.toml 是否存在、格式正确、无符号链接且目录与文件不可由组或其他用户写入"
+                )?,
+            }
+            let width = editor::dimensions().0;
+            for row in String::from_utf8_lossy(&status).lines() {
+                writeln!(io::stdout(), "{}", editor::menu::clip(row, width))?;
+            }
+            session.capabilities();
+        }
+        _ => {
+            writeln!(
+                io::stderr(),
+                "rush: {}",
+                agent::settings::Ui::load().tr(
+                    "不支持此管理命令或参数，请查看 @@help",
+                    "Unsupported command or arguments. See @@help"
+                )
+            )?;
+            return Ok(2);
+        }
+    }
+    Ok(0)
 }

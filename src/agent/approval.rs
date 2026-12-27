@@ -1,0 +1,454 @@
+//! B2 前台审批。动作由本地构造，模型不能指定策略或审批号。
+use super::{
+    Control, End, Mode,
+    permissions::{Fallback, Permissions},
+};
+use nix::fcntl::OFlag;
+use nix::sys::termios::{LocalFlags, tcgetattr};
+use nix::unistd::{getpgrp, tcgetpgrp};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub(super) enum Action<'a> {
+    #[cfg(test)]
+    LocalSummary,
+    LocalRead,
+    Command {
+        root: &'a str,
+        program: &'a str,
+        args: &'a [&'a str],
+        input: Option<&'a str>,
+    },
+    Replace {
+        root: &'a str,
+        path: &'a str,
+        before: &'a str,
+        after: &'a str,
+    },
+    #[cfg(test)]
+    Echo(&'a str),
+    // 只接收本地已筛选的数据。敏感或未知动作一律构造为 Blocked。
+    Send {
+        endpoint: &'a str,
+        source: &'a str,
+        delta: &'a str,
+        resend: &'a str,
+    },
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Policy {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Action<'_> {
+    fn policy(self) -> Policy {
+        match self {
+            #[cfg(test)]
+            Self::LocalSummary => Policy::Allow,
+            #[cfg(test)]
+            Self::Echo(_) => Policy::Ask,
+            Self::LocalRead => Policy::Allow,
+            Self::Command { .. } | Self::Replace { .. } | Self::Send { .. } => Policy::Ask,
+            Self::Blocked => Policy::Deny,
+        }
+    }
+
+    fn preview(self) -> String {
+        let quote = |s: &str| format!("\"{}\"", s.escape_debug());
+        match self {
+            Self::Command {
+                root,
+                program,
+                args,
+                input,
+            } => format!(
+                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 标准输入只读，结果外发需另行授权",
+                quote(program),
+                args.iter()
+                    .map(|arg| quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                quote(root),
+                input.map(quote).unwrap_or_else(|| "空".into())
+            ),
+            Self::Replace {
+                root,
+                path,
+                before,
+                after,
+            } => format!(
+                "替换 目录={} 文件={}\n- {}\n+ {}\n提交后回读并逐字节核对",
+                quote(root),
+                quote(path),
+                quote(before),
+                quote(after)
+            ),
+            #[cfg(test)]
+            Self::Echo(text) => format!("echo {}", quote(text)),
+            Self::Send {
+                endpoint,
+                source,
+                delta,
+                resend,
+            } => format!(
+                "外发 目标={} 来源={} 新增={} 重发={}",
+                quote(endpoint),
+                quote(source),
+                quote(delta),
+                quote(resend)
+            ),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Gate {
+    // 只保留本地编号（位置从 1 开始）、策略和授权结果，不留参数或正文。
+    log: Vec<(Policy, bool)>,
+    permissions: Permissions,
+    tool: String,
+}
+
+impl Gate {
+    pub(super) fn configured(permissions: Permissions) -> Self {
+        Self {
+            permissions,
+            ..Self::default()
+        }
+    }
+    pub(super) fn full(&self) -> bool {
+        self.permissions.mode == Mode::Full
+    }
+    pub(super) fn select(&mut self, tool: &str) {
+        self.tool = tool.to_owned()
+    }
+    pub(super) fn denied(&self, tool: &str) -> bool {
+        self.permissions.auto.deny.iter().any(|x| x == tool)
+    }
+    fn decide(&self, action: Action<'_>, ctl: &Control<'_>) -> Policy {
+        let initial = action.policy();
+        if initial == Policy::Deny
+            || self.denied(&self.tool)
+            || (matches!(action, Action::Send { .. }) && self.denied("send_results"))
+        {
+            return Policy::Deny;
+        }
+        if self.full() {
+            return Policy::Allow;
+        }
+        if self.permissions.mode == Mode::Ask {
+            return initial;
+        }
+        let r = &self.permissions.auto;
+        let matched = self.permissions.matches_scope();
+        if initial == Policy::Allow {
+            // ask 允许本地只读。严格回退时仍要求明确匹配读取规则。
+            return if r.fallback == Fallback::Ask || (matched && r.allow.contains(&self.tool)) {
+                Policy::Allow
+            } else {
+                Policy::Deny
+            };
+        }
+        let (name, allowed) = match action {
+            Action::Replace { .. } => ("replace_text", r.allow.contains(&self.tool)),
+            Action::Command { program, args, .. } => (
+                "run_command",
+                r.commands.iter().any(|line| {
+                    line.iter()
+                        .map(String::as_str)
+                        .eq(std::iter::once(program).chain(args.iter().copied()))
+                }),
+            ),
+            Action::Send { .. } => ("send_results", r.send_results.contains(&self.tool)),
+            _ => return initial,
+        };
+        if self.denied(name) {
+            return Policy::Deny;
+        }
+        if matched && allowed {
+            return Policy::Allow;
+        }
+        if matched
+            && let Some(reviewer) = &r.reviewer
+            && reviewer.actions.iter().any(|s| s == name)
+        {
+            let preview = action.preview();
+            if preview.len() <= 2048
+                && let Some(allow) = reviewer.review(ctl, &preview)
+            {
+                return if allow { Policy::Allow } else { Policy::Deny };
+            }
+        }
+        if r.fallback == Fallback::Deny {
+            Policy::Deny
+        } else {
+            Policy::Ask
+        }
+    }
+
+    pub(super) fn perform<'a, T>(
+        &mut self,
+        control: &Control<'_>,
+        action: Action<'a>,
+        ask: impl FnOnce(usize, &str) -> bool,
+        execute: impl FnOnce(Action<'a>) -> Result<T, End>,
+    ) -> Result<T, End> {
+        if let Some(end) = control.stopped() {
+            return Err(end);
+        }
+        let policy = self.decide(action, control);
+        let number = self.log.len() + 1;
+        self.log.push((policy, false));
+        if let Some(end) = control.stopped() {
+            return Err(end);
+        }
+        let allowed = match policy {
+            Policy::Allow => true,
+            Policy::Deny => false,
+            Policy::Ask => ask(number, &action.preview()),
+        };
+        if let Some(end) = control.stopped() {
+            return Err(end);
+        }
+        if self.permissions.mode != Mode::Ask
+            && let Ok(mut out) = super::output::stderr()
+        {
+            let kind = if matches!(action, Action::Send { .. }) {
+                "send_results"
+            } else {
+                &self.tool
+            };
+            let _ = writeln!(out, "rush: #{number} {kind} {policy:?} approved={allowed}");
+        }
+        if !allowed {
+            return Err(End::ToolRejected);
+        }
+        self.log[number - 1].1 = true;
+        // 不返回可缓存的许可，直接消费本次预览对应的不可变动作。
+        execute(action)
+    }
+}
+
+fn foreground(tty: &File) -> bool {
+    tcgetpgrp(tty) == Ok(getpgrp())
+        && tcgetattr(tty).is_ok_and(|t| t.local_flags.contains(LocalFlags::ICANON))
+}
+
+// 只读取控制终端。随机挑战防止预输入、跨任务重播和模型猜测下一动作号。
+#[derive(PartialEq)]
+pub(super) enum Answer {
+    Yes,
+    Ask,
+    Cancel,
+}
+pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
+    challenge(control, number, preview, false).map(|s| s == Answer::Yes)
+}
+
+pub(super) fn challenge(
+    control: &Control<'_>,
+    number: usize,
+    preview: &str,
+    switch: bool,
+) -> Option<Answer> {
+    let start = (control.now)();
+    let limit = if switch { 16 * 1024 } else { 2048 };
+    if preview.len() > limit || control.deadline.is_none() {
+        return None;
+    }
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags((OFlag::O_NOCTTY | OFlag::O_NONBLOCK).bits())
+        .open("/dev/tty")
+        .ok()?;
+    let mut random = [0; 4];
+    File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut random)
+        .ok()?;
+    let answer = format!("yes {number} {:08x}\n", u32::from_ne_bytes(random));
+    if !foreground(&tty) || control.approval_expired(start) {
+        return None;
+    }
+    let manual = answer.replacen("yes", "ask", 1);
+    if switch {
+        write!(tty,"\n{preview}\n取消请输入 cancel（默认取消）\n仅人工审批请输入 {manual}信任并记住请输入 {answer}").ok()?;
+    } else {
+        write!(
+            tty,
+            "\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}"
+        )
+        .ok()?;
+    }
+    let mut line = [0; 128];
+    loop {
+        if control.approval_expired(start) || !foreground(&tty) {
+            return None;
+        }
+        match tty.read(&mut line) {
+            Ok(n) => {
+                if !foreground(&tty) || control.approval_expired(start) {
+                    return None;
+                }
+                return Some(if line.get(..n) == Some(answer.as_bytes()) {
+                    Answer::Yes
+                } else if switch && line.get(..n) == Some(manual.as_bytes()) {
+                    Answer::Ask
+                } else {
+                    Answer::Cancel
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[test]
+fn policy_and_one_shot_preview() {
+    let control = Control {
+        budget: Default::default(),
+        now: &std::time::Instant::now,
+        cancelled: &|| false,
+        deadline: None,
+    };
+    let mut gate = Gate::default();
+    let action = Action::Send {
+        endpoint: "fixture",
+        source: "test",
+        delta: "\n\x1b[2J\u{202e}yes 1",
+        resend: "old",
+    };
+    assert_eq!(
+        gate.perform(&control, Action::Blocked, |_, _| panic!(), |_| panic!()),
+        Err::<(), _>(End::ToolRejected)
+    );
+    gate.perform(&control, Action::LocalSummary, |_, _| panic!(), |_| Ok(()))
+        .unwrap();
+    gate.perform(
+        &control,
+        action,
+        |id, preview| {
+            assert_eq!(id, 3);
+            assert_eq!(
+                preview,
+                r#"外发 目标="fixture" 来源="test" 新增="\n\u{1b}[2J\u{202e}yes 1" 重发="old""#
+            );
+            true
+        },
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        gate.perform(&control, action, |id, _| id == 3, |_| panic!()),
+        Err::<(), _>(End::ToolRejected)
+    );
+    assert_eq!(
+        gate.log,
+        [
+            (Policy::Deny, false),
+            (Policy::Allow, true),
+            (Policy::Ask, true),
+            (Policy::Ask, false)
+        ]
+    );
+}
+
+#[test]
+fn controlling_terminal() {
+    use std::{process::Command, time::Instant};
+    if let Ok(case) = std::env::var("RUSH_B2_CHILD") {
+        let start = Instant::now();
+        let control = Control {
+            budget: super::Budget {
+                approval: Duration::from_millis(if case == "short" { 200 } else { 3000 }),
+                ..Default::default()
+            },
+            now: &Instant::now,
+            cancelled: &|| case == "cancel" && start.elapsed() >= Duration::from_millis(300),
+            deadline: Some(
+                start + Duration::from_millis(if case == "timeout" { 300 } else { 2000 }),
+            ),
+        };
+        let mut gate = Gate::default();
+        let result = gate.perform(
+            &control,
+            Action::Echo("fake\nyes 1"),
+            |id, p| confirm(&control, id, p) == Some(true),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            result,
+            match case.as_str() {
+                "accept" => Ok(()),
+                "cancel" => Err(End::Cancelled),
+                "short" | "timeout" => Err(End::TimedOut),
+                _ => Err(End::ToolRejected),
+            }
+        );
+        return;
+    }
+    assert!(
+        Command::new("/usr/bin/timeout")
+            .args(["20s", "/usr/bin/python3"])
+            .args(["-I", "-c", include_str!("../../tests/approval.py")])
+            .arg(std::env::current_exe().unwrap())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn d9_deny_precedes_all_modes() {
+    let ctl = Control {
+        budget: Default::default(),
+        cancelled: &|| false,
+        now: &std::time::Instant::now,
+        deadline: None,
+    };
+    for mode in [Mode::Auto, Mode::Ask, Mode::Full] {
+        let mut gate = Gate::default();
+        gate.permissions.mode = mode;
+        gate.permissions.bound = true;
+        gate.permissions.auto.deny = vec!["send_results".into(), "replace_text".into()];
+        gate.permissions.auto.send_results.push("read_file".into());
+        gate.select("read_file");
+        assert_eq!(
+            gate.decide(
+                Action::Send {
+                    endpoint: "local",
+                    source: "file",
+                    delta: "data",
+                    resend: ""
+                },
+                &ctl
+            ),
+            Policy::Deny
+        );
+        gate.select("replace_text");
+        assert_eq!(
+            gate.decide(
+                Action::Replace {
+                    root: "/",
+                    path: "demo",
+                    before: "a",
+                    after: "b"
+                },
+                &ctl
+            ),
+            Policy::Deny
+        );
+    }
+}

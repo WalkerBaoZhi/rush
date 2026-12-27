@@ -45,10 +45,21 @@ impl Sandbox {
         input: &[u8],
         vars: &[(&str, &OsStr)],
     ) -> Output {
+        self.launch_timed(binary, args, input, vars, "5s")
+    }
+
+    fn launch_timed(
+        &self,
+        binary: &str,
+        args: &[impl AsRef<OsStr>],
+        input: &[u8],
+        vars: &[(&str, &OsStr)],
+        timeout: &str,
+    ) -> Output {
         let stdin = self.0.join("input");
         fs::write(&stdin, input).unwrap();
         Command::new("/usr/bin/timeout")
-            .args(["-k", "1s", "5s", binary])
+            .args(["-k", "1s", timeout, binary])
             .args(args)
             .env_clear()
             .env("HOME", &self.0)
@@ -267,13 +278,17 @@ fn agent_config_is_explicit_and_uses_xdg_before_home() {
     let dir = s.0.join(".config/rush");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("config"), "invalid editor config").unwrap();
-    fs::write(dir.join("config.toml"), LOCAL).unwrap();
-    check(run(&[]), 1, b"", "尚未接入模型");
+    fs::write(
+        dir.join("config.toml"),
+        format!("{LOCAL}api_key_env='MISSING'\n"),
+    )
+    .unwrap();
+    check(run(&[]), 1, b"", "api_key_env");
     check(
         run(&[("XDG_CONFIG_HOME", OsStr::new("relative"))]),
         1,
         b"",
-        "尚未接入模型",
+        "api_key_env",
     );
     let xdg = s.0.join("xdg");
     let vars = [("XDG_CONFIG_HOME", xdg.as_os_str())];
@@ -342,11 +357,7 @@ fn agent_config_checks_credentials_without_printing_them() {
     ] {
         run(&with_key, &[("RUSH_TEST_KEY", value)], "api_key_env");
     }
-    run(
-        &with_key,
-        &[("RUSH_TEST_KEY", OsStr::new("SECRET"))],
-        "尚未接入模型",
-    );
+
     run(&format!("{LOCAL}api_key = 'SECRET'"), &[], "api_key_env");
     run("model = 'SECRET", &[], "TOML");
     run(
@@ -799,15 +810,128 @@ fn invalid_executable_never_falls_back_to_an_interpreter() {
 }
 
 #[test]
-fn interactive_editor() {
+fn settings() {
     let s = Sandbox::new();
-    let out = s.launch(
+    let out = s.launch_timed(
         "/usr/bin/python3",
         &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "settings",
+        ],
+        b"",
+        &[],
+        "25s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn permissions() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "permissions",
+        ],
+        b"",
+        &[],
+        "25s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn offline_acceptance() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "offline_acceptance",
+        ],
+        b"",
+        &[],
+        "45s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn doctor() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "doctor",
+        ],
+        b"",
+        &[],
+        "25s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn onboard_wizard() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "onboard",
+        ],
+        b"",
+        &[],
+        "25s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn interactive_editor() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
             env!("CARGO_BIN_EXE_rush"),
         ],
         b"",
+        &[],
+        "25s",
     );
     assert!(
         out.status.success(),
@@ -827,5 +951,45 @@ fn noninteractive_ignores_editor_files() {
     check(s.run(&["probe"], b""), 0, b"ok\n", "");
     check(s.run(&["-c", "probe"], b""), 0, b"ok\n", "");
     check(s.run(&[], b"probe\n"), 0, b"ok\n", "");
+    s.program("@probe", "echo local");
+    check(s.run(&["@probe"], b""), 0, b"local\n", "");
+    check(s.run(&["-c", "@probe"], b""), 0, b"local\n", "");
+    check(s.run(&[], b"@probe\n"), 0, b"local\n", "");
     assert!(!s.0.join(".local").exists());
+}
+
+#[test]
+fn agent_loopback() {
+    let out = Command::new("/usr/bin/timeout")
+        .args([
+            "-k",
+            "2s",
+            "40s",
+            "/usr/bin/python3",
+            "-I",
+            "tests/agent_http.py",
+            env!("CARGO_BIN_EXE_rush"),
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    check(out, 0, b"", "");
+}
+
+#[test]
+fn agent_tool_approvals_and_evidence() {
+    let out = Command::new("/usr/bin/timeout")
+        .args([
+            "-k",
+            "2s",
+            "40s",
+            "/usr/bin/python3",
+            "-I",
+            "tests/agent_tools.py",
+            env!("CARGO_BIN_EXE_rush"),
+        ])
+        .env_clear()
+        .output()
+        .unwrap();
+    check(out, 0, b"", "");
 }

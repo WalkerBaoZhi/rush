@@ -1,3 +1,6 @@
+mod recent;
+use crate::agent::models::{Listing, Query, valid_id};
+use crate::agent::selection::{RETRY, Switch, View};
 use crate::executor::Streams;
 use crate::jobs::{Job, Jobs};
 use crate::parser::{self, Condition, Redirect, SimpleCommand};
@@ -16,14 +19,207 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    records: recent::Records,
     pub status: u8,
+    listing: Option<(View, Listing)>,
     pub jobs: Jobs,
+    pub selection: Option<View>,
+    pub preview: Option<View>,
+    pub vault: crate::agent::credentials::Vault,
+}
+
+enum Stage<'a> {
+    Wizard(Box<dyn FnOnce() -> io::Result<u8> + 'a>),
+    Switch(&'a Switch, io::PipeWriter),
+    Command(SimpleCommand),
+    Models(&'a View, Query<'a>),
+    Agent(SimpleCommand),
 }
 
 impl Session {
-    pub fn execute(&mut self, line: &[u8]) -> Outcome {
+    pub(crate) fn wizard_job(&mut self, run: impl FnOnce() -> io::Result<u8>) -> io::Result<u8> {
+        self.jobs.cancelled = false;
+        self.launch(std::iter::once(Stage::Wizard(Box::new(run))), false)?;
+        Ok(self.status)
+    }
+    pub(crate) fn saved_default(&mut self) {
+        self.preview = None;
+        self.selection = None;
+        self.listing = None;
+    }
+
+    pub(crate) fn completion_data(&self, target: Option<&str>) -> Option<(Vec<String>, &[String])> {
+        crate::agent::selection::completion_data(
+            self.selection.as_ref(),
+            self.listing.as_ref(),
+            target,
+        )
+    }
+
+    pub fn preview_model(&mut self) -> Option<crate::agent::Summary> {
+        self.preview = Some(self.selection.clone().unwrap_or_else(View::current));
+        crate::agent::summary(self.preview.as_ref())
+    }
+    pub fn refresh_selection(&mut self) -> io::Result<()> {
+        if self.selection.as_ref().is_some_and(|v| !v.fresh()) {
+            self.selection = None;
+            self.preview = None;
+            return Err(io::Error::other(RETRY));
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn switch(&mut self, target: Option<(String, String)>) -> io::Result<()> {
+        self.refresh_selection()?;
+        let plan = Switch::new(target, self.selection.as_ref()).map_err(io::Error::other)?;
+        self.apply_switch(plan)
+    }
+    pub(crate) fn apply_switch(&mut self, plan: Switch) -> io::Result<()> {
+        let (reader, writer) = io::pipe()?;
+        self.jobs.cancelled = false;
+        self.launch(std::iter::once(Stage::Switch(&plan, writer)), false)?;
+        if self.status != 0 {
+            return Err(io::Error::other("切换未完成"));
+        }
+        self.selection = plan.validate(reader).map_err(io::Error::other)?;
+        self.remember();
+        self.preview = None;
+        Ok(())
+    }
+
+    pub(crate) fn verify_model(&mut self, plan: &Switch) -> io::Result<()> {
+        self.launch(
+            std::iter::once(Stage::Models(plan.candidate(), Query::Verify)),
+            false,
+        )?;
+        Ok(())
+    }
+
+    pub fn doctor(&mut self, full: bool) -> io::Result<u8> {
+        self.jobs.cancelled = false;
+        let view = self.selection.clone().unwrap_or_else(View::current);
+        self.launch(
+            std::iter::once(Stage::Models(&view, Query::Doctor { full })),
+            false,
+        )?;
+        Ok(self.status)
+    }
+
+    pub fn manage_models(
+        &mut self,
+        id: Option<&str>,
+        temporary: bool,
+        enhanced: bool,
+    ) -> io::Result<u8> {
+        use nix::sys::memfd::{MFdFlags, memfd_create};
+        self.jobs.cancelled = false;
+        self.status = 1;
+        let view = self.selection.clone().unwrap_or_else(View::current);
+        let ((provider, model), plan) = if let Some(id) = id {
+            let listed = self
+                .listing
+                .as_ref()
+                .filter(|(_, l)| l.ids.iter().any(|m| m == id))
+                .map(|(v, _)| v);
+            let target = view.resolve(id, listed).map_err(io::Error::other)?;
+            if !valid_id(&target.1) {
+                eprintln!("rush: 模型 ID 无效");
+                return Ok(2);
+            }
+            let plan = Switch::new(Some(target.clone()), Some(&view)).map_err(io::Error::other)?;
+            self.verify_model(&plan)?;
+            if self.status != 0 {
+                return Ok(self.status);
+            }
+            (target, plan)
+        } else {
+            // 列表可能大于管道容量。匿名文件只传过滤后的 ID，父进程在子进程退出后限长读取。
+            let recent = self.recent_ids(&view);
+            let file = std::fs::File::from(memfd_create("rush-models", MFdFlags::MFD_CLOEXEC)?);
+            self.launch(
+                std::iter::once(Stage::Models(
+                    &view,
+                    Query::List {
+                        file: &file,
+                        recent: &recent,
+                        enhanced,
+                    },
+                )),
+                false,
+            )?;
+            if self.status != 0 {
+                return Ok(self.status);
+            }
+            if !view.fresh() {
+                return Err(io::Error::other(RETRY));
+            }
+            // Esc 在写入列表之前返回，保留原缓存。
+            if file.metadata()?.len() == 0 {
+                return Ok(0);
+            }
+            let page = Listing::receive(file)?;
+            let (_, page) = self.listing.insert((view.clone(), page));
+            if !enhanced || page.ids.is_empty() {
+                return Ok(0);
+            }
+            let cfg = crate::agent::summary(Some(&view)).ok_or_else(|| io::Error::other(RETRY))?;
+            let Some(model) =
+                crate::editor::menu::model(&cfg.model, page, &recent, &mut self.jobs)?
+            else {
+                return Ok(if self.jobs.cancelled { 130 } else { 0 });
+            };
+            let target = (cfg.instance.ok_or_else(|| io::Error::other(RETRY))?, model);
+            let plan = Switch::new(Some(target.clone()), Some(&view)).map_err(io::Error::other)?;
+            (target, plan)
+        };
+        let plan = if temporary { plan } else { plan.persist() };
+        if let Err(e) = self.apply_switch(plan) {
+            if self.status == 130 {
+                return Ok(130);
+            }
+            return Err(e);
+        }
+        println!("已切换到 {provider} / {model}");
+        Ok(0)
+    }
+
+    // 以独立前台作业运行同一二进制，沿用终端交接和信号处理。任务不经 Shell 解析。
+    pub fn agent(&mut self, task: &[u8], mode: crate::agent::Mode) {
+        use crate::{agent::Mode, word::Word};
+        if !std::str::from_utf8(task).is_ok_and(|s| !s.trim().is_empty() && !s.contains('\0')) {
+            eprintln!("rush: @ 后需要非空的 UTF-8 任务");
+            self.status = 2;
+            return;
+        }
+        let permission = match mode {
+            Mode::Ask => "ask",
+            Mode::Auto => "auto",
+            Mode::Full => "full",
+        };
+        let command = SimpleCommand {
+            words: [
+                b"/proc/self/exe".as_slice(),
+                b"--permissions",
+                permission.as_bytes(),
+                b"-a",
+                task,
+            ]
+            .into_iter()
+            .map(Word::literal)
+            .collect(),
+            redirects: vec![],
+        };
+        self.jobs.cancelled = false;
+        if let Err(error) = self.launch(std::iter::once(Stage::Agent(command)), false) {
+            eprintln!("rush: 启动 Agent 失败，{error}");
+            self.status = 1;
+        }
+        eprintln!();
+    }
+
+    pub fn execute(&mut self, line: &[u8], interactive: bool) -> Outcome {
         self.jobs.refresh();
-        let list = match parser::parse(line) {
+        let list = match parser::parse(line, interactive) {
             Ok(list) => list,
             Err(message) => {
                 eprintln!("rush: {message}");
@@ -52,6 +248,14 @@ impl Session {
     }
 
     fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
+        self.launch(commands.into_iter().map(Stage::Command), background)
+    }
+
+    fn launch<'a>(
+        &mut self,
+        commands: impl ExactSizeIterator<Item = Stage<'a>>,
+        background: bool,
+    ) -> io::Result<Outcome> {
         let count = commands.len();
         let mut input = None;
         let mut job = Job::default();
@@ -60,7 +264,48 @@ impl Session {
         let (mut gate, release) = io::pipe()?;
         // 收齐子进程的就绪通知再交出终端，避免首次 Ctrl+C 被继承的处理器吞掉。
         let (mut ready, preparing) = io::pipe()?;
-        for (index, cmd) in commands.into_iter().enumerate() {
+        let mut report = None;
+        for (index, stage) in commands.enumerate() {
+            // 内部作业只能由管理入口构造，Shell argv 无法触发。
+            let mut wizard = None;
+            let mut query = None;
+            let mut review = None;
+            let mut channel = None;
+            let mut delivery = None;
+            if matches!(stage, Stage::Agent(_) | Stage::Models(..)) {
+                self.refresh_selection()?;
+                let view = if let Stage::Models(v, list) = &stage {
+                    query = Some(*list);
+                    Some((*v).clone())
+                } else {
+                    self.preview.take()
+                }
+                .or_else(|| self.selection.clone())
+                .unwrap_or_else(View::current);
+                if !view.fresh() {
+                    return Err(io::Error::other(RETRY));
+                }
+                if matches!(
+                    stage,
+                    Stage::Agent(_) | Stage::Models(_, Query::Doctor { full: true })
+                ) {
+                    report = Some(recent::Report::new(view.clone(), query.is_some())?);
+                }
+                delivery = self.vault.prepare_for(&view)?;
+                channel = Some(view.pipe()?);
+            }
+            let cmd = match stage {
+                Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
+                Stage::Wizard(run) => {
+                    wizard = Some(run);
+                    SimpleCommand::default()
+                }
+                Stage::Models(..) => SimpleCommand::default(),
+                Stage::Switch(plan, pipe) => {
+                    review = Some((plan, pipe));
+                    SimpleCommand::default()
+                }
+            };
             let argv: Vec<_> = cmd
                 .words
                 .into_iter()
@@ -78,7 +323,13 @@ impl Session {
                     return Err(e);
                 }
             };
-            if builtin && count == 1 && !background {
+            if wizard.is_some() {
+                job.name = "@@onboard".into();
+            } else if review.is_some() {
+                job.name = "模型授权复核".into();
+            } else if query.is_some() {
+                job.name = "@@models".into();
+            } else if builtin && count == 1 && !background {
                 let (code, exit) = self.run_stage(streams, cmd.redirects, &argv, true);
                 self.status = code;
                 return Ok(if exit {
@@ -114,13 +365,32 @@ impl Session {
                             return Err(io::Error::other("作业启动同步失败"));
                         }
                         drop(gate);
+                        if let Some(run) = wizard {
+                            return run();
+                        }
+                        if let Some((plan, pipe)) = review {
+                            plan.review(pipe).map_err(io::Error::other)?;
+                            return Ok(0);
+                        }
+                        if let Some(pipe) = channel {
+                            let view = View::receive(pipe)?;
+                            if let Some(query) = query {
+                                return crate::agent::models(delivery, &view, query);
+                            }
+                            let args = argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
+                            return crate::run(args, |task, mode| {
+                                crate::agent::foreground(task, mode, delivery, Some(view))
+                            });
+                        }
                         Ok(self.run_stage(streams, cmd.redirects, &argv, false).0)
                     })();
                     let code = result.unwrap_or_else(|e| {
                         eprintln!("rush: 子进程: {e}");
                         1
                     });
-                    // SAFETY: 仅在 fork 子进程退出，跳过继承的作业表和缓冲区清理。
+                    if let Some(r) = &report {
+                        r.send()
+                    } // SAFETY: 仅在 fork 子进程退出，跳过继承的作业表和缓冲区清理。
                     unsafe { nix::libc::_exit(code.into()) }
                 }
                 Ok(ForkResult::Parent { child }) => {
@@ -145,7 +415,11 @@ impl Session {
             job.terminate();
             return Err(e);
         }
+        drop(ready);
         self.status = self.jobs.launch(job, background, release);
+        if let Some(r) = report {
+            r.receive(self)
+        }
         Ok(Outcome::Continue)
     }
 

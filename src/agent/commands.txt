@@ -1,0 +1,50 @@
+/usr/bin/wc -c
+/usr/bin/wc -l
+/usr/bin/wc -w
+/usr/bin/wc -m
+/usr/bin/wc
+/usr/bin/cat
+/usr/bin/cat -n
+/usr/bin/head
+/usr/bin/head -n 20
+/usr/bin/tail
+/usr/bin/tail -n 20
+/usr/bin/sort
+/usr/bin/sort -u
+/usr/bin/sort -n
+/usr/bin/uniq
+/usr/bin/uniq -c
+/usr/bin/nl
+/usr/bin/tac
+/usr/bin/rev
+/usr/bin/fmt
+/usr/bin/fold
+/usr/bin/cut -f 1
+/usr/bin/grep -n .
+/usr/bin/grep -c .
+/usr/bin/od -c
+/usr/bin/sha256sum
+/usr/bin/sha512sum
+/usr/bin/cksum
+/usr/bin/pwd
+/usr/bin/ls
+/usr/bin/ls -l
+/usr/bin/ls -lh
+/usr/bin/ls -1
+/usr/bin/date
+/usr/bin/date -u
+/usr/bin/uname
+/usr/bin/uname -m
+/usr/bin/uname -s
+/usr/bin/uname -r
+/usr/bin/arch
+/usr/bin/nproc
+/usr/bin/whoami
+/usr/bin/id
+/usr/bin/id -u
+/usr/bin/id -g
+/usr/bin/groups
+/usr/bin/uptime
+/usr/bin/free -h
+/usr/bin/git --version
+/usr/bin/python3 -I --version

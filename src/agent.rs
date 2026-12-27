@@ -1,11 +1,17 @@
-//! 仅由显式 -a 入口调用。模型事件不能回到 Shell 解析器。
+//! 显式 Agent 与只读模型发现。模型事件不能回到 Shell 解析器。
+mod permissions;
+pub(crate) use permissions::Mode;
+mod chat;
+pub(crate) mod models;
+pub(crate) use models::{current_model, models};
 mod config;
+pub(crate) use config::{Summary, credentials, selection, settings, summary};
+mod output;
+mod sse;
 
 use std::io::{self, Write};
 use std::time::Instant;
 
-// A2 只有测试适配器产生事件。接入真实端点时移除此标注。
-#[cfg_attr(not(test), expect(dead_code))]
 enum Event {
     Text(String),
     ToolCall,
@@ -19,17 +25,61 @@ trait Provider {
     ) -> io::Result<Box<dyn Iterator<Item = io::Result<Event>> + '_>>;
 }
 
+use std::cell::Cell;
+
+struct Budget {
+    network: chat::Limits,
+    requests: Cell<usize>,
+    tools: Cell<usize>,
+    command: std::time::Duration,
+    approval: std::time::Duration,
+    expired: Cell<bool>,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            network: chat::LIMITS,
+            requests: Cell::new(7),
+            tools: Cell::new(turns::CALLS),
+            command: std::time::Duration::from_secs(3),
+            approval: std::time::Duration::from_secs(60),
+            expired: Cell::new(false),
+        }
+    }
+}
+
 struct Control<'a> {
+    budget: Budget,
     cancelled: &'a dyn Fn() -> bool,
     now: &'a dyn Fn() -> Instant,
     deadline: Option<Instant>,
 }
 
 impl Control<'_> {
+    fn charge(&self, remaining: &Cell<usize>) -> Result<(), End> {
+        if let Some(end) = self.stopped() {
+            return Err(end);
+        }
+        remaining.set(remaining.get().checked_sub(1).ok_or(End::OverBudget)?);
+        Ok(())
+    }
+
+    fn approval_expired(&self, start: Instant) -> bool {
+        if (self.now)().duration_since(start) >= self.budget.approval {
+            self.budget.expired.set(true);
+        }
+        self.stopped().is_some()
+    }
+
     fn stopped(&self) -> Option<End> {
         if (self.cancelled)() {
             Some(End::Cancelled)
-        } else if self.deadline.is_some_and(|limit| (self.now)() >= limit) {
+        } else if output::closed() {
+            Some(End::OutputClosed)
+        } else if self.budget.expired.get()
+            || self.deadline.is_some_and(|limit| (self.now)() >= limit)
+        {
             Some(End::TimedOut)
         } else {
             None
@@ -39,63 +89,190 @@ impl Control<'_> {
 
 #[derive(Debug, PartialEq)]
 enum End {
+    OutputClosed,
     Complete,
-    Unavailable,
+    OverBudget,
     Failed,
     Incomplete,
     ToolRejected,
+    Unverified,
     Cancelled,
     TimedOut,
 }
 
 impl End {
-    fn report(self, mut stderr: impl Write) -> io::Result<u8> {
+    fn report(self, stderr: io::Result<impl Write>) -> u8 {
         let (code, message) = match self {
-            Self::Complete => return Ok(0),
-            Self::Unavailable => (1, "模型不可用，配置校验通过，此构建尚未接入模型"),
+            Self::OutputClosed => (1, "输出管道已关闭"),
+            Self::Complete => return 0,
+            Self::OverBudget => (1, "任务超出请求、工具或上下文预算"),
             Self::Failed => (1, "模型请求失败"),
             Self::Incomplete => (1, "模型响应未完整结束"),
-            Self::ToolRejected => (1, "当前版本仅支持文本，已拒绝工具调用"),
+            Self::ToolRejected => (
+                1,
+                "工具请求被拒绝，检查任务中的路径、工具参数和前台终端授权",
+            ),
+            Self::Unverified => (1, "工具结果未通过本地验证"),
             Self::Cancelled => (130, "任务已取消"),
             Self::TimedOut => (124, "任务超时"),
         };
-        writeln!(stderr, "rush: {message}")?;
-        Ok(code)
+        // 任务结果已确定。诊断目标可能已关闭或写满，不能再向同一目标报告错误。
+        if let Ok(mut writer) = stderr {
+            let _ = writer.write_all(format!("rush: {message}\n").as_bytes());
+        }
+        code
     }
 }
 
-pub fn start(task: &str) -> io::Result<u8> {
-    // A4 将从配置快照构造 Provider，当前仅做本地校验。
-    let _config = match config::load() {
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
+    foreground(task, mode, None, None)
+}
+
+pub(crate) fn foreground(
+    task: &str,
+    mode: Option<Mode>,
+    delivery: Option<credentials::Delivery>,
+    view: Option<selection::View>,
+) -> io::Result<u8> {
+    let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
         Err(error) => {
             writeln!(io::stderr(), "rush: 模型不可用，{error}")?;
             return Ok(1);
         }
     };
-    let control = Control {
-        cancelled: &|| false,
-        now: &Instant::now,
-        deadline: None,
+    if let Some(mode) = mode {
+        config.permissions.mode = if view.is_some_and(|v| v.ask) {
+            Mode::Ask
+        } else {
+            mode
+        };
+        config.permissions.consent = None;
+    }
+    run_task(task, config, Budget::default())
+}
+
+fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Result<u8> {
+    let deadline = Instant::now() + budget.network.total;
+    let runtime = runtime()?;
+    // Tokio 只在轮询运行时时派发信号。同步审批、文件复核和子进程等待也需要立即看到 Ctrl+C。
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CANCELLED: AtomicBool = AtomicBool::new(false);
+    // SAFETY: -a 独占当前进程。信号回调只写静态原子标志，不分配、不加锁。
+    let handler = unsafe {
+        signal_hook_registry::register(nix::libc::SIGINT, || {
+            CANCELLED.store(true, Ordering::Relaxed)
+        })?
     };
-    execute(task, None, &control, io::stdout())?.report(io::stderr())
+    let result = (|| {
+        let permissions = std::mem::take(&mut config.permissions);
+        let model = config.model.clone();
+        let Ok(mut provider) = chat::Chat::new(
+            &runtime,
+            config,
+            reqwest::Client::builder(),
+            &budget.network,
+        ) else {
+            return Ok(End::Failed);
+        };
+        let control = Control {
+            budget,
+            cancelled: &|| CANCELLED.load(Ordering::Relaxed),
+            now: &Instant::now,
+            deadline: Some(deadline),
+        };
+        provider.deadline = Some(deadline);
+        let mut stdout = output::stdout(&runtime, deadline)?;
+        if task.chars().any(unsafe_control)
+            || provider.contains_key(task)
+            || provider.contains_key(&model)
+            || provider.contains_key(&permissions.raw_endpoint)
+            || provider.contains_key(&permissions.instance)
+        {
+            return Ok(End::ToolRejected);
+        }
+        if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
+            return Ok(control.stopped().unwrap_or(end));
+        }
+        if let Some(scope) = files::Scope::for_task(task, permissions.mode) {
+            let mut facts = files::Facts::default();
+            let result = match files::run(
+                task,
+                scope,
+                &mut provider,
+                &control,
+                permissions,
+                &mut facts,
+            ) {
+                Ok(text) => match write_text(&mut stdout, &text) {
+                    Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
+                    Err(e) => Ok(failure(&control, e)),
+                },
+                Err(end) => Ok(control.stopped().unwrap_or(end)),
+            };
+            if !matches!(result, Ok(End::Complete)) {
+                facts.report();
+            }
+            return result;
+        }
+        if let Err(end) = control.charge(&control.budget.requests) {
+            return Ok(end);
+        }
+        execute(task, &mut provider, &control, stdout)
+    })();
+    signal_hook_registry::unregister(handler);
+    // -a 是独立进程，取消后不等待阻塞线程上的系统 DNS 解析。
+    runtime.shutdown_background();
+    match result? {
+        End::Complete => Ok(0),
+        end => Ok(end.report(output::stderr())),
+    }
+}
+
+fn unsafe_control(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\n' | '\t' | '\r')
+}
+
+fn write_text(stdout: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut start = 0;
+    for (offset, ch) in text.char_indices() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            stdout.write_all(&text.as_bytes()[start..offset])?;
+            write!(stdout, "{}", ch.escape_default())?;
+            start = offset + ch.len_utf8();
+        }
+    }
+    stdout.write_all(&text.as_bytes()[start..])?;
+    stdout.flush()
+}
+// 不把可能含鉴权信息的底层错误直接打印给用户。
+fn failure(control: &Control<'_>, error: io::Error) -> End {
+    control.stopped().unwrap_or(match error.kind() {
+        io::ErrorKind::BrokenPipe => End::OutputClosed,
+        io::ErrorKind::Interrupted => End::Cancelled,
+        io::ErrorKind::TimedOut => End::TimedOut,
+        _ => End::Failed,
+    })
 }
 
 fn execute(
     task: &str,
-    provider: Option<&mut dyn Provider>,
+    provider: &mut dyn Provider,
     control: &Control<'_>,
     mut stdout: impl Write,
 ) -> io::Result<End> {
-    let Some(provider) = provider else {
-        return Ok(End::Unavailable);
-    };
     if let Some(end) = control.stopped() {
         return Ok(end);
     }
-    // 不把可能含鉴权信息的底层错误直接打印给用户。
-    let Ok(mut events) = provider.stream(task) else {
-        return Ok(control.stopped().unwrap_or(End::Failed));
+    let mut events = match provider.stream(task) {
+        Ok(events) => events,
+        Err(error) => return Ok(failure(control, error)),
     };
     loop {
         // 协作式取消只覆盖事件边界。网络适配器还须能中断等待中的 I/O。
@@ -108,20 +285,20 @@ fn execute(
         }
         match event {
             Some(Ok(Event::Text(text))) => {
-                let mut start = 0;
-                for (offset, ch) in text.char_indices() {
-                    if ch.is_control() && !matches!(ch, '\n' | '\t') {
-                        stdout.write_all(&text.as_bytes()[start..offset])?;
-                        write!(stdout, "{}", ch.escape_default())?;
-                        start = offset + ch.len_utf8();
+                if let Err(error) = write_text(&mut stdout, &text) {
+                    match error.kind() {
+                        io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut => {
+                            return Ok(failure(control, error));
+                        }
+                        _ => return Err(error),
                     }
                 }
-                stdout.write_all(&text.as_bytes()[start..])?;
-                stdout.flush()?;
             }
             Some(Ok(Event::Done)) => return Ok(End::Complete),
             Some(Ok(Event::ToolCall)) => return Ok(End::ToolRejected),
-            Some(Err(_)) => return Ok(End::Failed),
+            Some(Err(error)) => return Ok(failure(control, error)),
             None => return Ok(End::Incomplete),
         }
     }
@@ -129,3 +306,21 @@ fn execute(
 
 #[cfg(test)]
 mod tests;
+
+mod approval;
+mod files;
+mod turns;
+mod wire;
+
+// 前台子进程专用。位序对应聊天、流式、工具、多轮、视觉、推理。
+// 确定性错误单独编码，低位为维度下标，不能与成功证据合并。
+pub(crate) const STREAMED: u8 = 0b000011;
+pub(crate) const TOOL_LOOP: u8 = 0b001100;
+pub(crate) const REASONED: u8 = 0b100000;
+pub(crate) const UNSUPPORTED: u8 = 0b1000000;
+thread_local! {
+ pub(crate) static OBSERVED: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
+}
+pub(super) fn observe(bits: u8) {
+    OBSERVED.set(OBSERVED.get() | bits)
+}

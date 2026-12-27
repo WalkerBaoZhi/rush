@@ -14,22 +14,66 @@ use std::path::{Component, Path};
 // 与编辑器的配置读取上限一致。即使文件在读取期间增长也要限制读取量。
 const MAX_BYTES: u64 = 65536;
 
-// A4 将用这份快照构造适配器。含密钥，不派生 Debug 或序列化。
-#[cfg_attr(not(test), expect(dead_code))]
+// 快照含密钥，不派生 Debug 或序列化。
 pub(super) struct Config {
-    model: String,
-    base_url: Uri,
-    api_key: Option<String>,
+    pub(super) permissions: super::permissions::Permissions,
+    pub(super) model: String,
+    pub(super) base_url: Uri,
+    pub(super) api_key: Option<String>,
 }
 
-pub(super) fn load() -> Result<Config, String> {
+pub(super) mod doctor;
+mod onboard;
+pub(crate) use onboard::settings;
+pub(crate) mod selection;
+pub(super) fn load(
+    delivery: Option<Delivery>,
+    view: Option<&selection::View>,
+) -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
         .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
-    let text = read(&path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
-    parse(&text, |name| env::var(name).ok()).map_err(|error| format!("{path:?} 中{error}"))
+    load_checked(&path, |name| env::var(name).ok(), delivery, view)
 }
 
-fn read(path: &Path) -> io::Result<String> {
+#[cfg(test)]
+fn load_at(
+    path: &Path,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    delivery: Option<Delivery>,
+) -> Result<Config, String> {
+    load_checked(path, lookup, delivery, None)
+}
+fn load_checked(
+    path: &Path,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    delivery: Option<Delivery>,
+    view: Option<&selection::View>,
+) -> Result<Config, String> {
+    let (text, meta) = read(path).map_err(|error| format!("读取 {path:?} 失败，{error}"))?;
+    let name = selection::stamp(&text, &meta);
+    if let Some(v) = view
+        && v.stamp != name
+    {
+        return Err(selection::RETRY.into());
+    }
+    let (mut cfg, source) = selection::effective(document(&text)?, view)?;
+    if let Some(value) = source.resolve(path, &cfg.permissions.raw_endpoint, lookup, delivery)? {
+        cfg.api_key.replace(value);
+    }
+    if cfg.permissions.mode == super::Mode::Full && view.is_none() {
+        cfg.permissions.consent = Some(path.with_file_name(format!(".full-{name}")));
+    }
+    Ok(cfg)
+}
+
+fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
+    read_at(&directory(path)?)
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    walk(path, false)
+}
+fn walk(path: &Path, create: bool) -> io::Result<File> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("配置路径无效"))?;
@@ -45,14 +89,30 @@ fn read(path: &Path) -> io::Result<String> {
             Component::Normal(name) => name,
             _ => return Err(io::Error::other("配置目录路径不可包含 ..")),
         };
-        dir = openat(
-            &dir,
-            name,
-            flags | OFlag::O_PATH | OFlag::O_DIRECTORY,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(|e| io::Error::other(format!("请检查配置目录是否存在且不含符号链接（{e}）")))?;
+        let open = || {
+            openat(
+                &dir,
+                name,
+                flags | OFlag::O_PATH | OFlag::O_DIRECTORY,
+                Mode::empty(),
+            )
+        };
+        dir = match open() {
+            Err(nix::errno::Errno::ENOENT) if create => {
+                match nix::sys::stat::mkdirat(&dir, name, Mode::S_IRWXU) {
+                    Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                open()?
+            }
+            other => other.map_err(|e| {
+                io::Error::new(
+                    io::Error::from(e).kind(),
+                    format!("请检查配置目录是否存在且不含符号链接（{e}）"),
+                )
+            })?,
+        }
+        .into();
         let meta = dir.metadata()?;
         let owner = meta.uid();
         // 容器中根目录属主可能映射为其他 UID。允许带 sticky 位的系统临时目录。
@@ -65,8 +125,14 @@ fn read(path: &Path) -> io::Result<String> {
             ));
         }
     }
+    Ok(dir)
+}
+
+fn read_at(dir: &File) -> io::Result<(String, std::fs::Metadata)> {
+    let user = geteuid().as_raw();
+    let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let file = openat(
-        &dir,
+        dir,
         "config.toml",
         flags | OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
         Mode::empty(),
@@ -87,49 +153,303 @@ fn read(path: &Path) -> io::Result<String> {
     if data.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("配置文件过大，请限制在 64 KiB 内"));
     }
-    String::from_utf8(data).map_err(|_| io::Error::other("请使用 UTF-8 编码"))
+    String::from_utf8(data)
+        .map(|s| (s, meta))
+        .map_err(|_| io::Error::other("请使用 UTF-8 编码"))
 }
 
+pub(crate) mod credentials;
+use credentials::{Delivery, Source};
+
+impl Drop for Config {
+    fn drop(&mut self) {
+        if let Some(value) = &mut self.api_key {
+            credentials::wipe(value);
+        }
+    }
+}
+
+#[cfg(test)]
 fn parse(text: &str, lookup: impl FnOnce(&str) -> Option<String>) -> Result<Config, &'static str> {
-    let table = text
-        .parse::<toml::Table>()
-        .map_err(|_| "TOML 格式无效，请检查引号和重复字段")?;
+    authenticate(text, Path::new("/unused"), lookup, None)
+}
+
+#[cfg(test)]
+fn authenticate(
+    text: &str,
+    path: &Path,
+    lookup: impl FnOnce(&str) -> Option<String>,
+    delivery: Option<Delivery>,
+) -> Result<Config, &'static str> {
+    let (mut config, source) = fields(text)?;
+    if let Some(value) = source.resolve(path, &config.permissions.raw_endpoint, lookup, delivery)? {
+        config.api_key.replace(value);
+    }
+    Ok(config)
+}
+
+// 摘要和诊断共用同一次安全读取。会话 ask 限制不改变持久默认模式。
+struct Inspection {
+    cfg: Config,
+    source: Source,
+    count: usize,
+    mode: super::Mode,
+}
+
+fn inspect(path: &Path, view: Option<&selection::View>) -> Result<Inspection, String> {
+    let (text, meta) = read(path).map_err(|e| format!("配置读取失败，{e}"))?;
+    if view.is_some_and(|v| v.stamp != selection::stamp(&text, &meta)) {
+        return Err(selection::RETRY.into());
+    }
+    let table = document(&text)?;
+    let count = table
+        .get("providers")
+        .and_then(toml::Value::as_table)
+        .map_or(1, toml::Table::len);
+    let mode = table
+        .get("permissions")
+        .and_then(|p| p.get("mode"))
+        .and_then(toml::Value::as_str)
+        .and_then(super::Mode::parse)
+        .unwrap_or_default();
+    let (cfg, source) = selection::effective(table, view)?;
+    Ok(Inspection {
+        cfg,
+        source,
+        count,
+        mode,
+    })
+}
+
+pub(crate) struct Summary {
+    pub count: usize,
+    pub origin: &'static str,
+    pub auth: &'static str,
+    pub auth_en: &'static str,
+    pub origin_en: &'static str,
+    pub instance: Option<String>,
+    pub model: String,
+    pub endpoint: &'static str,
+    pub mode: super::Mode,
+}
+
+pub(crate) fn summary(view: Option<&selection::View>) -> Option<Summary> {
+    use unicode_width::UnicodeWidthChar;
+    let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
+    let Inspection {
+        cfg,
+        source,
+        count,
+        mode,
+    } = inspect(&path, view).ok()?;
+    // escape_debug 也识别 Unicode 格式控制符，保留普通引号与反斜杠。
+    let model = cfg
+        .model
+        .chars()
+        .map(|c| {
+            if c.width().unwrap_or_default() == 0 || c.escape_debug().nth(1) == Some('u') {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Some(Summary {
+        count,
+        origin: origin(&cfg, view),
+        auth: source.label(),
+        auth_en: match source {
+            Source::Anonymous => "none",
+            Source::Env(_) => "environment",
+            Source::File(_) => "0600 file",
+            Source::Keyring(_) => "system keyring",
+            Source::Session(_) => "session",
+        },
+        origin_en: match (
+            view.is_some_and(|v| v.target.is_some()),
+            view.is_some_and(|v| v.ask) || cfg.permissions.needs_review(),
+        ) {
+            (true, true) => "session override, manual approval only",
+            (true, false) => "session override",
+            (false, true) => "persistent default, manual approval only",
+            (false, false) => "persistent default",
+        },
+        instance: Some(cfg.permissions.instance.clone()),
+        model,
+        endpoint: if cfg.base_url.scheme_str() == Some("http") {
+            "HTTP (loopback)"
+        } else {
+            "HTTPS"
+        },
+        mode,
+    })
+}
+
+fn origin(cfg: &Config, view: Option<&selection::View>) -> &'static str {
+    let manual = view.is_some_and(|v| v.ask) || cfg.permissions.needs_review();
+    match (view.is_some_and(|v| v.target.is_some()), manual) {
+        (true, true) => "会话临时覆盖，仅人工审批",
+        (true, false) => "会话临时覆盖",
+        (false, true) => "持久默认，仅人工审批",
+        (false, false) => "持久默认",
+    }
+}
+
+fn document(text: &str) -> Result<toml::Table, &'static str> {
+    text.parse()
+        .map_err(|_| "TOML 格式无效，请检查引号和重复字段")
+}
+
+#[cfg(test)]
+fn fields(text: &str) -> Result<(Config, Source), &'static str> {
+    select(&document(text)?)
+}
+
+fn select(table: &toml::Table) -> Result<(Config, Source), &'static str> {
+    let Some(version) = table.get("version") else {
+        return legacy(table);
+    };
+    if version.as_integer() != Some(2) {
+        return Err("仅支持整数版本 2");
+    }
+    allowed(
+        table,
+        &[
+            "version",
+            "agent",
+            "providers",
+            "credentials",
+            "ui",
+            "permissions",
+        ],
+    )?;
+    settings::validate(table)?;
+    let agent = table
+        .get("agent")
+        .and_then(toml::Value::as_table)
+        .ok_or("缺少 agent 表")?;
+    allowed(agent, &["provider", "model"])?;
+    let selected = agent
+        .get("provider")
+        .and_then(toml::Value::as_str)
+        .ok_or("缺少默认提供商")?;
+    let providers = table
+        .get("providers")
+        .and_then(toml::Value::as_table)
+        .ok_or("缺少 providers 表")?;
+    let mut selected_table = None;
+    for (name, value) in providers {
+        if !valid_instance(name) {
+            return Err("提供商实例名无效");
+        }
+        let provider = value.as_table().ok_or("提供商实例须为表")?;
+        allowed(
+            provider,
+            &["protocol", "base_url", "api_key_env", "credential"],
+        )?;
+        if provider.get("protocol").and_then(toml::Value::as_str) != Some("openai-chat") {
+            return Err("仅支持 openai-chat 协议");
+        }
+        if name == selected {
+            selected_table = Some(provider);
+        } else {
+            let (_, local) = address(provider)?;
+            Source::parse(provider, name, local)?;
+        }
+    }
+    resolve(
+        selected,
+        selected_table.ok_or("默认提供商实例不存在")?,
+        agent.get("model").and_then(toml::Value::as_str),
+        table.get("permissions"),
+    )
+}
+
+fn allowed(table: &toml::Table, keys: &[&str]) -> Result<(), &'static str> {
+    if table.keys().any(|k| !keys.contains(&k.as_str())) {
+        return Err("配置含未知字段，请勿写入明文密钥");
+    }
+    Ok(())
+}
+
+fn legacy(table: &toml::Table) -> Result<(Config, Source), &'static str> {
+    if table
+        .get("permissions")
+        .and_then(|v| v.get("trust"))
+        .is_some()
+    {
+        return Err("信任记录需要 v2");
+    }
     if table.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "provider" | "model" | "base_url" | "api_key_env"
+            "provider" | "model" | "base_url" | "api_key_env" | "permissions"
         )
     }) {
-        return Err("仅允许 provider、model、base_url、api_key_env，请勿写入明文密钥");
+        return Err("仅允许 provider、model、base_url、api_key_env、permissions，请勿写入明文密钥");
     }
     let field = |name: &str| table.get(name).and_then(toml::Value::as_str);
     if field("provider") != Some("openai-chat") {
         return Err("请设置 provider = \"openai-chat\"");
     }
-    let model = field("model")
-        .filter(|v| !v.trim().is_empty() && !v.contains(char::is_control))
-        .ok_or("model 必须是非空白且不含控制字符的字符串")?;
-    let (base_url, local) = field("base_url")
-        .and_then(endpoint)
-        .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")?;
-    let api_key = match field("api_key_env") {
-        None if local && !table.contains_key("api_key_env") => None,
-        Some(name) if valid_name(name) => {
-            let key = lookup(name)
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
-                .ok_or("请为 api_key_env 指定的环境变量设置非空密钥，仅允许可见 ASCII 字符")?;
-            Some(key)
-        }
-        _ => return Err("api_key_env 应为环境变量名，仅显式回环 IP 可省略"),
-    };
-    Ok(Config {
-        model: model.to_owned(),
-        base_url,
-        api_key,
-    })
+    resolve("default", table, field("model"), table.get("permissions"))
 }
 
-fn valid_name(name: &str) -> bool {
+fn resolve(
+    instance: &str,
+    table: &toml::Table,
+    model: Option<&str>,
+    rules: Option<&toml::Value>,
+) -> Result<(Config, Source), &'static str> {
+    let model = model
+        .filter(|v| !v.trim().is_empty() && !v.contains(char::is_control))
+        .ok_or("model 必须是非空白且不含控制字符的字符串")?;
+    let (base_url, local) = address(table)?;
+    let mut permissions = super::permissions::Permissions::parse(
+        rules,
+        table
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .ok_or("缺少端点")?,
+        model,
+    )?;
+    let key_name = Source::parse(table, instance, local)?;
+    permissions.instance = instance.into();
+    if let Some(records) = &permissions.trust {
+        if records.is_empty() {
+            permissions.bound = false;
+        } else {
+            let (target, scope) = selection::binding(instance, table, model, rules)?;
+            permissions.bound = selection::trusted(records, instance, &target, &scope);
+        }
+    }
+    Ok((
+        Config {
+            permissions,
+            model: model.to_owned(),
+            base_url,
+            api_key: None,
+        },
+        key_name,
+    ))
+}
+
+fn address(table: &toml::Table) -> Result<(Uri, bool), &'static str> {
+    table
+        .get("base_url")
+        .and_then(toml::Value::as_str)
+        .and_then(endpoint)
+        .ok_or("base_url 须为 HTTPS 或显式回环 IP 的 HTTP 地址，禁止凭据、查询和片段")
+}
+
+fn valid_instance(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+pub(super) fn valid_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -137,7 +457,7 @@ fn valid_name(name: &str) -> bool {
         && bytes.all(|c| c == b'_' || c.is_ascii_alphanumeric())
 }
 
-fn endpoint(text: &str) -> Option<(Uri, bool)> {
+pub(super) fn endpoint(text: &str) -> Option<(Uri, bool)> {
     if text.contains(['?', '#', '\\']) {
         return None;
     }
@@ -272,6 +592,13 @@ mod tests {
         ] {
             assert!(parse(&invalid, |_| panic!("unexpected key lookup")).is_err());
         }
-        assert!(parse(&(text + "api_key_env='MISSING'"), |_| None).is_err());
+        assert!(
+            matches!(parse(&(text + "api_key_env='MISSING'"), |_| None), Err(msg) if msg.contains("环境变量名") && !msg.contains("MISSING"))
+        );
     }
 }
+
+#[cfg(test)]
+mod version_tests;
+
+pub(in crate::agent) mod storage;

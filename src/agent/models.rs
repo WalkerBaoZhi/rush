@@ -341,6 +341,104 @@ pub(crate) fn models(
     };
     discover(cfg, query)
 }
+fn retry<T>(mut operation: impl FnMut() -> nix::Result<T>) -> nix::Result<T> {
+    loop {
+        match operation() {
+            Err(nix::errno::Errno::EINTR) => continue,
+            result => return result,
+        }
+    }
+}
+
+// Some(true) 为独立 Esc，Some(false) 为 EOF。一次读取整批已到达的序列字节。
+fn escape_input(since: &mut Option<Instant>, now: Instant, bytes: Option<&[u8]>) -> Option<bool> {
+    match bytes {
+        Some([]) => return Some(false),
+        Some(data) => {
+            for &byte in data {
+                *since = (byte == 27).then_some(now);
+            }
+        }
+        None if since
+            .is_some_and(|start| now.duration_since(start) >= Duration::from_millis(80)) =>
+        {
+            return Some(true);
+        }
+        None => {}
+    }
+    None
+}
+
+// 仅管理命令在前台监听 Esc，普通 Agent 和非终端输入不参与。
+pub(super) async fn escape() -> io::Result<()> {
+    use nix::poll::{PollFd, PollFlags, poll};
+    use nix::unistd::{getpgrp, tcgetpgrp};
+    use std::os::fd::AsFd;
+    let stdin = io::stdin();
+    if retry(|| tcgetpgrp(&stdin)) != Ok(getpgrp()) {
+        return std::future::pending().await;
+    }
+    let mut editing = crate::editor::Editing::begin()?;
+    let mut since = None;
+    loop {
+        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+        let mut buf = [0; 256];
+        let bytes = if retry(|| poll(&mut fds, 0u16))? != 0 {
+            let n = retry(|| nix::unistd::read(&stdin, &mut buf))?;
+            Some(&buf[..n])
+        } else {
+            None
+        };
+        if let Some(cancel) = escape_input(&mut since, Instant::now(), bytes) {
+            editing.finish()?;
+            if cancel {
+                return Ok(());
+            }
+            return std::future::pending().await;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[test]
+fn foreground_input() {
+    let mut attempts = 0;
+    assert_eq!(
+        retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(nix::errno::Errno::EINTR)
+            } else {
+                Ok(0)
+            }
+        }),
+        Ok(0)
+    );
+    let mut since = None;
+    let start = Instant::now();
+    let later = start + Duration::from_millis(80);
+    for tail in [b"[A".as_slice(), b"OP", b"x"] {
+        assert_eq!(escape_input(&mut since, start, Some(b"\x1b")), None);
+        assert_eq!(escape_input(&mut since, start, Some(tail)), None);
+        assert_eq!(escape_input(&mut since, later, None), None);
+    }
+    assert_eq!(escape_input(&mut since, start, Some(b"\x1b")), None);
+    assert_eq!(escape_input(&mut since, start, None), None);
+    assert_eq!(escape_input(&mut since, later, None), Some(true));
+    assert_eq!(escape_input(&mut since, later, Some(b"")), Some(false));
+}
+
+// 先释放操作持有的输出及终端句柄，再关闭运行时，避免等待阻塞的系统 DNS。
+pub(super) fn foreground(
+    operation: impl FnOnce(&tokio::runtime::Runtime) -> io::Result<u8>,
+) -> io::Result<u8> {
+    let rt = runtime()?;
+    let result = operation(&rt);
+    rt.shutdown_background();
+    crate::terminal::signals(true)?;
+    result
+}
+
 pub(super) fn discover(cfg: Config, query: Query<'_>) -> io::Result<u8> {
     if !matches!(query, Query::Onboard(_)) {
         current(&cfg).map_err(io::Error::other)?;
@@ -353,48 +451,55 @@ pub(super) fn discover(cfg: Config, query: Query<'_>) -> io::Result<u8> {
         return Err(io::Error::other("提供商名称无法安全显示"));
     }
     let deadline = Instant::now() + LIMITS.total;
-    let rt = runtime()?;
-    let mut out = output::stdout(&rt, deadline)?;
-    let result = rt
-        .block_on(async {
-            tokio::select! {
-                biased;
-                _ = tokio::signal::ctrl_c() => Err(Failure::Cancelled),
-                _ = tokio::time::sleep_until(deadline.into()) => Err(Failure::Timeout),
-                result = fetch(&cfg) => result,
-            }
-        })
-        .and_then(|mut page| {
-            let recent = if let Query::List { recent, .. } = query {
-                page.ids
-                    .sort_by_key(|id| recent.iter().position(|m| m == id).unwrap_or(usize::MAX));
-                recent
-            } else {
-                &[]
-            };
-            let (file, render) = match query {
-                Query::Onboard(file) => (file, false),
-                Query::List { file, enhanced, .. } => (file, !enhanced || page.ids.is_empty()),
-                Query::Verify | Query::Doctor { .. } => return Ok(page),
-            };
-            serde_json::to_writer(file, &page)
-                .map_err(|_| Failure::Error("无法传递模型列表".into()))?;
-            if !render {
-                return Ok(page);
-            }
-            let text = page.render(&cfg, recent).map_err(Failure::Error)?;
-            out.write_all(text.as_bytes())
-                .and_then(|_| out.flush())
-                .map_err(|e| match e.kind() {
-                    io::ErrorKind::TimedOut => Failure::Timeout,
-                    io::ErrorKind::Interrupted => Failure::Cancelled,
-                    _ => Failure::Error("模型列表输出失败".into()),
-                })?;
-            Ok(page)
-        });
+    foreground(|rt| discover_on(rt, cfg, query, deadline))
+}
+
+fn discover_on(
+    rt: &tokio::runtime::Runtime,
+    cfg: Config,
+    query: Query<'_>,
+    deadline: Instant,
+) -> io::Result<u8> {
+    let mut out = output::stdout(rt, deadline)?;
+    let result = rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => Ok(Some(Err(Failure::Cancelled))),
+            key = escape(), if matches!(query, Query::List { .. }) => key.map(|_| None),
+            _ = tokio::time::sleep_until(deadline.into()) => Ok(Some(Err(Failure::Timeout))),
+            result = fetch(&cfg) => Ok(Some(result)),
+        }
+    })?;
+    let Some(result) = result else { return Ok(0) };
+    let result = result.and_then(|mut page| {
+        let recent = if let Query::List { recent, .. } = query {
+            page.ids
+                .sort_by_key(|id| recent.iter().position(|m| m == id).unwrap_or(usize::MAX));
+            recent
+        } else {
+            &[]
+        };
+        let (file, render) = match query {
+            Query::Onboard(file) => (file, false),
+            Query::List { file, enhanced, .. } => (file, !enhanced || page.ids.is_empty()),
+            Query::Verify | Query::Doctor { .. } => return Ok(page),
+        };
+        serde_json::to_writer(file, &page)
+            .map_err(|_| Failure::Error("无法传递模型列表".into()))?;
+        if !render {
+            return Ok(page);
+        }
+        let text = page.render(&cfg, recent).map_err(Failure::Error)?;
+        out.write_all(text.as_bytes())
+            .and_then(|_| out.flush())
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => Failure::Timeout,
+                io::ErrorKind::Interrupted => Failure::Cancelled,
+                _ => Failure::Error("模型列表输出失败".into()),
+            })?;
+        Ok(page)
+    });
     drop(out);
-    rt.shutdown_background();
-    crate::terminal::signals(true)?;
     let reason = match result {
         Ok(page)
             if matches!(query, Query::List { .. } | Query::Onboard(_))

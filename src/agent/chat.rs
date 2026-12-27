@@ -18,11 +18,19 @@ pub(super) const LIMITS: Limits = Limits {
     total: Duration::from_secs(180),
 };
 
+pub(super) enum Escape {
+    Disabled,
+    // 跨响应头和各流式分块保留 Esc 判定窗口与 EOF 状态。
+    Listening(std::pin::Pin<Box<dyn Future<Output = io::Result<()>>>>),
+    Cancelled,
+}
+
 pub(super) struct Chat<'a> {
     config: Config,
     client: Client,
     runtime: &'a Runtime,
     interrupt: Signal,
+    pub(super) escape: Escape,
 }
 
 fn network(error: reqwest::Error) -> io::Error {
@@ -84,6 +92,7 @@ impl<'a> Chat<'a> {
             client,
             runtime,
             interrupt,
+            escape: Escape::Disabled,
         })
     }
 
@@ -92,6 +101,16 @@ impl<'a> Chat<'a> {
             tokio::select! {
                 biased;
                 _ = self.interrupt.recv() => Err(io::ErrorKind::Interrupted.into()),
+                key = async {
+                    match &mut self.escape {
+                        Escape::Listening(listener) => listener.await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    key?;
+                    self.escape = Escape::Cancelled;
+                    Err(io::ErrorKind::Interrupted.into())
+                },
                 result = request => result.map_err(network),
             }
         })

@@ -35,7 +35,7 @@ def shell(term='xterm', root=home / "config"):
                           XDG_STATE_HOME=str(home / 'state'))
         os.execv(sys.argv[1], [sys.argv[1]])
 
-    def run(keys=b'', prompt=b'rush> ', timeout=1):
+    def run(keys=b'', prompt=b'rush> ', timeout=4):
         if keys:
             os.write(fd, keys)
         data = b''
@@ -60,6 +60,13 @@ def shell(term='xterm', root=home / "config"):
                 pass
             os.waitpid(pid, 0)
         os.close(fd)
+
+
+if len(sys.argv) > 2 and sys.argv[2] == 'offline_acceptance':
+    from offline_acceptance import check_offline_acceptance
+    config.write_text('history=file\n')
+    check_offline_acceptance(shell, config.with_suffix('.toml'), history)
+    sys.exit(0)
 
 
 if len(sys.argv) > 2 and sys.argv[2] == 'settings':

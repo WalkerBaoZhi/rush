@@ -55,7 +55,7 @@ pub(super) fn binding(
 }
 
 // D9 旧键只有目标摘要，无法枚举其模型。删除后禁止同名实例再匹配旧键。
-fn revoked(instance: &str) -> String {
+pub(super) fn revoked(instance: &str) -> String {
     format!("{}{}", "0".repeat(64), hash(instance))
 }
 

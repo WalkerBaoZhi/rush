@@ -112,7 +112,13 @@ actions=["run_command"]
             if case != 'full':
                 os.write(fd, dict(ask=answer.replace(b'yes', b'ask'), cancel=b'cancel\n',
                               bad=b'yes\n', eof=b'\x04', interrupt=b'\x03').get(case, answer))
+            switched = None
             if case in ('yes', 'ask'):
+                if case == 'yes':
+                    until(rb'yes/N\] > ')
+                    switched = cfg.stat().st_ino
+                    assert switched != inode
+                    os.write(fd, b'yes\n')
                 until(b'SHELL MODE')
                 assert '当前模型：chosen'.encode() in data and data.count('提供商 second'.encode()) >= 3
                 if case == 'ask':
@@ -127,11 +133,13 @@ actions=["run_command"]
                 assert data.count('信任并记住'.encode()) == 1
             assert b'synthetic-secret' not in data and b'SECOND' not in data
             assert termios.tcgetattr(fd) == modes
-            assert (cfg.stat().st_ino != inode) == (case == 'yes')
             if case == 'yes':
+                assert cfg.stat().st_ino != switched
                 assert '[permissions.trust]' in cfg.read_text()
-            elif case not in ('ask','race','full'):
-                assert cfg.read_text() == original
+            else:
+                assert cfg.stat().st_ino == inode
+                if case not in ('ask','race','full'):
+                    assert cfg.read_text() == original
             while True:
                 done, status = os.waitpid(pid, os.WNOHANG)
                 if done:

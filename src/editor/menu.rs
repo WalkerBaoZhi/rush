@@ -18,6 +18,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("@@disconnect", "本地解除认证（@@logout）"),
     ("@@doctor", "检查连接和模型列表，不推理"),
     ("@@doctor --full", "确认费用后验证推理"),
+    ("@@permissions", "离线审核与撤销权限"),
     ("@@models --current", "本地查看当前模型"),
     ("@@models --refresh", "联网刷新模型列表"),
 ];

@@ -97,6 +97,11 @@ def check_models(shell, cfg, history):
                 os.write(run.fd, b'\t')
                 assert not select.select([run.fd], [], [], .05)[0]
                 run(b'\x03')
+            tab(b'@@per', b'missions')
+            tab(b'@@permissions sh', b'ow')
+            tab(b'@@permissions mode f', b'ull')
+            tab(b'@@permissions revoke of', b'fice')
+            tab(b'@@permissions revoke a', b'll')
             tab(b'@@st', b'atus')
             tab(b"@@doc", b"tor")
             tab(b"@@doctor --", b"full")
@@ -123,6 +128,7 @@ def check_models(shell, cfg, history):
             assert b'Tab' in run(b'\n')
             assert history.read_bytes() == before
             configure()
+            tab(b'@@permissions revoke d', b'efault')
             tab(b'@@login d', b'efault')
             tab(b'@@model d', b'efault/')
             cfg.chmod(0o666)

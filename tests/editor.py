@@ -62,6 +62,13 @@ def shell(term='xterm', root=home / "config"):
         os.close(fd)
 
 
+if len(sys.argv) > 2 and sys.argv[2] == 'permissions':
+    from permissions import check_permissions
+    config.write_text('history=file\n')
+    check_permissions(shell, config.with_suffix('.toml'), history)
+    sys.exit(0)
+
+
 if len(sys.argv) > 2 and sys.argv[2] == 'doctor':
     from doctor import check_doctor
     config.write_text('history=file\n')

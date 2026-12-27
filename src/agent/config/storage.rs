@@ -392,6 +392,96 @@ fn scalar(value: &Value, out: &mut String) -> Result<(), &'static str> {
     Ok(())
 }
 
+// 只枚举 Rush 生成的精确名称。显示与删除之间也要检测同名文件替换。
+#[derive(PartialEq)]
+struct Marker {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    safe: bool,
+}
+
+#[derive(PartialEq)]
+pub(super) struct Markers(std::collections::BTreeMap<String, Marker>);
+
+impl Markers {
+    fn scan(dir: &File) -> Result<Self, &'static str> {
+        use std::os::fd::AsRawFd;
+        const ERROR: &str = "无法检查完全权限确认标记";
+        let mut entries = std::collections::BTreeMap::new();
+        for entry in
+            std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(|_| ERROR)?
+        {
+            let Ok(name) = entry.map_err(|_| ERROR)?.file_name().into_string() else {
+                continue;
+            };
+            let Some(id) = name.strip_prefix(".full-") else {
+                continue;
+            };
+            if id.len() != 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                continue;
+            }
+            let m = fstatat(dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| ERROR)?;
+            let safe = m.st_mode & (nix::libc::S_IFMT | 0o7777) == nix::libc::S_IFREG | 0o600
+                && m.st_uid == nix::unistd::geteuid().as_raw()
+                && m.st_nlink == 1;
+            entries.insert(
+                name,
+                Marker {
+                    device: m.st_dev,
+                    inode: m.st_ino,
+                    changed: (m.st_ctime, m.st_ctime_nsec),
+                    safe,
+                },
+            );
+        }
+        Ok(Self(entries))
+    }
+    pub(super) fn summary(&self, stamp: &str) -> String {
+        let current = self.0.get(&format!(".full-{stamp}"));
+        let state = match current {
+            None => "无",
+            Some(m) if m.safe => "有效",
+            _ => "异常",
+        };
+        format!(
+            "持久完全权限确认标记：当前 {state}，历史 {}，异常 {}",
+            self.0.len() - usize::from(current.is_some()),
+            self.0.values().filter(|m| !m.safe).count()
+        )
+    }
+    pub(super) fn count(&self) -> usize {
+        self.0.len()
+    }
+}
+impl Snapshot {
+    pub(super) fn markers(&self) -> Result<Markers, &'static str> {
+        let dir = directory(&self.path).map_err(|_| CONFLICT)?;
+        self.verify(&dir)?;
+        Markers::scan(&dir)
+    }
+    pub(super) fn reset_markers(&self, expected: Markers) -> Result<(), &'static str> {
+        let dir = lock(&self.path)?;
+        self.verify(&dir)?;
+        let current = Markers::scan(&dir)?;
+        if current.0.values().any(|m| !m.safe) {
+            return Err("警告：存在不安全的完全权限确认标记，拒绝删除");
+        }
+        if current != expected {
+            return Err(CONFLICT);
+        }
+        for name in current.0.keys() {
+            unlinkat(&*dir, name.as_str(), UnlinkatFlags::NoRemoveDir)
+                .map_err(|_| "删除确认标记失败，请重新审核")?;
+        }
+        dir.sync_all().map_err(|_| "同步确认标记目录失败")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +545,23 @@ policy='''"check \"quotes\"\nline two"'''
                     .starts_with(b".rush-")
             }));
         }
+    }
+
+    #[test]
+    fn reset_rechecks_markers_and_config() {
+        let f = Fixture::new();
+        let s = f.snapshot();
+        let marker = f.0.join(format!(".full-{}", s.stamp()));
+        File::create(&marker).unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = s.markers().unwrap();
+        fs::rename(&marker, f.0.join("saved")).unwrap();
+        fs::copy(f.0.join("saved"), &marker).unwrap();
+        assert_eq!(s.reset_markers(before), Err(CONFLICT));
+        let before = s.markers().unwrap();
+        fs::write(f.path(), format!("{OLD}# concurrent")).unwrap();
+        assert_eq!(s.reset_markers(before), Err(CONFLICT));
+        assert!(marker.exists());
     }
 
     #[test]

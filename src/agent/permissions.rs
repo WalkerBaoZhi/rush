@@ -16,6 +16,14 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Full => "full",
+        }
+    }
+
     pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
             "ask" => Some(Self::Ask),
@@ -243,7 +251,7 @@ fn trusted(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| {
         m.is_file()
             && m.uid() == nix::unistd::geteuid().as_raw()
-            && m.mode() & 0o777 == 0o600
+            && m.mode() & 0o7777 == 0o600
             && m.nlink() == 1
     })
 }

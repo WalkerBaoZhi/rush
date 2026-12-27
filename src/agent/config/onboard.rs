@@ -30,6 +30,7 @@ use std::{
 use toml::{Table, Value};
 
 mod connection;
+mod permissions;
 mod providers;
 
 enum Stop {
@@ -60,16 +61,26 @@ fn foreground() -> Result<()> {
 }
 
 fn line(title: &str, default: &str) -> Result<String> {
+    timed_line(title, default, None, &mut io::stderr().lock())
+}
+fn timed_line(
+    title: &str,
+    default: &str,
+    deadline: Option<std::time::Instant>,
+    out: &mut impl Write,
+) -> Result<String> {
     let invalid =
         |message: &'static str| Stop::Error(io::Error::new(io::ErrorKind::InvalidInput, message));
     foreground()?;
     let mut tty = File::open("/dev/tty")?;
     let mut edit = Editing::question()?;
-    let mut out = io::stderr().lock();
     write!(out, "{title} [{default}] > ")?;
     let mut input = Vec::new();
     loop {
         foreground()?;
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err("确认超时".into());
+        }
         match poll(&mut [PollFd::new(tty.as_fd(), PollFlags::POLLIN)], 80u16) {
             Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
             Err(e) => return Err(io::Error::from(e).into()),

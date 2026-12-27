@@ -414,8 +414,12 @@ fn resolve(
     let key_name = Source::parse(table, instance, local)?;
     permissions.instance = instance.into();
     if let Some(records) = &permissions.trust {
-        let (target, scope) = selection::binding(instance, table, model, rules)?;
-        permissions.bound = selection::trusted(records, instance, &target, &scope);
+        if records.is_empty() {
+            permissions.bound = false;
+        } else {
+            let (target, scope) = selection::binding(instance, table, model, rules)?;
+            permissions.bound = selection::trusted(records, instance, &target, &scope);
+        }
     }
     Ok((
         Config {

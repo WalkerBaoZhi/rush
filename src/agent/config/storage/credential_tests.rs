@@ -198,6 +198,20 @@ fn session_driver() {
     fs::write(&path, original).unwrap();
     load().disconnect("demo", &mut shell.vault, &ring).unwrap();
     assert!(shell.vault.prepare().unwrap().is_none());
+    // The driver runs in a new session without a controlling terminal.
+    credentials::invalidate();
+    assert_eq!(crate::paths::lookup("D4_ENV").as_deref(), Some("preserved"));
+    assert!(
+        credentials::Source::Env("D4_ENV".into())
+            .resolve(
+                &path,
+                "http://127.0.0.1",
+                "fixture",
+                crate::paths::lookup,
+                None
+            )
+            .is_err()
+    );
 }
 
 #[test]

@@ -1331,3 +1331,26 @@ fn environment_expanded_data_cannot_inject_assignment() {
     assert!(!out.stderr.windows(8).any(|b| b == b"sentinel"));
     check(out, 127, b"", "rush");
 }
+
+#[test]
+fn session_config() {
+    let s = Sandbox::new();
+    let out = s.launch_timed(
+        "/usr/bin/python3",
+        &[
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
+            env!("CARGO_BIN_EXE_rush"),
+            "session_config",
+        ],
+        b"",
+        &[],
+        "25s",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    check(out, 0, b"", "");
+}

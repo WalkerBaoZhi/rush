@@ -213,6 +213,16 @@ impl View {
             ..Self::default()
         }
     }
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        self.stamp == other.stamp
+    }
+
+    pub(crate) fn alternate_provider(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|(name, _)| target(None).is_none_or(|default| default.instance != *name))
+    }
+
     pub(crate) fn fresh(&self) -> bool {
         self.stamp == Self::current().stamp
     }

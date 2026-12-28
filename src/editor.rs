@@ -157,7 +157,7 @@ fn indicator(out: &mut impl Write, mode: Prefix, model: &str, color: bool) -> io
 impl Editor {
     pub fn new() -> Self {
         let mut settings = Settings::load();
-        settings.highlight &= env::var_os("NO_COLOR").is_none();
+        settings.highlight &= crate::paths::var_os("NO_COLOR").is_none();
         let history = History::new(&settings);
         Self {
             settings,
@@ -253,7 +253,7 @@ impl Editor {
                         write!(out, "\x1b[1B\r\x1b[2K\x1b[1A")?;
                     }
                     writeln!(out)?;
-                    if primary && !session.agent_stale && line == b"@@" {
+                    if primary && line == b"@@" {
                         let ui = crate::agent::settings::Ui::load();
                         let choice = menu::management(
                             reader,
@@ -311,11 +311,8 @@ impl Editor {
                 {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         let matches = if primary && mode == Prefix::Config {
-                            if session.agent_stale {
-                                Vec::new()
-                            } else {
-                                completion::candidates(text, session)
-                            }
+                            session.observe_config();
+                            completion::candidates(text, session)
                         } else {
                             candidates(text, session)
                         };
@@ -344,9 +341,12 @@ impl Editor {
                     mode = Prefix::Agent(Mode::Ask);
                 }
                 if previous != mode {
-                    if session.agent_stale || !matches!(mode, Prefix::Agent(_)) {
+                    if mode != Prefix::Shell {
+                        session.observe_config();
+                    }
+                    if !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
-                        color = if session.agent_stale || mode == Prefix::Shell {
+                        color = if mode == Prefix::Shell {
                             shell_color
                         } else {
                             self.settings.highlight && crate::agent::settings::Ui::load().color

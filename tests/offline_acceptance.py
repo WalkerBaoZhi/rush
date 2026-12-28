@@ -1,4 +1,5 @@
 """D18–D21. The Rust Sandbox supplies a private HOME, PATH and outer timeout."""
+from session_config import accept_local
 import json
 import os
 from pathlib import Path
@@ -52,7 +53,7 @@ api_key_env="D18_B"
 
         def receive(index=0, chat=False):
             listener = endpoints[index]
-            conn, _ = listener.accept()
+            conn, _ = accept_local(run, listener)
             conn.settimeout(2)
             with conn.makefile('rb') as stream:
                 path = b'POST /chat/completions' if chat else b'GET /models'

@@ -45,7 +45,7 @@ fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大
 未引用、未转义的词首 # 注释到行末。用分号 ; 顺序执行逻辑链，例如 false; echo $?。
 完整换行结束单元。先检查整个单元的语法，出错返回 2。中断或挂起跳过本单元剩余命令。
 未闭合引号、行尾反斜杠及 |、&&、|| 后可续行。反斜杠续行时空行 Ctrl+D 保留输入，Ctrl+C 取消。\nNAME=值 设置会话变量，NAME=值 命令 仅临时覆盖。export [名称或赋值...] 导出，unset [名称...] 删除。
-export 仅列名称。导出值可被外部程序读取。持久导出环境改变后，请重启 Rush 再使用 Agent 和管理入口。
+export 仅列名称。导出值可被外部程序读取。持久导出环境改变后，Agent 重新核验配置，使用凭据前须重新授权。
 暂不支持命令替换和通配符。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 内置命令: cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
@@ -132,6 +132,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
         )),
     };
     let mut session = Session::default();
+    paths::install(&session.environment);
     if interactive {
         session.jobs.tty = terminal::init()?;
     }
@@ -148,6 +149,12 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
         } else {
             "> "
         };
+        if session.history_stale
+            && let Some(editor) = &mut editor
+        {
+            *editor = editor::Editor::new();
+            session.history_stale = false;
+        }
         session.preview = None;
         let input = if let Some(editor) = &editor {
             editor.read(&mut reader, &mut session, prompt)?
@@ -197,12 +204,8 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
             }
         };
         match input {
-            editor::Input::Config(_) | editor::Input::Agent(..) if session.agent_stale => {
-                eprintln!("rush: 导出环境已变化，请重启 Rush 后再使用 Agent 或管理入口");
-                session.status = 1;
-                continue;
-            }
             editor::Input::Config(line) => {
+                session.observe_config();
                 session.prune(None);
                 if matches!(
                     line.as_slice(),
@@ -238,6 +241,13 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                 continue;
             }
             editor::Input::Agent(task, mode) => {
+                let stale = session.preview.as_ref().is_some_and(|view| !view.fresh());
+                session.observe_config();
+                if stale {
+                    eprintln!("rush: {}", agent::selection::RETRY);
+                    session.status = 1;
+                    continue;
+                }
                 session.prune(None);
                 session.agent(&task, mode);
                 continue;
@@ -291,8 +301,9 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                 {
                     if session.history_stale {
                         editor.history.detach();
+                    } else {
+                        editor.history.record(text);
                     }
-                    editor.history.record(text);
                 }
             }
         }

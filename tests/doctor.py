@@ -1,4 +1,5 @@
 """D13. Only a disposable XDG root and a counting loopback server."""
+from session_config import accept_local
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,7 @@ def check_doctor(shell, cfg, history):
         config = f'provider="openai-chat"\nbase_url="{url}"\nmodel="demo"\napi_key_env="FIXTURE"\n'
 
         def accept(chat=False):
-            conn = sock.accept()[0]
+            conn = accept_local(run, sock)[0]
             conn.settimeout(2)
             with conn.makefile('rb') as f:
                 path = b'POST /chat/completions' if chat else b'GET /models'

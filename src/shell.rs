@@ -26,7 +26,7 @@ pub enum Outcome {
 #[derive(Default)]
 pub struct Session {
     pub environment: Environment,
-    pub agent_stale: bool,
+    observed: Option<View>,
     pub history_stale: bool,
     records: recent::Records,
     pub status: u8,
@@ -46,12 +46,32 @@ enum Stage<'a> {
 }
 
 impl Session {
+    fn invalidate_agent(&mut self) {
+        self.jobs.expire_internal();
+        self.preview = None;
+        self.selection = None;
+        self.listing = None;
+        self.records = Default::default();
+        self.vault = Default::default();
+        self.observed = None;
+        crate::agent::credentials::invalidate();
+    }
+
+    pub fn observe_config(&mut self) {
+        let current = View::current();
+        if self.observed.as_ref().is_some_and(|old| old != &current) {
+            self.invalidate_agent();
+        }
+        self.observed = Some(current);
+    }
+
     pub(crate) fn wizard_job(&mut self, run: impl FnOnce() -> io::Result<u8>) -> io::Result<u8> {
         self.jobs.interruption = None;
         self.launch(std::iter::once(Stage::Wizard(Box::new(run))), false)?;
         Ok(self.status)
     }
     pub(crate) fn saved_default(&mut self) {
+        self.observed = Some(View::current());
         self.preview = None;
         self.selection = None;
         self.listing = None;
@@ -91,6 +111,7 @@ impl Session {
             return Err(io::Error::other("切换未完成"));
         }
         self.selection = plan.validate(reader).map_err(io::Error::other)?;
+        self.observed = Some(View::current());
         self.remember();
         self.preview = None;
         Ok(())
@@ -299,7 +320,12 @@ impl Session {
                 }
                 .or_else(|| self.selection.clone())
                 .unwrap_or_else(View::current);
-                if !view.fresh() {
+                if !view.fresh()
+                    || self
+                        .observed
+                        .as_ref()
+                        .is_some_and(|old| !old.same_snapshot(&view))
+                {
                     return Err(io::Error::other(RETRY));
                 }
                 if matches!(
@@ -394,6 +420,10 @@ impl Session {
                         }
                         if let Some(pipe) = channel {
                             let view = View::receive(pipe)?;
+                            // Vault 交付已逐一核对实例槽位与端点。仅切换视图不改变该绑定。
+                            if delivery.is_none() && view.alternate_provider() {
+                                crate::agent::credentials::invalidate();
+                            }
                             if let Some(query) = query {
                                 return crate::agent::models(delivery, &view, query);
                             }

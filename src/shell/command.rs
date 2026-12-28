@@ -75,7 +75,7 @@ fn split_assignment(bytes: &[u8]) -> Option<(&OsStr, OsString)> {
 }
 
 impl Session {
-    // S3 接入快照前，导出值发生变化后不得继续沿用启动配置和授权。
+    // 这里只更新内存。配置和凭据检查延迟到显式入口。
     pub(super) fn commit_environment(&mut self, next: Environment) {
         // 管道及后台内置在 fork 子进程中运行，不能操作从父会话继承的作业表。
         if self.environment.main_pid != std::process::id() {
@@ -84,12 +84,9 @@ impl Session {
         self.history_stale |= ["HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
             .iter()
             .any(|name| self.environment.exported(name) != next.exported(name));
-        if !self.agent_stale && self.environment.envp() != next.envp() {
-            self.jobs.expire_internal();
-            self.agent_stale = true;
-            self.saved_default();
-            self.records = Default::default();
-            self.vault = Default::default();
+        if self.environment.envp() != next.envp() {
+            crate::paths::install(&next);
+            self.invalidate_agent();
         }
         self.environment = next;
     }

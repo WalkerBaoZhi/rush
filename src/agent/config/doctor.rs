@@ -32,7 +32,8 @@ fn checked(
         .resolve(
             &path,
             &cfg.permissions.raw_endpoint,
-            |k| std::env::var(k).ok(),
+            &cfg.model,
+            crate::paths::lookup,
             delivery,
         )
         .map_err(|e| format!("凭据检查失败（{auth}），{e}"))?
@@ -71,6 +72,9 @@ pub(in crate::agent) fn run(
 ) -> io::Result<u8> {
     let (cfg, auth) = checked(view, delivery)
         .map_err(|e| io::Error::other(format!("本地配置或凭据诊断失败，{e}")))?;
+    if !view.fresh() {
+        return Err(io::Error::other(selection::RETRY));
+    }
     models::foreground(|rt| diagnose(rt, cfg, auth, full))
 }
 

@@ -1,4 +1,5 @@
 """D6 uses only a loopback listener and disposable XDG roots."""
+from session_config import accept_local
 import json
 import os
 from pathlib import Path
@@ -79,7 +80,7 @@ def check_onboard(shell, history):
         def request(auth=None, code=200, body=b'{"data":[{"id":"first"},{"id":"chosen"}]}',
                     chat=False, command=b'yes\n', path=b''):
             os.write(run.fd, command)
-            with sock.accept()[0] as conn, conn.makefile('rb') as stream:
+            with accept_local(run, sock)[0] as conn, conn.makefile('rb') as stream:
                 conn.settimeout(2)
                 method = b'POST /chat/completions' if chat else b'GET '+path+b'/models'
                 assert stream.readline().startswith(method+b' ')
@@ -151,9 +152,10 @@ def check_onboard(shell, history):
                         request(command=b'@@providers use second first\n')
                         run()
                         status(0)
-                        request(key, command=b'@@provider use local chosen\n')
-                        assert key not in run()
-                        status(0)
+                        # 外部重写配置后，不再向原实例交付失效的会话临时凭据。
+                        denied = run(b'@@provider use local chosen\n')
+                        assert key not in denied and not select.select([sock], [], [], 0)[0]
+                        status(1)
                         request(command=b'@@providers use second chosen\n')
                         run()
                         status(0)
@@ -465,12 +467,12 @@ deny=["run_command"]
                 assert not root.exists()
             begin()
             os.write(run.fd, b'yes\n')
-            with sock.accept()[0]:
+            with accept_local(run, sock)[0]:
                 run(b'\x03')
             status(130)
             begin(endpoint=url.replace('http:', 'https:'))
             os.write(run.fd, b'yes\n')
-            with sock.accept()[0] as conn:
+            with accept_local(run, sock)[0] as conn:
                 conn.settimeout(2)
                 assert conn.recv(4096).startswith(b'\x16')
                 conn.sendall(b'HTTP/1.1 200 OK\r\n\r\n')

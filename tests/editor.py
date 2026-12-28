@@ -38,7 +38,8 @@ def shell(term='xterm', root=home / "config"):
     def run(keys=b'', prompt=b'rush> ', timeout=4):
         if keys:
             os.write(fd, keys)
-        data = b''
+        data = getattr(run, 'pending', b'')
+        run.pending = b''
         end = time.monotonic() + timeout
         while not data.endswith(prompt):
             assert select.select([fd], [], [], max(0, end-time.monotonic()))[0], data
@@ -61,6 +62,11 @@ def shell(term='xterm', root=home / "config"):
             os.waitpid(pid, 0)
         os.close(fd)
 
+
+if len(sys.argv) > 2 and sys.argv[2] == "session_config":
+    from session_config import check_session
+    check_session(shell, home)
+    sys.exit(0)
 
 if len(sys.argv) > 2 and sys.argv[2] == 'offline_acceptance':
     from offline_acceptance import check_offline_acceptance
@@ -192,7 +198,7 @@ with shell() as run:
     run(b'export PERSIST="line\nsentinel"\n')
     run(b'probe still-local\n')
     assert history.read_text().endswith('probe still-local\n')
-    run(b'export XDG_STATE_HOME=/missing\n')
+    run(b'export XDG_STATE_HOME="$HOME/newstate"\n')
     run(b'probe detached\n')
 assert history.read_text() == 'probe saved\nprobe still-local\n'
 history.write_text('probe saved\n')
@@ -337,12 +343,6 @@ with socket.socket() as sock:
                 run(b'LOCAL=1; export FUTURE; unset FUTURE\n')
                 assert b'result:ok\r\n' in run(b'LOCAL=2 probe ok\n')
                 run(b'export HOME=/missing\n')
-                run(b'@blocked\n')
-                assert b'result:1\r\n' in run(b'probe $?\n')
-                run(b'@@\n')
-                assert b'result:1\r\n' in run(b'probe $?\n')
-                run(b'@@model \t\n')
-                assert b'result:1\r\n' in run(b'probe $?\n')
         assert not select.select([sock, fd], [], [], 0)[0]
         cfg.read_bytes()
         slot.read_bytes()

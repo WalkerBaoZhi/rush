@@ -1,15 +1,14 @@
 //! 只从用户配置目录加载。错误中不包含 TOML 原文、端点或密钥值。
-use crate::paths::location;
+use crate::paths::{location, walk};
 use http::Uri;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::geteuid;
-use std::env;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::Path;
 
 // 与编辑器的配置读取上限一致。即使文件在读取期间增长也要限制读取量。
 const MAX_BYTES: u64 = 65536;
@@ -32,7 +31,7 @@ pub(super) fn load(
 ) -> Result<Config, String> {
     let path = location("XDG_CONFIG_HOME", ".config", "config.toml")
         .ok_or("请设置绝对路径 XDG_CONFIG_HOME 或 HOME")?;
-    load_checked(&path, |name| env::var(name).ok(), delivery, view)
+    load_checked(&path, crate::paths::lookup, delivery, view)
 }
 
 #[cfg(test)]
@@ -57,8 +56,17 @@ fn load_checked(
         return Err(selection::RETRY.into());
     }
     let (mut cfg, source) = selection::effective(document(&text)?, view)?;
-    if let Some(value) = source.resolve(path, &cfg.permissions.raw_endpoint, lookup, delivery)? {
+    if let Some(value) = source.resolve(
+        path,
+        &cfg.permissions.raw_endpoint,
+        &cfg.model,
+        lookup,
+        delivery,
+    )? {
         cfg.api_key.replace(value);
+    }
+    if view.is_some_and(|v| !v.fresh()) {
+        return Err(selection::RETRY.into());
     }
     if cfg.permissions.mode == super::Mode::Full && view.is_none() {
         cfg.permissions.consent = Some(path.with_file_name(format!(".full-{name}")));
@@ -73,61 +81,6 @@ fn read(path: &Path) -> io::Result<(String, std::fs::Metadata)> {
 fn directory(path: &Path) -> io::Result<File> {
     walk(path, false)
 }
-fn walk(path: &Path, create: bool) -> io::Result<File> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("配置路径无效"))?;
-    let user = geteuid().as_raw();
-    let mut dir = File::open("/")?;
-    let root_owner = dir.metadata()?.uid();
-    let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    // 逐层持有目录描述符，避免检查过的路径被替换为链接。
-    let mut components = parent.components().peekable();
-    while let Some(component) = components.next() {
-        let name = match component {
-            Component::RootDir => continue,
-            Component::Normal(name) => name,
-            _ => return Err(io::Error::other("配置目录路径不可包含 ..")),
-        };
-        let open = || {
-            openat(
-                &dir,
-                name,
-                flags | OFlag::O_PATH | OFlag::O_DIRECTORY,
-                Mode::empty(),
-            )
-        };
-        dir = match open() {
-            Err(nix::errno::Errno::ENOENT) if create => {
-                match nix::sys::stat::mkdirat(&dir, name, Mode::S_IRWXU) {
-                    Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                open()?
-            }
-            other => other.map_err(|e| {
-                io::Error::new(
-                    io::Error::from(e).kind(),
-                    format!("请检查配置目录是否存在且不含符号链接（{e}）"),
-                )
-            })?,
-        }
-        .into();
-        let meta = dir.metadata()?;
-        let owner = meta.uid();
-        // 容器中根目录属主可能映射为其他 UID。允许带 sticky 位的系统临时目录。
-        let system = components.peek().is_some() && owner == root_owner;
-        if (owner != user && !system)
-            || (meta.mode() & 0o022 != 0 && !(system && meta.mode() & 0o1000 != 0))
-        {
-            return Err(io::Error::other(
-                "配置目录属主或权限不安全，请检查目录写权限",
-            ));
-        }
-    }
-    Ok(dir)
-}
-
 fn read_at(dir: &File) -> io::Result<(String, std::fs::Metadata)> {
     let user = geteuid().as_raw();
     let flags = OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -182,7 +135,13 @@ fn authenticate(
     delivery: Option<Delivery>,
 ) -> Result<Config, &'static str> {
     let (mut config, source) = fields(text)?;
-    if let Some(value) = source.resolve(path, &config.permissions.raw_endpoint, lookup, delivery)? {
+    if let Some(value) = source.resolve(
+        path,
+        &config.permissions.raw_endpoint,
+        &config.model,
+        lookup,
+        delivery,
+    )? {
         config.api_key.replace(value);
     }
     Ok(config)

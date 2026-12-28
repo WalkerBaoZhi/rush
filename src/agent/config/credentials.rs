@@ -9,10 +9,41 @@ use std::{
 };
 use toml::Table;
 
+// 代次变化后，所有携带凭据的请求都需要当前前台的一次性授权。
+// 子进程中的批准不写回父会话，切回早先的目标也不能恢复旧授权。
+thread_local! {
+    static CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn invalidate() {
+    CHANGED.set(true);
+}
+
+pub(in crate::agent) fn changed() -> bool {
+    CHANGED.get()
+}
+
+pub(in crate::agent) fn target(endpoint: &str) -> Result<String, &'static str> {
+    let (uri, _) = super::endpoint(endpoint).ok_or(BAD)?;
+    let authority = uri.authority().ok_or(BAD)?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, endpoint.as_bytes());
+    let id: String = digest
+        .as_ref()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!(
+        "{}://{} 路径已隐藏，端点摘要 {id}",
+        uri.scheme_str().ok_or(BAD)?,
+        authority
+    ))
+}
+
 pub(super) const LIMIT: usize = 1024;
 pub(super) const BAD: &str = "凭据不可用或格式无效";
 pub(super) const CHOOSE: &str = "系统密钥环不可用（缺少桌面会话或内核不允许访问），请显式选择环境变量、独立 0600 文件或会话临时凭据";
-const ENV_ERROR: &str = "api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请在启动 Rush 前导出该变量，值须非空且仅含可见 ASCII 字符";
+const ENV_ERROR: &str = "api_key_env 请填环境变量名（如 RUSH_API_KEY），请勿填入密钥本身。请导出该变量，值须非空且仅含可见 ASCII 字符";
 
 #[derive(PartialEq)]
 pub(in crate::agent) enum Source {
@@ -64,9 +95,11 @@ impl Source {
         self,
         path: &Path,
         endpoint: &str,
+        model: &str,
         lookup: impl FnOnce(&str) -> Option<String>,
         delivery: Option<Delivery>,
     ) -> Result<Option<String>, &'static str> {
+        let auth = self.label();
         let mut value = match self {
             Self::Anonymous => return Ok(None),
             Self::Env(name) => {
@@ -75,7 +108,7 @@ impl Source {
                     wipe(&mut v);
                     return Err(ENV_ERROR);
                 }
-                return Ok(Some(v));
+                Value(v)
             }
             Self::File(slot) => storage::read_value(path, &slot)?,
             Self::Keyring(slot) => System.get(&slot)?.ok_or(BAD)?,
@@ -87,6 +120,19 @@ impl Source {
                 read_value(pipe)?
             }
         };
+        if changed() {
+            if endpoint.contains(&value.0) || model.contains(&value.0) {
+                return Err(BAD);
+            }
+            let before = selection::View::current();
+            super::onboard::authorize(&format!(
+                "主模型凭据重新授权（{auth}），仅本次发送至 {}",
+                target(endpoint)?
+            ))?;
+            if !before.fresh() {
+                return Err(selection::RETRY);
+            }
+        }
         Ok(Some(std::mem::take(&mut value.0)))
     }
 }

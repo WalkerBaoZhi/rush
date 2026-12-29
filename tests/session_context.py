@@ -1,0 +1,212 @@
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import termios
+
+
+def event(delta, finish):
+    data = dict(choices=[dict(index=0, delta=delta, finish_reason=finish)])
+    return (b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: '
+            + json.dumps(data).encode() + b'\n\ndata: [DONE]\n\n')
+
+
+def check_context(shell, config, history):
+    root = Path.cwd()
+    sub = root / 'sub'
+    sub.mkdir()
+    (root / 'echo').symlink_to('/bin/echo')
+    read_fd, write_fd = os.pipe()
+    baseline = {}
+    for n in os.listdir('/proc/self/fd'):
+        if int(n) > 2:
+            try:
+                if os.get_inheritable(int(n)):
+                    baseline[n] = os.readlink('/proc/self/fd/' + n)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+    check = root / 'inspect_state'
+    check.write_text(f"""#!/usr/bin/python3
+import os
+baseline = {baseline!r}
+assert not any('CONTEXT' in k or 'RECENT_COMMANDS' in k or 'LAST_STATUS' in k for k in os.environ)
+for n in os.listdir('/proc/self/fd'):
+    if int(n) > 2:
+        try:
+            target = os.readlink('/proc/self/fd/' + n)
+        except FileNotFoundError:
+            continue
+        assert baseline.get(n) == target, (n, target, baseline)
+print('isolated')
+""")
+    check.chmod(0o700)
+    try:
+        leaked = subprocess.run([check], pass_fds=(read_fd,), capture_output=True, timeout=2)
+        assert leaked.returncode != 0 and b'pipe:[' in leaked.stderr, leaked
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    config.write_text('history=file\n')
+    with shell() as run:
+        run()
+        run(b'echo prior-session\n')
+    assert 'prior-session' in history.read_text()
+    cfg = config.with_suffix('.toml')
+    version = '1'*32
+    key = 'fixture-819'
+    slot = cfg.parent / f'credential-chosen-{version}'
+    slot.write_text(key)
+    slot.chmod(0o600)
+    cfg.parent.chmod(0o700)
+    with socket.socket() as server:
+        server.bind(('127.0.0.1', 0))
+        server.listen()
+        server.settimeout(3)
+        url = f'http://127.0.0.1:{server.getsockname()[1]}/v1'
+        base = f'''version=2
+[agent]
+provider="chosen"
+model="fixture"
+[providers.chosen]
+protocol="openai-chat"
+base_url="{url}"
+credential="file:{version}"
+'''
+        cfg.write_text(base)
+        cfg.chmod(0o600)
+        libc = ctypes.CDLL(None)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        assert fd >= 0
+        for path in (cfg, slot):
+            assert libc.inotify_add_watch(fd, os.fsencode(path), 0x21) >= 0
+
+        def idle():
+            assert not select.select([server, fd], [], [], 0)[0]
+
+        def request(reply):
+            with server.accept()[0] as conn, conn.makefile('rb') as stream:
+                conn.settimeout(2)
+                assert stream.readline().startswith(b'POST ')
+                headers = dict(line.lower().split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
+                raw = stream.read(int(headers[b'content-length']))
+                assert key.encode() not in raw and b'prior-session' not in raw
+                conn.sendall(reply)
+                return json.loads(raw)
+
+        answer = event(dict(content='finished'), 'stop')
+        for args in [['-a', '修一下'], ['帮我检查状态']]:
+            with subprocess.Popen([sys.argv[1], *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))) as p:
+                assert 'tools' not in request(answer)
+                assert p.communicate(timeout=3)[0].strip() == b'finished' and p.returncode == 0
+        os.read(fd, 4096)
+        name = 'session_context'
+        call = dict(index=0, id='ctx', type='function', function=dict(name=name, arguments='{}'))
+        for case in ('filtered', 'assignment', 'cleared', 'invalid', 'approve', 'reject', 'cancel',
+                     'text', 'forged', 'auto', 'missing', 'deny', 'secret', key):
+            filtering = case in ('filtered', 'assignment')
+            cwd = root if filtering or case == 'cleared' else sub
+            if case in ('secret', key):
+                (sub / case).mkdir()
+            if case == 'invalid':
+                os.mkdir(os.fsencode(sub) + b'/bad-\xff')
+            if filtering or case in ('auto', 'missing', 'deny'):
+                cfg.write_text(base + f'''
+[permissions.auto]
+workspace="{cwd}"
+endpoint="{url}"
+model="fixture"
+allow=["session_context"]
+send_results={json.dumps([] if case == 'missing' else [name])}
+deny={json.dumps([name] if case == 'deny' else [])}
+fallback="deny"
+''')
+            else:
+                cfg.write_text(base)
+            os.read(fd, 4096)
+            ask = case in ('approve', 'reject', 'cancel')
+            with shell('xterm' if ask else 'dumb') as run:
+                run()
+                saved = termios.tcgetattr(run.fd)
+                if cwd == root:
+                    run(b'echo ok\n')
+                else:
+                    run(b'cd sub\n')
+                    run(b'false\n')
+                idle()
+                if case == 'invalid':
+                    run(b'cd bad-*\n')
+                if case == 'assignment':
+                    run(b' echo hidden\n')
+                    run(b'@@status\n')
+                    run(b'TOKEN' + b'=placeholder-999 false\n')
+                if case == 'filtered':
+                    for line in ['echo a | /bin/cat', 'if true; then echo a; fi',
+                                 'echo $(echo hidden)', 'echo `echo hidden`', 'EXPORT X=1',
+                                 'Unset X', 'Alias x', 'UNALIAS x', ' echo hidden',
+                                 'X=1 false', 'TOKEN' + '=placeholder-999 false', '@@status']:
+                        run((line+'\n').encode())
+                if case == 'cleared':
+                    run(b'export X=changed\n')
+                if case in ('secret', key):
+                    run(f'cd {case}\n'.encode())
+                os.write(run.fd, '@修一下'.encode() + (b'\x1b[Z' if ask else b'') + b'\n')
+                if case == 'cleared':
+                    assert '重新授权'.encode() in run(prompt=b'[yes/N] > ')
+                    os.write(run.fd, b'yes\n')
+                if case == 'invalid':
+                    first = request(answer)
+                    assert 'tools' not in first, first
+                    assert b'finished' in run()
+                    os.read(fd, 4096)
+                    idle()
+                    continue
+                proposal = call
+                if case == 'forged':
+                    args = json.dumps(dict(program='/usr/bin/ls', args=['-1']))
+                    proposal = dict(call, function=dict(name='run_command', arguments=args))
+                first = request(answer if case == 'text' else event(dict(tool_calls=[proposal]), 'tool_calls'))
+                assert [t['function']['name'] for t in first['tools']] == [name]
+                assert str(sub) not in json.dumps(first) and 'last_status' not in json.dumps(first)
+                assert first['messages'][1:] == [dict(role='user', content='修一下')]
+                if case in ('approve', 'reject', 'cancel', 'cleared'):
+                    buf = b''
+                    while not (m := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
+                        assert select.select([run.fd], [], [], 3)[0], buf
+                        buf += os.read(run.fd, 4096)
+                    assert str(cwd).encode() in buf and b'fake-secret' not in buf
+                    os.write(run.fd, {'reject': b'\n', 'cancel': b'\x03'}.get(case, m[0].replace(b'\r', b'')))
+                success = filtering or case in ('approve', 'auto', 'cleared')
+                if success:
+                    msg = request(answer)['messages'][-1]
+                    assert msg['role'] == 'tool'
+                    commands = [dict(command='cd sub', cwd=str(root), status=0),
+                                dict(command='false', cwd=str(sub), status=1)]
+                    if filtering:
+                        commands = [dict(command='echo ok', cwd=str(root), status=0)]
+                    elif case == 'cleared':
+                        commands = []
+                    last = 0 if case in ('filtered', 'cleared') else 1
+                    assert json.loads(msg['content']) == dict(
+                        cwd=str(cwd), last_status=last, recent_commands=commands), msg
+                success |= case == 'text'
+                output = run()
+                assert termios.tcgetattr(run.fd) == saved
+                assert (b'finished' in output) == success, output
+                if case == 'reject':
+                    assert '拒绝 外发'.encode() in output
+                os.read(fd, 4096)
+                status = 0 if success else 130 if case == 'cancel' else 1
+                assert f'result:{status}'.encode() in run(b'probe $?\n'), case
+                assert (str(sub / case if case in ('secret', key) else cwd)+'\r\n').encode() in run(b'pwd\n')
+                assert b'isolated' in run(b'inspect_state\n')
+                idle()
+            idle()
+        os.close(fd)

@@ -28,6 +28,7 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    pub context: crate::context::Context,
     depth: usize,
     nested: bool,
     capturing: bool,
@@ -55,6 +56,7 @@ enum Stage<'a> {
 
 impl Session {
     fn invalidate_agent(&mut self) {
+        self.context = Default::default();
         self.jobs.expire_internal();
         self.preview = None;
         self.selection = None;
@@ -531,6 +533,9 @@ impl Session {
                 delivery = self.vault.prepare_for(&view)?;
                 channel = Some(view.pipe()?);
             }
+            // 仅内部前台任务通过 fork 继承快照，不占用参数、环境或描述符。
+            let context =
+                matches!(stage, Stage::Agent(_)).then(|| self.context.snapshot(self.status));
             let cmd = match stage {
                 Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
                 Stage::Wizard(run) => {
@@ -633,7 +638,7 @@ impl Session {
                             }
                             let args = cmd.argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
                             return crate::run(args, |task, mode| {
-                                crate::agent::foreground(task, mode, delivery, Some(view))
+                                crate::agent::foreground(task, mode, delivery, Some(view), context)
                             });
                         }
                         Ok(self.run_stage(streams, cmd, false).0)
@@ -861,4 +866,25 @@ fn block_exit_restores_streams() -> io::Result<()> {
     assert_eq!(session.status, 9);
     assert_eq!(before, streams());
     Ok(())
+}
+
+#[test]
+fn export_invalidates_pending_and_completed_context() {
+    let mut session = Session::default();
+    session.context.begin(b"false");
+    session.context.finish(1);
+    assert_eq!(
+        session.context.snapshot(1)["recent_commands"][0]["status"],
+        1
+    );
+    session.context.begin(b"true");
+    let mut next = session.environment.clone();
+    next.set(OsStr::new("RUSH_TEST_EXPORT_R2"), "updated".into(), true)
+        .unwrap();
+    session.commit_environment(next);
+    session.context.finish(0);
+    assert_eq!(
+        session.context.snapshot(0)["recent_commands"],
+        serde_json::json!([])
+    );
 }

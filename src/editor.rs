@@ -191,6 +191,9 @@ impl Editor {
         let mut escape = Vec::new();
         let stdin = io::stdin();
         loop {
+            if terminal::closing() {
+                return Ok(Input::Eof);
+            }
             session.jobs.refresh();
             if terminal::interrupted() {
                 writeln!(out, "^C")?;

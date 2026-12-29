@@ -1,4 +1,5 @@
 """Linux controlling-PTY checks. Invoked by cargo test in a temporary cwd."""
+import ctypes
 import os
 import pty
 import select
@@ -204,3 +205,68 @@ finally:
                 pass
         os.waitpid(pid, 0)
     os.close(tty)
+
+# Adopt any leaks so a failed assertion can still clean the entire fixture.
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+
+
+def kids(p):
+    return list(map(int, Path(f'/proc/{p}/task/{p}/children').read_text().split()))
+
+
+def tree(p):
+    return [p] + [q for c in kids(p) for q in tree(c)]
+
+
+block = b'for i in a b; do true $(/bin/sleep 30); done'
+for mode in ['dumb', 'xterm', 'foreground', signal.SIGINT, signal.SIGTSTP,
+             signal.SIGTERM, signal.SIGHUP]:
+    pid, tty = pty.fork()
+    if not pid:
+        os.execve(sys.argv[1], [sys.argv[1]], dict(os.environ, TERM='xterm' if mode == 'xterm' else 'dumb'))
+    try:
+        prompt()
+        if mode == 'dumb':
+            send(b'for i in a; do /bin/sleep 30; done | /bin/cat\n')
+            group = foreground()
+            until(lambda: kids(group) and Path(f'/proc/{kids(group)[0]}/comm').read_text().strip() == 'sleep')
+            child = kids(group)[0]
+            os.killpg(group, signal.SIGTSTP)
+            assert b'Stopped' in prompt()
+            send(b'fg\n')
+            assert foreground() == group
+            until(lambda: Path(f'/proc/{child}/stat').read_text().split()[2] == 'S')
+            os.kill(child, signal.SIGTERM)
+            prompt()
+            assert not children()
+        send(block + b' &\n')
+        prompt()
+        until(lambda: len(tree(pid)) == 4)
+        bg = children()[0]
+        assert os.getpgid(tree(bg)[-1]) != bg
+        if mode == 'foreground':
+            os.killpg(bg, signal.SIGSTOP)
+        if mode not in ('dumb', 'xterm'):
+            send(block + b' | /bin/cat\n')
+            until(lambda: len(tree(pid)) == 8)
+        if isinstance(mode, int):
+            group = os.tcgetpgrp(tty)
+            assert group != pid
+            gone = set(tree(pid)) - set(tree(bg)) - {pid}
+            os.killpg(group, mode)
+            prompt()
+            until(lambda: all(not Path(f'/proc/{p}').exists() for p in gone
+                              if mode != signal.SIGTSTP or p not in children()))
+        os.close(tty)
+        tty = None
+        until(lambda: os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+        status = os.waitpid(pid, 0)[1]
+        assert os.waitstatus_to_exitcode(status) in (0, 1, 129, 130, 143, 148), status
+        assert not kids(os.getpid()), (mode, kids(os.getpid()))
+    finally:
+        if tty is not None:
+            os.close(tty)
+        while pending := kids(os.getpid()):
+            for p in pending:
+                os.kill(p, signal.SIGKILL)
+                os.waitpid(p, 0)

@@ -82,7 +82,7 @@ impl Session {
         } else {
             None
         };
-        let _signals = terminal::CaptureSignals::install().map_err(failure)?;
+        let _signals = terminal::CaptureSignals::install(self.nested && owner).map_err(failure)?;
         let (mut reader, writer) = io::pipe().map_err(failure)?;
         let (mut report, mut notify) = io::pipe().map_err(failure)?;
         for fd in [&reader, &report] {
@@ -175,6 +175,13 @@ impl Session {
                 }
                 Ok(_) => break,
             }
+        }
+        if grouped && result.is_err() {
+            // 组长退出后，同组后代由最近的子收割器接管。
+            while matches!(
+                waitpid(Pid::from_raw(-pid.as_raw()), None),
+                Ok(_) | Err(Errno::EINTR)
+            ) {}
         }
         result
     }

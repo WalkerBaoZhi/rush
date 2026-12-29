@@ -20,8 +20,36 @@ extern "C" fn interrupt(_: i32) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
+static CLOSING: AtomicBool = AtomicBool::new(false);
+extern "C" fn close_session(_: i32) {
+    CLOSING.store(true, Ordering::Relaxed);
+}
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::Relaxed)
+}
+
+pub fn subreaper() -> nix::Result<()> {
+    tolerate(nix::sys::prctl::set_child_subreaper(true))
+}
+
+fn tolerate(result: nix::Result<()>) -> nix::Result<()> {
+    match result {
+        Err(Errno::EPERM | Errno::EINVAL | Errno::ENOSYS | Errno::EACCES) => Ok(()),
+        other => other,
+    }
+}
+
+#[test]
+fn restricted_subreaper() {
+    use Errno::*;
+    for e in [EPERM, EINVAL, ENOSYS, EACCES] {
+        assert_eq!(tolerate(Err(e)), Ok(()));
+    }
+    assert_eq!(tolerate(Err(EIO)), Err(EIO));
+}
+
 pub fn interrupted() -> bool {
-    INTERRUPTED.swap(false, Ordering::Relaxed)
+    closing() || INTERRUPTED.swap(false, Ordering::Relaxed)
 }
 
 pub fn catch_interrupt() -> nix::Result<()> {
@@ -38,9 +66,13 @@ pub fn catch_interrupt() -> nix::Result<()> {
 }
 
 pub fn signals(child: bool) -> nix::Result<()> {
-    for sig in [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE] {
+    for sig in [
+        SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE, SIGHUP, SIGTERM,
+    ] {
         let handler = if child {
             SigHandler::SigDfl
+        } else if matches!(sig, SIGHUP | SIGTERM) {
+            SigHandler::Handler(close_session)
         } else if sig == SIGINT {
             SigHandler::Handler(interrupt)
         } else {
@@ -62,6 +94,7 @@ pub fn init() -> nix::Result<bool> {
         Ok(group) if group != getpgrp() => return Err(Errno::EPERM),
         _ => {}
     }
+    subreaper()?;
     signals(false)?;
     if getpgrp() != getpid() {
         setpgid(getpid(), getpid())?;
@@ -115,13 +148,18 @@ pub fn stopped() -> bool {
 
 pub struct CaptureSignals(Vec<(signal::Signal, SigAction)>);
 impl CaptureSignals {
-    pub fn install() -> nix::Result<Self> {
+    pub fn install(nested: bool) -> nix::Result<Self> {
         let mut guard = Self(Vec::new());
         stopped();
         for (sig, handler) in [
             (SIGINT, interrupt as extern "C" fn(i32)),
             (SIGTSTP, stop_capture),
+            (SIGHUP, interrupt),
+            (SIGTERM, interrupt),
         ] {
+            if !nested && matches!(sig, SIGHUP | SIGTERM) {
+                continue;
+            }
             let action = SigAction::new(
                 SigHandler::Handler(handler),
                 SaFlags::empty(),

@@ -14,6 +14,7 @@ pub struct Job {
     pub name: String,
     pub internal: bool,
     pub capture: bool,
+    pub nested: bool,
     live: BTreeMap<Pid, Option<Signal>>,
     last: Option<Pid>,
     status: u8,
@@ -191,6 +192,9 @@ impl Jobs {
             }
             drop(gate);
             while !job.live.is_empty() {
+                if self.tty && crate::terminal::closing() {
+                    return Ok(129);
+                }
                 if let Some(sig) = job.stopped() {
                     if self.tty {
                         job.modes = Some(tcgetattr(crate::terminal::tty()?)?);
@@ -203,7 +207,18 @@ impl Jobs {
                     job.terminate();
                     return Ok(128 + sig as u8);
                 }
-                match waitpid(None, Some(Flag::WUNTRACED | Flag::WCONTINUED)) {
+                // 组内执行器恢复后继续等退出，跳过 Ctrl+Z 留下的停止事件。
+                let flags = if self.tty {
+                    Flag::WUNTRACED | Flag::WCONTINUED | Flag::WNOHANG
+                } else if !job.nested || job.capture {
+                    Flag::WUNTRACED | Flag::WCONTINUED
+                } else {
+                    Flag::empty()
+                };
+                match waitpid(None, Some(flags)) {
+                    Ok(Event::StillAlive) => {
+                        std::thread::sleep(std::time::Duration::from_millis(2))
+                    }
                     Ok(event) => {
                         if !job.update(event) {
                             self.record(event);
@@ -217,7 +232,9 @@ impl Jobs {
         })();
         match result {
             Ok(status) => {
-                self.interruption = if job.stopped().is_some() {
+                self.interruption = if crate::terminal::closing() {
+                    Some(crate::shell::Outcome::Interrupted)
+                } else if job.stopped().is_some() {
                     Some(crate::shell::Outcome::Stopped)
                 } else {
                     job.interrupted.map(|_| crate::shell::Outcome::Interrupted)
@@ -293,12 +310,13 @@ impl Drop for Jobs {
     fn drop(&mut self) {
         self.refresh();
         // 先给作业处理挂断和自行清理的机会，挂起的作业需先恢复才能处理信号。
-        for group in self
+        let mut groups: Vec<_> = self
             .entries
             .values()
             .filter(|job| !job.live.is_empty())
             .filter_map(|job| job.group)
-        {
+            .collect();
+        for &group in &groups {
             for signal in [SIGHUP, SIGCONT] {
                 if let Err(e) = killpg(group, signal)
                     && e != Errno::ESRCH
@@ -307,15 +325,20 @@ impl Drop for Jobs {
                 }
             }
         }
-        for _ in 0..10 {
-            if self.entries.values().all(|job| job.live.is_empty()) {
+        for _ in 0..40 {
+            self.refresh();
+            groups.retain(|&g| killpg(g, None) != Err(Errno::ESRCH));
+            if groups.is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
-            self.refresh();
         }
-        for job in self.entries.values_mut() {
-            job.terminate();
+        for group in groups {
+            let _ = killpg(group, SIGKILL);
+            while matches!(
+                waitpid(Pid::from_raw(-group.as_raw()), None),
+                Ok(_) | Err(Errno::EINTR)
+            ) {}
         }
     }
 }

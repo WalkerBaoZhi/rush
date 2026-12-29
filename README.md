@@ -71,6 +71,8 @@ rush> @@doctor --full
 
 开发版 R1 支持 `rush '帮我添加清华的软件源'`。单参数先查本地同名程序，明确的自然语言会发送到配置端点。歧义输入在前台终端询问，无交互条件时返回 2。需要确保只运行程序时用 `rush -- '修一下'`。详见[单参数分发](docs/guide.md#单参数分发)。
 
+开发版 R2 在交互提示符支持只读 [`session_context`](docs/guide.md#会话上下文)。例如执行 `cd sub`、`false` 后输入 `@修一下`，模型可申请查看当前目录、退出码和最近至多 5 条过滤后的命令。首轮不附快照，不采集终端输出，Agent 不会改变父 Shell 目录。
+
 ```sh
 # 命令行入口（默认使用用户配置模式，未指定时为 ask）
 ./target/release/rush -a '阅读 ./greeting.txt，把 helo 替换为 hello 并用 /usr/bin/wc -c 统计字节数'

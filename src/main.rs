@@ -1,5 +1,6 @@
 mod agent;
 mod alias;
+mod context;
 // PTY 断开后 stderr 可返回 EIO，尤其不能在恢复终端的 Drop 中 panic。
 macro_rules! eprintln {
     ($($arg:tt)*) => {{
@@ -325,7 +326,31 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
             }
         };
         continuation = Continuation::Complete;
-        match session.execute(unit) {
+        let record = interactive
+            && unit.as_ref().is_ok_and(|list| {
+                let [pipeline] = list.as_slice() else {
+                    return false;
+                };
+                let [cmd] = pipeline.commands.as_slice() else {
+                    return false;
+                };
+                !pipeline.background
+                    && !pipeline.negate
+                    && pipeline.iteration.is_none()
+                    && pipeline.branches.is_empty()
+                    && cmd.block.is_none()
+                    && cmd.assignments.is_empty()
+                    && !cmd.words.is_empty()
+                    && !cmd.words.iter().any(word::Word::has_substitution)
+            });
+        if record {
+            session.context.begin(&pending)
+        }
+        let outcome = session.execute(unit);
+        if record && matches!(outcome, Outcome::Continue) {
+            session.context.finish(session.status)
+        }
+        match outcome {
             Outcome::Exit | Outcome::Jump { .. } => break,
             Outcome::SyntaxError if !interactive => break,
             Outcome::Interrupted | Outcome::Stopped | Outcome::SyntaxError | Outcome::Continue => {

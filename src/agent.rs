@@ -131,7 +131,7 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
-    foreground(task, mode, None, None)
+    foreground(task, mode, None, None, None)
 }
 
 pub(crate) fn foreground(
@@ -139,6 +139,7 @@ pub(crate) fn foreground(
     mode: Option<Mode>,
     delivery: Option<credentials::Delivery>,
     view: Option<selection::View>,
+    context: Option<serde_json::Value>,
 ) -> io::Result<u8> {
     let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
@@ -155,10 +156,15 @@ pub(crate) fn foreground(
         };
         config.permissions.consent = None;
     }
-    run_task(task, config, Budget::default())
+    run_task(task, config, Budget::default(), context)
 }
 
-fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Result<u8> {
+fn run_task(
+    task: &str,
+    mut config: config::Config,
+    budget: Budget,
+    context: Option<serde_json::Value>,
+) -> io::Result<u8> {
     let deadline = Instant::now() + budget.network.total;
     let runtime = runtime()?;
     // Tokio 只在轮询运行时时派发信号。同步审批、文件复核和子进程等待也需要立即看到 Ctrl+C。
@@ -200,7 +206,8 @@ fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Resul
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
             return Ok(control.stopped().unwrap_or(end));
         }
-        if let Some(scope) = files::Scope::for_task(task, permissions.mode) {
+        let context = context.filter(serde_json::Value::is_object);
+        if let Some(scope) = files::Scope::for_task(task, permissions.mode, context.is_some()) {
             let mut facts = files::Facts::default();
             let result = match files::run(
                 task,
@@ -209,6 +216,7 @@ fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Resul
                 &control,
                 permissions,
                 &mut facts,
+                context.as_ref(),
             ) {
                 Ok(text) => match write_text(&mut stdout, &text) {
                     Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),

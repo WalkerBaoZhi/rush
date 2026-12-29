@@ -177,6 +177,7 @@ impl Gate {
             return Policy::Allow;
         }
         if matched
+            && self.tool != "session_context" // Context can only go to the approved primary endpoint.
             && let Some(reviewer) = &r.reviewer
             && reviewer.actions.iter().any(|s| s == name)
         {
@@ -450,5 +451,43 @@ fn d9_deny_precedes_all_modes() {
             ),
             Policy::Deny
         );
+    }
+}
+
+#[test]
+fn session_result_requires_explicit_grant() {
+    let ctl = Control {
+        budget: Default::default(),
+        cancelled: &|| false,
+        now: &std::time::Instant::now,
+        deadline: None,
+    };
+    let send = Action::Send {
+        endpoint: "local",
+        source: "session_context",
+        delta: "{}",
+        resend: "",
+    };
+    let mut gate = Gate::default();
+    gate.select("session_context");
+    gate.permissions.mode = Mode::Auto;
+    gate.permissions.bound = true;
+    gate.permissions.auto.workspace = std::env::current_dir().unwrap();
+    assert_eq!(gate.decide(send, &ctl), Policy::Ask);
+    gate.permissions.auto.allow.push("session_context".into());
+    gate.permissions.auto.fallback = Fallback::Deny;
+    assert_eq!(gate.decide(send, &ctl), Policy::Deny);
+    gate.permissions
+        .auto
+        .send_results
+        .push("session_context".into());
+    assert_eq!(gate.decide(send, &ctl), Policy::Allow);
+    gate.permissions.bound = false;
+    assert_eq!(gate.decide(send, &ctl), Policy::Deny);
+    gate.permissions.mode = Mode::Full;
+    assert_eq!(gate.decide(send, &ctl), Policy::Allow);
+    for deny in ["session_context", "send_results"] {
+        gate.permissions.auto.deny = vec![deny.into()];
+        assert_eq!(gate.decide(send, &ctl), Policy::Deny);
     }
 }

@@ -1,4 +1,5 @@
 mod agent;
+mod alias;
 mod editor;
 mod executor;
 mod history;
@@ -51,6 +52,7 @@ export 仅列名称。导出值可被外部程序读取。持久导出环境改�
 暂不支持独立 ** 段、花括号展开和命令替换。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 未引用词首和赋值开头支持 ~ 与 ~/。cd - 返回上一目录并打印物理路径。
+alias [名称[=简单命令] ...] 查询或定义会话别名，下一解析单元生效。unalias 名称... 或 unalias -a 删除。
 内置命令: true、false、:、cd [目录]、pwd、exit [0-255]。EOF 或无参数 exit 返回上一条状态。
 @@connect [实例]（@@login）添加连接或轮换认证，@@disconnect [实例]（@@logout）本地解除认证。
 @@providers（别名 @@provider）本地浏览，show 实例 查看详情，use 实例 [模型ID] 切换默认，remove 实例 确认删除。
@@ -287,7 +289,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
             }
             editor::Input::Line(line) => pending.extend(line),
         }
-        let unit = match parser::read_unit(&mut pending) {
+        let unit = match parser::read_unit(&mut pending, &session.aliases) {
             Ok(unit) => unit,
             Err(reason) => {
                 continuation = reason;

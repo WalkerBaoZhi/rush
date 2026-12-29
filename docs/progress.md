@@ -2,6 +2,15 @@
 
 更新于 2026-12-29（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## S6 受限别名 · 2026-12-29
+
+- 基线 `origin/dev 376a307`。先补 `alias_basic`，旧版 `alias` 和 `unalias -a` 均无 stdout，stderr 为 `rush: 暂不支持该内置命令`，退出 2。
+- 会话内存保存原始字节和已验证的词，整组参数先校验。每个解析单元只读借用同一张表，执行前展开命令名。接入子进程隔离和本地补全，复用历史过滤和 S5 模式校验。
+- 深度 32、累计 4096 词和 65536 字节均通过，各加一均返回 2 且前置语句未创建 marker。隔离 PTY 覆盖补全、历史和 @/@@ 外部命令。回环监听与配置、假凭据读取监测均无隐式访问，显式 Agent 正对照通过。
+- fmt、离线锁定 Clippy（拒绝警告）、git diff --check 通过。沙箱回环 EPERM，获准在沙箱外运行 `cargo test --offline --locked --workspace`，97 单测、70 集成通过，4 个隔离驱动按设计忽略。
+- CodeArts 第 1 轮 R2（medium）返修。旧版 `alias -x=true`、`alias -a=true`、`alias -x` 分别返回 0、0、1。定义和查询现禁止以 `-` 开头的名称，均返回 2、输出诊断并保留原表。后半段为误报，定义 `alias alias=probe` 后仍能用 `\alias` 查询、`\unalias alias` 恢复。6 项别名测试、fmt、离线锁定 Clippy 通过。全量测试沙箱内 5 项遇 EPERM，沙箱外 97 单测、72 集成通过，4 项忽略。返修未提交，待复审。
+- 仅简单命令词，不续展尾空白，不持久化或加载 rc。未连接真实端点。当前 worktree 未提交、未推送、未创建 PR，待独立审查和验收。S7 未启动。
+
 ## S5 受控路径展开 · 2026-12-29
 
 - 本地 worktree 基线 HEAD 和 origin/dev 均为 `bcfdf9d`。先用真实二进制复现 `*.txt`、`?.txt`、`[a-z].txt` 全部返回 2，stderr 均为「rush: 暂不支持该操作符或展开语法」。

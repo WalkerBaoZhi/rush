@@ -560,8 +560,16 @@ fn candidates(text: &str, session: &Session) -> Vec<String> {
         (if d.is_empty() { "/" } else { d }, b)
     });
     let dirs = if command {
+        for name in session
+            .aliases
+            .names()
+            .filter(|n| n.starts_with(base) && !n.chars().any(char::is_control))
+        {
+            options.insert(name.to_owned());
+        }
         for name in [
-            "cd", "pwd", "exit", "jobs", "fg", "bg", "export", "unset", "true", "false", ":",
+            "cd", "pwd", "exit", "jobs", "fg", "bg", "alias", "unalias", "export", "unset", "true",
+            "false", ":",
         ] {
             if name.starts_with(base) {
                 options.insert(name.to_string());

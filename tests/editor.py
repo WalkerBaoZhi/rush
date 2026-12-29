@@ -145,6 +145,10 @@ with shell(root=theme_root) as run:
 
 with shell() as run:
     run()
+    run(b'alia\tzzlocal=probe\n')
+    assert b'result:local' in run(b'zzlo\tlocal\n')
+    run(b'unali\tzzlocal\n')
+    assert b'result:gone' not in run(b'zzlocal gone\n')
     data = run(b'pro\t ac\x1b[Db\n')
     assert b'result:abc\r\n' in data and b'\x1b[3' in data, data
     assert b'result:abc\r\n' in run(b'\x1b[A\n')
@@ -196,6 +200,7 @@ with shell() as run:
     run(b'LOCAL=sentinel\n')
     run(b'probe ok; LOCAL=sentinel probe temporary\n')
     run(b'export PERSIST="line\nsentinel"\n')
+    run(b"probe ok; alias private=sentinel\n")
     run(b'probe still-local\n')
     assert history.read_text().endswith('probe still-local\n')
     run(b'export XDG_STATE_HOME="$HOME/newstate"\n')
@@ -514,6 +519,9 @@ with socket.socket() as sock:
     for term in ('xterm', 'dumb'):
         with shell(term) as run:
             run()
+            run(b'alias single=@foo double=@@foo\n')
+            assert b'result:first' in run(b'single first\n')
+            assert b'result:second' in run(b'double second\n')
             for name in (b'@@foo', b'@foo'):
                 run(b'probe first &&\n', b'\r\n> ')
                 assert b'result:second' in run(name+b' second\n')

@@ -73,7 +73,7 @@ rush> @@doctor --full
 
 开发版 R2 在交互提示符支持只读 [`session_context`](docs/guide.md#会话上下文)。例如执行 `cd sub`、`false` 后输入 `@修一下`，模型可申请查看当前目录、退出码和最近至多 5 条过滤后的命令。首轮不附快照，不采集终端输出，读取快照不会改变目录。
 
-开发版 R3 支持 `@帮我进入 sub`。模型通过 [`change_directory`](docs/guide.md#父会话目录切换) 申请切换，`ask` 分别确认目标和结果外发，`auto` 需分别配置 `allow` 与 `send_results`。前台任务成功后父 Shell 才复核并切换。用 `pwd` 检查，`cd -` 返回。后台完成、挂起期间用户已切换目录或目标被替换时均不应用。
+开发版 R3 支持 `@帮我进入 sub`。模型通过 [`change_directory`](docs/guide.md#父会话目录切换) 申请切换，`ask` 分别确认目标和结果外发，`auto` 需分别配置 `allow` 与 `send_results`。前台任务成功后父 Shell 才复核并切换。用 `pwd` 检查，`cd -` 返回。后台完成、挂起期间用户已切换目录或目标被替换时均不应用。v0.9 R1–R4 离线融合与 DeepSeek 合成真机验收见[验收报告](docs/v09-fusion-verification-2026-12-30.md)。
 
 ```sh
 # 命令行入口（默认使用用户配置模式，未指定时为 ask）

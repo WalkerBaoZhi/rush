@@ -807,6 +807,15 @@ fn invalid_executable_never_falls_back_to_an_interpreter() {
 
 #[test]
 fn session_context() {
+    run_session_test("session_context");
+}
+
+#[test]
+fn fusion_acceptance() {
+    run_session_test("fusion");
+}
+
+fn run_session_test(case: &str) {
     let s = Sandbox::new();
     let out = s.launch_timed(
         "/usr/bin/python3",
@@ -814,7 +823,7 @@ fn session_context() {
             "-B",
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/editor.py"),
             env!("CARGO_BIN_EXE_rush"),
-            "session_context",
+            case,
         ],
         b"",
         &[],

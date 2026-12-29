@@ -31,7 +31,12 @@ fn command(program: &OsStr, args: &[OsString]) -> Command {
 }
 
 fn failure(program: &OsStr, error: io::Error, mut stderr: impl Write) -> u8 {
-    let _ = writeln!(stderr, "rush: {program:?}: {error}");
+    let detail = if error.raw_os_error() == Some(nix::libc::E2BIG) {
+        "execve E2BIG 参数或环境过长: "
+    } else {
+        ""
+    };
+    let _ = writeln!(stderr, "rush: {program:?}: {detail}{error}");
     if error.kind() == io::ErrorKind::NotFound {
         127
     } else {

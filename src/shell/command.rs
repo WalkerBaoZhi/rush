@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStringExt;
 
 #[derive(Default)]
 pub(super) struct Command {
+    pub assignment_status: u8,
     pub argv: Vec<OsString>,
     pub redirects: Vec<Redirect<(OsString, bool)>>,
     pub overlay: Option<Environment>,
@@ -30,7 +31,7 @@ impl Command {
             }
             hidden_args |= word.expanded();
             if argv.first().is_some_and(|name| name == "export") && word.assignment().is_some() {
-                argv.push(word.assignment_value(status, original));
+                argv.push(word.assignment_value(status, original)?);
             } else {
                 for field in word.fields(status, original)? {
                     if field.as_bytes().contains(&b'=') {
@@ -46,7 +47,7 @@ impl Command {
         let mut overlay = None;
         for assignment in cmd.assignments {
             let env = overlay.get_or_insert_with(|| original.clone());
-            let bytes = assignment.assignment_value(status, env).into_vec();
+            let bytes = assignment.assignment_value(status, env)?.into_vec();
             let (name, value) = split_assignment(&bytes).ok_or("无效赋值")?;
             env.set(name, value, !argv.is_empty())?;
         }
@@ -80,6 +81,7 @@ impl Command {
             });
         }
         Ok(Self {
+            assignment_status: 0,
             argv,
             redirects,
             overlay,
@@ -123,6 +125,9 @@ impl Session {
     pub(super) fn commit_environment(&mut self, next: Environment) {
         // 管道及后台内置在 fork 子进程中运行，不能操作从父会话继承的作业表。
         if self.environment.main_pid != std::process::id() {
+            if self.capturing {
+                self.environment = next;
+            }
             return;
         }
         self.history_stale |= ["HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]

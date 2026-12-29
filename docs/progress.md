@@ -2,6 +2,13 @@
 
 更新于 2026-12-29（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## S7 命令替换 · 2026-12-29
+
+- 基线 `origin/dev a745d14` 离线构建后运行 `rush -c 'echo $(echo ok)'`，stdout 为空，stderr 为 `rush: 暂不支持该参数或命令替换`，退出 2。实现后 stdout 为 `ok` 加 LF，退出 0。
+- 完成递归解析、独立子环境、字段展开、状态通道和单线程 poll 捕获。上限 16 层，单次 4 MiB，每管道累计 8 MiB，按原始输出计。测试覆盖 NUL、边界、E2BIG、停止、忽略 TERM、脱组持写端、PTY 取消与父作业隔离。脱组进程由夹具托管清理。
+- fmt、离线锁定 Clippy（拒绝警告）和 git diff --check 通过。沙箱内 socket EPERM，5 单测、9 集成失败。沙箱外 `cargo test --offline --locked --workspace` 通过 97 单测、75 集成，4 项按设计忽略。回环假端点、配置和凭据读取监测及显式阳性对照通过。未连接真实模型，未做登录验收。
+- 按任务要求保留工作区改动，未提交、未推送、未创建 PR。下一步为 S7 独立审查和验收。S8a 未启动。
+
 ## S6 受限别名 · 2026-12-29
 
 - 基线 `origin/dev 376a307`。先补 `alias_basic`，旧版 `alias` 和 `unalias -a` 均无 stdout，stderr 为 `rush: 暂不支持该内置命令`，退出 2。

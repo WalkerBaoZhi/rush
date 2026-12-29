@@ -15,10 +15,42 @@ enum Part {
     Bare(Vec<u8>),
     Literal(Vec<u8>),
     Home(Vec<u8>),
-    Variable { name: Vec<u8>, quoted: bool },
+    Substitution {
+        list: Vec<crate::parser::Pipeline>,
+        quoted: bool,
+    },
+    Data {
+        value: OsString,
+        quoted: bool,
+    },
+    Variable {
+        name: Vec<u8>,
+        quoted: bool,
+    },
 }
 
 impl Word {
+    pub fn has_substitution(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, Part::Substitution { .. }))
+    }
+
+    pub fn substitute(
+        &mut self,
+        mut capture: impl FnMut(Vec<crate::parser::Pipeline>) -> Result<OsString, glob::Error>,
+    ) -> Result<(), glob::Error> {
+        for part in &mut self.parts {
+            if let Part::Substitution { list, quoted } = part {
+                *part = Part::Data {
+                    value: capture(std::mem::take(list))?,
+                    quoted: *quoted,
+                };
+            }
+        }
+        Ok(())
+    }
+
     pub fn bare(&self) -> Option<&[u8]> {
         match self.parts.as_slice() {
             [Part::Bare(text)] => Some(text),
@@ -62,7 +94,11 @@ impl Word {
         }
     }
 
-    pub fn assignment_value(mut self, status: u8, env: &Environment) -> OsString {
+    pub fn assignment_value(
+        mut self,
+        status: u8,
+        env: &Environment,
+    ) -> Result<OsString, glob::Error> {
         if let Some(name) = self.assignment() {
             self.expand_home(name.len() + 1, env);
         }
@@ -72,8 +108,10 @@ impl Word {
     pub fn expanded(&self) -> bool {
         self.tilde(0)
             || self.parts.iter().any(|p| {
-                matches!(p, Part::Variable { .. })
-                    || matches!(p,Part::Bare(b) if b.iter().any(|c|b"*?[".contains(c)))
+                matches!(
+                    p,
+                    Part::Variable { .. } | Part::Data { .. } | Part::Substitution { .. }
+                ) || matches!(p,Part::Bare(b) if b.iter().any(|c|b"*?[".contains(c)))
             })
     }
 
@@ -90,7 +128,9 @@ impl Word {
             match part {
                 Part::Bare(b) => field.push(b, glob::Origin::Bare),
                 Part::Literal(b) | Part::Home(b) => field.push(b, glob::Origin::Literal),
-                Part::Variable { .. } => field.push(b"x", glob::Origin::Literal),
+                Part::Variable { .. } | Part::Data { .. } | Part::Substitution { .. } => {
+                    field.push(b"x", glob::Origin::Literal)
+                }
             }
         }
         field.validate()
@@ -105,8 +145,13 @@ impl Word {
                 Part::Bare(text) => current.get_or_insert_default().push(&text, Origin::Bare),
                 Part::Literal(text) => current.get_or_insert_default().push(&text, Origin::Literal),
                 Part::Home(text) => current.get_or_insert_default().push(&text, Origin::Home),
-                Part::Variable { name, quoted } => {
-                    let value = variable(&name, status, env);
+                Part::Substitution { .. } => return Err("命令替换未展开".into()),
+                expanded => {
+                    let (value, quoted) = match expanded {
+                        Part::Variable { name, quoted } => (variable(&name, status, env), quoted),
+                        Part::Data { value, quoted } => (value, quoted),
+                        _ => return Err("展开错误".into()),
+                    };
                     if quoted {
                         current
                             .get_or_insert_default()
@@ -143,17 +188,19 @@ impl Word {
         }
     }
 
-    fn join(self, status: u8, env: &Environment) -> OsString {
+    fn join(self, status: u8, env: &Environment) -> Result<OsString, glob::Error> {
         let mut path = OsString::new();
         for part in self.parts {
             path.push(match part {
                 Part::Bare(text) | Part::Literal(text) | Part::Home(text) => {
                     OsString::from_vec(text)
                 }
+                Part::Data { value, .. } => value,
+                Part::Substitution { .. } => return Err("命令替换未展开".into()),
                 Part::Variable { name, .. } => variable(&name, status, env),
             });
         }
-        path
+        Ok(path)
     }
 }
 
@@ -170,6 +217,19 @@ fn variable(name: &[u8], status: u8, env: &Environment) -> OsString {
 }
 
 fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> {
+    if input.next_if_eq(&b'(').is_some() {
+        if input.peek() == Some(&b'(') {
+            return Err("不支持算术展开");
+        }
+        let before = input.clone();
+        crate::parser::scan(input, 1)?;
+        let source: Vec<_> = before
+            .clone()
+            .take(before.len() - input.len() - 1)
+            .collect();
+        let list = crate::parser::parse(&source)?;
+        return Ok(Part::Substitution { list, quoted });
+    }
     let braced = input.next_if_eq(&b'{').is_some();
     let mut name = Vec::new();
     match input.peek().copied() {
@@ -214,9 +274,18 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
             }
             b'"' => double_quoted(input, &mut word.parts)?,
             b'$' => word.parts.push(parameter(input, false)?),
-            b'\\' => word
-                .parts
-                .push(Part::Literal(vec![input.next().ok_or(ESCAPE)?])),
+            b'\\' => {
+                let escaped = input.next().ok_or(ESCAPE)?;
+                let mut literal = vec![escaped];
+                if escaped == b'$' && input.next_if_eq(&b'(').is_some() {
+                    literal.push(b'(');
+                    let before = input.clone();
+                    crate::parser::scan(input, 1)?;
+                    let count = before.len() - input.len();
+                    literal.extend(before.take(count));
+                }
+                word.parts.push(Part::Literal(literal));
+            }
             b if b"`()".contains(&b) => return Err("暂不支持该操作符或展开语法"),
             b => match word.parts.last_mut() {
                 Some(Part::Bare(bytes)) => bytes.push(b),

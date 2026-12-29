@@ -31,6 +31,9 @@ fn definition(source: &[u8]) -> Option<Definition> {
             _ => {}
         }
         let word = next_word(&mut input).ok()??;
+        if word.has_substitution() {
+            return None;
+        }
         if words.is_empty() {
             word.validate_program().ok()?;
             if word.assignment().is_some() || word.assigns_special() {

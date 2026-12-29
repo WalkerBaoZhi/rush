@@ -704,9 +704,9 @@ fn unsupported_forms_reject_the_entire_line() {
     let s = Sandbox::new();
     s.program("mark", ": > marker");
     for line in [
-        "mark $(mark)",
+        "mark $((mark))",
         "mark `mark`",
-        "pwd \"$(mark)\"",
+        "pwd \"$(mark\"",
         "mark && mark &",
         "mark & pwd",
     ] {
@@ -1743,4 +1743,132 @@ fn alias_limits() {
             }
         }
     }
+}
+
+#[test]
+fn substitution_contract() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '<%s>\n' "$@""#);
+    s.program("interrupt", "kill -INT $$");
+    for (line, expected) in [
+        (r"probe \$(echo ok)", "<$(echo ok)>\n"),
+        ("probe $(/bin/echo ok)", "<ok>\n"),
+        (
+            r#"probe '$(true)' "\$(true)" "$( /bin/echo ')' )""#,
+            "<$(true)>\n<$(true)>\n<)>\n",
+        ),
+        (
+            "probe \"$(/bin/echo a # )\n/bin/echo b\\\nc\n/bin/echo)\"",
+            "<a\nbc>\n",
+        ),
+        ("probe x $(exit 7) $(exit 130) \"$(true)\"", "<x>\n<>\n"),
+        (
+            r#"probe $(/usr/bin/printf 'a\tb\nc * ; > marker')"#,
+            "<a>\n<b>\n<c>\n<*>\n<;>\n<>>\n<marker>\n",
+        ),
+        ("A=$(/bin/echo 'a *'); probe \"$A\"", "<a *>\n"),
+        ("alias p=false\n$(/bin/echo probe) $(/bin/echo p)", "<p>\n"),
+        (
+            "alias keep=probe\nexport A=old B=ok; probe \"$(cd /; export A=new; unset B; alias x=false; unalias keep; jobs; probe $A $B; pwd; exit 7)\"; keep $A $B; alias x || true",
+            "<<new>\n/>\n<old>\n<ok>\n",
+        ),
+    ] {
+        let out = s.run(&["-c", line], b"");
+        assert_eq!(
+            (out.status.code(), out.stdout.as_slice()),
+            (Some(0), expected.as_bytes()),
+            "{line}: {out:?}"
+        );
+    }
+    assert!(!s.0.join("marker").exists());
+    for line in [
+        "probe $(true",
+        "probe $((1))",
+        "probe `true`",
+        "probe $(true |)",
+        "alias x=$(/bin/echo true)",
+    ] {
+        check(s.run(&["-c", line], b""), 2, b"", "rush")
+    }
+    for (line, code) in [
+        ("A=$(exit 7)", 7),
+        ("A=$(exit 7) B=$(exit 130)", 130),
+        ("probe $(interrupt)", 130),
+    ] {
+        check(s.run(&["-c", line], b""), code, b"", "")
+    }
+    check(
+        s.run(&["-c", r#"probe "$(/usr/bin/printf '\377')""#], b""),
+        0,
+        b"<\xff>\n",
+        "",
+    );
+    let deep = format!(
+        "{}/bin/echo ok{}",
+        "/bin/echo $(".repeat(16),
+        ")".repeat(16)
+    );
+    check(s.run(&["-c", &deep], b""), 0, b"ok\n", "");
+    check(
+        s.run(&["-c", &format!("probe $({deep})")], b""),
+        2,
+        b"",
+        "rush",
+    );
+}
+
+#[test]
+fn substitution_limits() {
+    let s = Sandbox::new();
+    s.program(
+        "emit",
+        r#"/usr/bin/head -c "$1" /dev/zero | /usr/bin/tr '\000' x"#,
+    );
+    s.program("mark", ": > marker");
+    for line in [
+        "A=$(emit 4194303)",
+        "A=$(emit 4194304)",
+        "A=$(emit 4194304) B=$(emit 4194304)",
+    ] {
+        check(s.run(&["-c", line], b""), 0, b"", "")
+    }
+    check(s.run(&["-c", "A=$(emit 4194305)"], b""), 1, b"", "4 MiB");
+    for expr in [
+        "$(emit 4194305)",
+        "$(emit 4194304)$(emit 4194304)$(emit 1)",
+        "$(/usr/bin/head -c1 /dev/zero)",
+        "$(/usr/bin/yes)",
+    ] {
+        check(
+            s.run(&["-c", &format!("mark {expr} > out")], b""),
+            1,
+            b"",
+            "rush",
+        );
+        assert!(!s.0.join("out").exists() && !s.0.join("marker").exists());
+    }
+    check(
+        s.run(&["-c", "/bin/echo $(emit 150000)"], b""),
+        126,
+        b"",
+        "E2BIG",
+    );
+}
+
+#[test]
+fn substitution_cleanup() {
+    let s = Sandbox::new();
+    check(
+        s.launch(
+            "/usr/bin/python3",
+            &[
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/substitution.py"),
+                env!("CARGO_BIN_EXE_rush"),
+            ],
+            b"",
+        ),
+        0,
+        b"",
+        "",
+    );
 }

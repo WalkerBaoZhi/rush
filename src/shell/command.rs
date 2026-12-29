@@ -103,6 +103,8 @@ impl Command {
                     | b"bg"
                     | b"export"
                     | b"unset"
+                    | b"alias"
+                    | b"unalias"
             )
         )
     }

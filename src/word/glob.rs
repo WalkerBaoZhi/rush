@@ -36,20 +36,7 @@ type Byte = (u8, Origin);
 #[derive(Default)]
 pub(super) struct Field(Vec<Byte>);
 impl Field {
-    pub(super) fn push(&mut self, data: &[u8], origin: Origin) {
-        self.0.extend(data.iter().map(|&b| (b, origin)));
-    }
-    pub(super) fn expand(self, out: &mut Vec<OsString>) -> Result<(), Error> {
-        if !self
-            .0
-            .iter()
-            .any(|&(b, source)| source == Bare && b"*?[{".contains(&b))
-        {
-            out.push(OsString::from_vec(
-                self.0.into_iter().map(|b| b.0).collect(),
-            ));
-            return Ok(());
-        }
+    pub(super) fn validate(&self) -> Result<(), Error> {
         let mut braces = Vec::new();
         for (i, &byte) in self.0.iter().enumerate() {
             match byte {
@@ -74,14 +61,35 @@ impl Field {
                 _ => {}
             }
         }
+        if self
+            .0
+            .split(|b| b.0 == b'/')
+            .any(|part| part == [(b'*', Bare); 2])
+        {
+            return Err("暂不支持递归 **".into());
+        }
+        Ok(())
+    }
+    pub(super) fn push(&mut self, data: &[u8], origin: Origin) {
+        self.0.extend(data.iter().map(|&b| (b, origin)));
+    }
+    pub(super) fn expand(self, out: &mut Vec<OsString>) -> Result<(), Error> {
+        if !self
+            .0
+            .iter()
+            .any(|&(b, source)| source == Bare && b"*?[{".contains(&b))
+        {
+            out.push(OsString::from_vec(
+                self.0.into_iter().map(|b| b.0).collect(),
+            ));
+            return Ok(());
+        }
+        self.validate()?;
         let mut segments = Vec::new();
         let mut depth = 0;
         for part in self.0.split_inclusive(|b| b.0 == b'/') {
             let slash = part.last().is_some_and(|b| b.0 == b'/');
             let name = &part[..part.len() - usize::from(slash)];
-            if name == [(b'*', Bare); 2] {
-                return Err("暂不支持递归 **".into());
-            }
             depth += usize::from(!name.is_empty());
             segments.push(Segment {
                 raw: name,

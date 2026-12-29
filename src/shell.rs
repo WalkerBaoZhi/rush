@@ -26,6 +26,7 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    pub aliases: crate::alias::Aliases,
     pub environment: Environment,
     observed: Option<View>,
     pub history_stale: bool,
@@ -501,6 +502,17 @@ impl Session {
         };
         let effective = cmd.overlay.as_ref().unwrap_or(&self.environment);
         match program.as_bytes() {
+            name @ (b"alias" | b"unalias") => (
+                self.aliases
+                    .run(name == b"unalias", args, &mut streams)
+                    .unwrap_or_else(|err| {
+                        if writeln!(streams.error, "rush: alias: {err}").is_err() {
+                            return 1;
+                        }
+                        1
+                    }),
+                false,
+            ),
             name @ (b"export" | b"unset") => (
                 self.change_variables(name == b"export", args, cmd.overlay.as_ref(), &mut streams),
                 false,

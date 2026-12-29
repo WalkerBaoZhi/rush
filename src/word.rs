@@ -5,11 +5,12 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 pub type Input<'a> = std::iter::Peekable<std::iter::Copied<std::slice::Iter<'a, u8>>>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Word {
     parts: Vec<Part>,
 }
 
+#[derive(Clone)]
 enum Part {
     Bare(Vec<u8>),
     Literal(Vec<u8>),
@@ -77,32 +78,23 @@ impl Word {
     }
 
     pub fn validate_program(&self) -> Result<(), &'static str> {
-        if matches!(self.bare(), Some(b"alias" | b"unalias")) {
-            return Err("暂不支持该内置命令");
-        }
-        if matches!(
-            self.bare(),
-            Some(
-                b"!" | b"if"
-                    | b"then"
-                    | b"elif"
-                    | b"else"
-                    | b"fi"
-                    | b"for"
-                    | b"while"
-                    | b"until"
-                    | b"case"
-                    | b"esac"
-                    | b"do"
-                    | b"done"
-                    | b"in"
-            )
-        ) {
+        if self.bare().is_some_and(reserved) {
             return Err("暂不支持复合命令");
         }
         Ok(())
     }
 
+    pub fn validate_pattern(&self) -> Result<(), glob::Error> {
+        let mut field = glob::Field::default();
+        for part in &self.parts {
+            match part {
+                Part::Bare(b) => field.push(b, glob::Origin::Bare),
+                Part::Literal(b) | Part::Home(b) => field.push(b, glob::Origin::Literal),
+                Part::Variable { .. } => field.push(b"x", glob::Origin::Literal),
+            }
+        }
+        field.validate()
+    }
     pub fn fields(mut self, status: u8, env: &Environment) -> Result<Vec<OsString>, glob::Error> {
         self.expand_home(0, env);
         let mut fields = Vec::new();
@@ -261,4 +253,23 @@ fn double_quoted(input: &mut Input<'_>, parts: &mut Vec<Part>) -> Result<(), &'s
         }
     }
     Err(DOUBLE)
+}
+
+pub fn reserved(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"!" | b"if"
+            | b"then"
+            | b"elif"
+            | b"else"
+            | b"fi"
+            | b"for"
+            | b"while"
+            | b"until"
+            | b"case"
+            | b"esac"
+            | b"do"
+            | b"done"
+            | b"in"
+    )
 }

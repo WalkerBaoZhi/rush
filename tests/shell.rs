@@ -1055,7 +1055,6 @@ fn syntax_error_preserves_only_prior_units() {
         "probe '",
         "probe \\",
         "probe &&",
-        "alias x",
     ] {
         let line = format!("probe ok\nprobe >keep; probe >new; {bad}");
         for out in [s.run(&["-c", &line], b""), s.run(&[], line.as_bytes())] {
@@ -1554,3 +1553,194 @@ fn s4_raw_directory_and_direct_argv() {
     check(s.run(&["true", "~/x"], b""), 23, b"~/x", "");
 }
 mod glob;
+
+#[test]
+fn alias_basic() {
+    let s = Sandbox::new();
+    s.program("alias", r#"printf '%s\0' "$@""#);
+    check(s.run(&["alias", "p=*.rs"], b""), 0, b"p=*.rs\0", "");
+    check(
+        s.run(&[], b"alias \xff=true a=false\nalias"),
+        0,
+        b"alias a='false'\nalias \\xff='true'\n",
+        "",
+    );
+    check(s.run(&[], b"alias"), 0, b"", "");
+    check(s.run(&[],b"alias z=true a=false a a=true a\nalias\nunalias a z\nalias\nalias x=true\nunalias -a\nalias\n"),0,b"alias a='false'\nalias a='true'\nalias a='true'\nalias z='true'\n","");
+    check(
+        s.run(&[], b"alias a=true b=false\nalias a missing b"),
+        1,
+        b"alias a='true'\nalias b='false'\n",
+        "未定义 missing",
+    );
+    check(
+        s.run(&[], b"alias a=true b=false\nunalias a missing b"),
+        1,
+        b"",
+        "未定义 missing",
+    );
+    check(
+        s.run(&[], b"alias x=\"probe 'a' \\\\b \x1b[31m\"\nalias x"),
+        0,
+        br"alias x='probe \'a\' \\b \x1b[31m'
+",
+        "",
+    );
+}
+#[test]
+fn alias_dash_prefix() {
+    let s = Sandbox::new();
+    let cases = ["-x=true", "-a=true", "-x"];
+    let outputs = cases.map(|arg| s.run(&[], format!("alias {arg}").as_bytes()));
+    assert_eq!(outputs.each_ref().map(|o| o.status.code()), [Some(2); 3]);
+    for (arg, output) in cases.into_iter().zip(outputs) {
+        check(output, 2, b"", "rush: alias:");
+        let script = format!("alias x=true\nalias x=false {arg}\nalias");
+        check(
+            s.run(&[], script.as_bytes()),
+            0,
+            b"alias x='true'\n",
+            "rush: alias:",
+        );
+    }
+}
+
+#[test]
+fn alias_escaped_management() {
+    let s = Sandbox::new();
+    s.program("probe", "printf 'probe\\n'");
+    check(
+        s.run(
+            &[],
+            b"alias alias=probe\nalias\n\\alias\n\\unalias alias\nalias x=true\nalias",
+        ),
+        0,
+        b"probe\nalias alias='probe'\nalias x='true'\n",
+        "",
+    );
+}
+
+#[test]
+fn alias_invalid() {
+    let s = Sandbox::new();
+    for bad in [
+        "unalias",
+        "unalias -a x",
+        "unalias -b",
+        "unalias x a=b",
+        "unalias x /",
+        "alias x=false =v",
+        "alias x=false 'a b=v'",
+        "alias x=false 'a\tb=v'",
+        "alias x=false 'a\x01=v'",
+        "alias x=false @foo=v",
+        "alias x=false @@status=v",
+        "alias x=false if=v",
+        "alias x=false a/b=v",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(
+        [
+            "",
+            " ",
+            ";",
+            "|",
+            "&&",
+            "||",
+            "&",
+            ">x",
+            "<x",
+            "2>&1",
+            "a\nb",
+            "if",
+            "$(id)",
+            "`id`",
+            "(a)",
+            "probe **",
+            "probe {a,b}",
+            "true;",
+        ]
+        .map(|v| format!("alias x=false y='{v}'")),
+    ) {
+        check(s.run(&[], bad.as_bytes()), 2, b"", "rush:");
+        check(
+            s.run(&[], format!("alias x=true\n{bad}\nalias x").as_bytes()),
+            0,
+            b"alias x='true'\n",
+            "rush:",
+        );
+    }
+}
+#[test]
+fn alias_snapshot() {
+    let s = Sandbox::new();
+    s.program("probe", r#"pwd >>started; printf '%s\0' "$@""#);
+    s.program("p", "printf raw");
+    s.program("a", "printf cycle");
+    fs::write(s.0.join("a.rs"), "").unwrap();
+    let out = s.run(
+        &[],
+        br#"alias p='probe ok'; p
+A=1 p
+>out p
+'p'; "p"; \p; cmd=p; $cmd
+alias p='probe ' q=arg
+p q
+alias p=false | /bin/cat
+unalias p | /bin/cat
+alias p=false &
+unalias p &
+unalias p; p keep
+p
+alias lsrs='probe *.rs "*.rs" $pat'
+pat='*.rs'; lsrs
+alias probe='probe self' a=b b=a
+probe; a
+"#,
+    );
+    assert_eq!(out.stderr, b"[1] Running alias\n[2] Running unalias\n");
+    check(
+        out,
+        0,
+        b"rawok\0rawrawrawrawq\0keep\0rawa.rs\0*.rs\0*.rs\0self\0cycle",
+        "Running",
+    );
+    assert_eq!(fs::read(s.0.join("out")).unwrap(), b"ok\0");
+    assert_eq!(
+        fs::read_to_string(s.0.join("started")).unwrap(),
+        format!("{}\n", s.0.display()).repeat(6)
+    );
+}
+#[test]
+fn alias_limits() {
+    let s = Sandbox::new();
+    for extra in [0, 1] {
+        let depth = 32 + extra;
+        let chain = (1..depth)
+            .map(|i| format!("alias a{i}=a{}\n", i + 1))
+            .collect::<String>();
+        for script in [
+            format!("{chain}alias a{depth}=true\ntrue >marker; a1"),
+            format!(
+                "alias b=true a='true {}'\ntrue >marker; a; a {}",
+                "x ".repeat(2047),
+                if extra == 1 { "; b" } else { "" }
+            ),
+            format!(
+                "alias a='true{}' b='true{}'\ntrue >marker; a && b",
+                " ".repeat(32764),
+                " ".repeat(32764 + extra)
+            ),
+        ] {
+            let marker = s.0.join("marker");
+            if extra == 0 {
+                check(s.run(&[], script.as_bytes()), 0, b"", "");
+                fs::remove_file(marker).unwrap()
+            } else {
+                check(s.run(&[], script.as_bytes()), 2, b"", "别名展开超限");
+                assert!(!marker.exists())
+            }
+        }
+    }
+}

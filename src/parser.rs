@@ -70,7 +70,10 @@ fn joins_next_line(line: &[u8]) -> bool {
 
 pub type Unit = Result<Vec<Pipeline>, &'static str>;
 
-pub fn read_unit(line: &mut Vec<u8>) -> Result<Unit, Continuation> {
+pub fn read_unit(
+    line: &mut Vec<u8>,
+    aliases: &crate::alias::Aliases,
+) -> Result<Unit, Continuation> {
     use crate::word::{DOUBLE, SINGLE};
     if joins_next_line(line) {
         line.pop();
@@ -81,7 +84,10 @@ pub fn read_unit(line: &mut Vec<u8>) -> Result<Unit, Continuation> {
             line.push(b'\n');
             Err(Continuation::More(reason))
         }
-        unit => Ok(unit),
+        unit => Ok(unit.and_then(|mut list| {
+            aliases.expand(&mut list)?;
+            Ok(list)
+        })),
     }
 }
 

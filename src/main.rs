@@ -40,6 +40,8 @@ const HELP: &str = "用法:
 支持 $NAME、${NAME}、$?、$$，单引号内不展开。管道 | 优先于 && 和 ||。
 支持 <、>、>>、2>、2>>、2>&1 和 1>&2，按从左到右的顺序重定向。
 例如 pwd | /usr/bin/wc -l && pwd >path.txt
+前台支持 !、if/elif/else/fi、for 名称 in 词表、while、until、break/continue。
+fi 或 done 后可整体重定向。块不能接管道或后台。停止后 fg 仅恢复外部作业。
 单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
 fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。

@@ -279,6 +279,23 @@ impl Session {
                 _ => {}
             }
             self.jobs.interruption = None;
+            let _restore = if let Some(mut tail) = pipeline.tail {
+                match self.block_streams(&mut tail) {
+                    Ok(saved) => Some(saved),
+                    Err(e) => {
+                        let outcome = self.expansion_error(e);
+                        if !matches!(outcome, Outcome::Continue) || self.fatal.is_some() {
+                            return outcome;
+                        }
+                        if pipeline.negate {
+                            self.status = 0;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let result = if let Some((header, body)) = pipeline.iteration {
                 self.depth += 1;
                 let result = self.iterate(header, body);
@@ -326,6 +343,25 @@ impl Session {
             }
         }
         Outcome::Continue
+    }
+
+    fn block_streams(
+        &mut self,
+        tail: &mut SimpleCommand,
+    ) -> Result<crate::executor::Restore, crate::word::glob::Error> {
+        use crate::word::glob::Error;
+        self.substitute(tail, &mut 0)?;
+        let cmd = Command::prepare(std::mem::take(tail), self.status, &self.environment)?;
+        let failure = |e: io::Error| Error(1, format!("块重定向: {e}"));
+        let mut streams = Streams::stage(&mut None, true).map_err(failure)?;
+        for redirect in cmd.redirects {
+            let result = streams.redirect(redirect);
+            if terminal::interrupted() {
+                return Err(Error(130, String::new()));
+            }
+            result.map_err(|e| Error(1, e))?;
+        }
+        streams.install().map_err(failure)
     }
 
     fn iterate(&mut self, header: parser::Loop, body: Vec<parser::Pipeline>) -> Outcome {
@@ -737,4 +773,35 @@ fn run_builtin(
             (1, false)
         }
     }
+}
+
+#[test]
+fn block_exit_restores_streams() -> io::Result<()> {
+    const CHILD: &str = "RUSH_TEST_BLOCK_EXIT";
+    if env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("/usr/bin/timeout")
+            .arg("5")
+            .arg(env::current_exe()?)
+            .args([
+                "--exact",
+                "shell::block_exit_restores_streams",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let streams = || [0, 1, 2].map(|fd| std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap());
+    let before = streams();
+    let mut session = Session::default();
+    assert!(matches!(
+        session.execute(parser::parse(
+            b"if true; then exit 9; fi </dev/null >/dev/null 2>&1"
+        )),
+        Outcome::Exit
+    ));
+    assert_eq!(session.status, 9);
+    assert_eq!(before, streams());
+    Ok(())
 }

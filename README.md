@@ -44,11 +44,14 @@ cargo build --release --locked
 
 ### 1. 日常 Shell 命令（无需配置模型）
 
+前台支持 if、显式 for in、while、until、break/continue 与块尾重定向。复合块暂不能接管道或放入后台。
+
 ```text
 rush> printf '%s\n' 'hello world' '你好' | wc -l
 2
 rush> echo $?
 0
+rush> for i in a b; do echo "$i"; done >out
 ```
 
 也可直接传参（`rush -- printf '<%s>\n' 'a b' '' '$HOME'`）、执行命令文本（`rush -c 'false; echo $?'`）或从标准输入读取。完整换行划分执行单元，分号连接同一单元内的逻辑链。

@@ -61,7 +61,39 @@ fn duplicate(stream: impl AsFd) -> io::Result<File> {
     stream.as_fd().try_clone_to_owned().map(File::from)
 }
 
+// 安装前先建立守卫，部分 dup2 成功也必须逐个还原。
+pub struct Restore(Streams);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        for (dup, fd) in [
+            (
+                dup2_stdin::<&File> as fn(_) -> nix::Result<()>,
+                &self.0.input,
+            ),
+            (dup2_stdout, &self.0.output),
+            (dup2_stderr, &self.0.error),
+        ] {
+            let mut result = dup(fd);
+            while result == Err(Errno::EINTR) {
+                result = dup(fd);
+            }
+            if let Err(e) = result {
+                eprintln!("rush: 恢复标准流: {e}");
+            }
+        }
+    }
+}
+
 impl Streams {
+    pub fn install(self) -> io::Result<Restore> {
+        let saved = Restore(Self::stage(&mut None, true)?);
+        dup2_stdin(&self.input)?;
+        dup2_stdout(&self.output)?;
+        dup2_stderr(&self.error)?;
+        Ok(saved)
+    }
+
     pub fn stage(next: &mut Option<io::PipeReader>, last: bool) -> io::Result<Self> {
         let input = next.take();
         let output = if last {

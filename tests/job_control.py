@@ -145,6 +145,33 @@ try:
     send(b'\x03')
     restored()
     assert not children()
+    def streams():
+        return [os.readlink(f"/proc/{pid}/fd/{n}") for n in range(3)]
+
+    before = streams()
+    for key in (b"\x03", b"\x1a"):
+        send(b"for i in a b; do /bin/echo $i; /bin/sleep 0.6; pwd >marker; done <stdin7 >block 2>errors; pwd >after\n")
+        until(lambda: Path("block").exists() and Path("block").read_bytes() == b"a\n")
+        until(lambda: os.tcgetpgrp(tty) != pid and
+              Path(f"/proc/{os.tcgetpgrp(tty)}/exe").resolve().name == "sleep")
+        group = os.tcgetpgrp(tty)
+        send(key)
+        restored()
+        assert streams() == before
+        send(b"/bin/echo status=$?; jobs\n")
+        data = restored()
+        if key == b"\x1a":
+            assert b"Stopped" in data, data
+            send(b"fg\n")
+            assert foreground() == group
+            restored()
+        else:
+            assert b"status=130" in data, data
+        assert not children() and streams() == before
+        assert Path("block").read_bytes() == b"a\n"
+        Path("block").unlink()
+        assert not Path("marker").exists() and not Path("after").exists()
+
     os.mkfifo('fifo')
     send(b'pwd >fifo || /bin/echo wrong >marker; pwd >after\n')
     time.sleep(0.05)

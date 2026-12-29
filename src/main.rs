@@ -1,5 +1,13 @@
 mod agent;
 mod alias;
+// PTY 断开后 stderr 可返回 EIO，尤其不能在恢复终端的 Drop 中 panic。
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod editor;
 mod executor;
 mod history;
@@ -154,7 +162,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
     .then(editor::Editor::new);
     let mut pending = Vec::new();
     let mut continuation = Continuation::Complete;
-    'repl: loop {
+    'repl: while !terminal::closing() {
         let prompt = if continuation == Continuation::Complete {
             "rush> "
         } else {
@@ -175,6 +183,9 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                 write!(io::stderr(), "{prompt}")?;
                 io::stderr().flush()?;
                 loop {
+                    if terminal::closing() {
+                        break 'repl;
+                    }
                     session.jobs.refresh();
                     if terminal::interrupted() {
                         session.status = 130;

@@ -489,6 +489,7 @@ impl Session {
         let mut input = None;
         let mut job = Job::default();
         job.capture = self.capturing;
+        job.nested = self.nested;
         let grouped = !self.capturing && (self.jobs.tty || background);
         // 所有子进程等待读到 EOF，父进程建好进程组并交出终端后才关闭写端。
         let (mut gate, release) = io::pipe()?;
@@ -697,6 +698,10 @@ impl Session {
         if let Some(block) = cmd.block {
             if let Err(e) = streams.connect() {
                 eprintln!("rush: 管道: {e}");
+                return (1, false);
+            }
+            if let Err(e) = terminal::subreaper() {
+                let _ = writeln!(io::stderr(), "rush: subreaper: {e}");
                 return (1, false);
             }
             self.nested = true;

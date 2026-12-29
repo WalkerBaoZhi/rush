@@ -1880,6 +1880,31 @@ fn conditional_units() {
     s.program("ordinary", "exit 130");
     s.program("if", "echo literal");
     for (unit, status, out) in [
+        (
+            "x=a; for i in b $x; do x=c; /bin/echo $i; done",
+            0,
+            "b\na\n",
+        ),
+        ("for i in; do exit 8; done", 0, ""),
+        ("while false; do exit 8; done", 0, ""),
+        ("until true; do exit 8; done", 0, ""),
+        ("x=true; while $x; do x=false; false; done", 1, ""),
+        ("x=false; until $x; do x=true; false; done", 1, ""),
+        (
+            "for i in a b; do while true; do /bin/echo $i; ! continue 2; done; exit 8; done",
+            0,
+            "a\nb\n",
+        ),
+        (
+            "while true; do until false; do ! break 2; done; exit 8; done",
+            0,
+            "",
+        ),
+        (
+            "alias p='/bin/echo old'\nif true; then alias p=false; for i in $(p)\ndo\np $i\ndone; fi",
+            0,
+            "old old\n",
+        ),
         ("! false | true || ! true | false", 0, ""),
         ("! ordinary && /bin/echo ok", 0, "ok\n"),
         ("! exit 7", 7, ""),
@@ -1922,6 +1947,12 @@ fn conditional_units() {
         "if then true; fi",
         "if true; then fi",
         "if true; then true; else fi",
+        "for i; do true; done",
+        "for 1x in a; do true; done",
+        "for PWD in; do true; done",
+        "for OLDPWD in; do true; done",
+        "while true; do true; done >out",
+        "for x in a; do\ntrue",
         "for",
         "while",
         "until",
@@ -1936,5 +1967,40 @@ fn conditional_units() {
         check(s.run(&[], unit.as_bytes()), 2, b"", "rush");
         check(s.run(&["-c", &unit], b""), 2, b"", "rush");
         assert!(!s.0.join("marker").exists(), "{bad}");
+    }
+}
+
+#[test]
+fn loop_control() {
+    let s = Sandbox::new();
+    for cmd in ["break", "continue", "for i in a; do x=$(break); done"] {
+        check(s.run(&["-c", cmd], b""), 2, b"", "rush");
+    }
+    for arg in ["0", "-1", "x", "18446744073709551616", "2", "1 1"] {
+        check(
+            s.run(&["-c", &format!("for i in a; do break {arg}; done")], b""),
+            2,
+            b"",
+            "rush",
+        );
+    }
+    let unit = "! for i in a; do while true; do :; done; exit 8; done; exit 9";
+    for args in [vec!["-c", unit], vec![]] {
+        let mut flags = vec![
+            "--preserve-status",
+            "-s",
+            "INT",
+            "-k",
+            "1",
+            "0.2",
+            env!("CARGO_BIN_EXE_rush"),
+        ];
+        flags.extend(args);
+        check(
+            s.launch("/usr/bin/timeout", &flags, unit.as_bytes()),
+            130,
+            b"",
+            "",
+        );
     }
 }

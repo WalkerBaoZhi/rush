@@ -95,6 +95,8 @@ impl Command {
             self.argv.first().map(|p| p.as_bytes()),
             None | Some(
                 b"true"
+                    | b"break"
+                    | b"continue"
                     | b"false"
                     | b":"
                     | b"cd"

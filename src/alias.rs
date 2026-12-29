@@ -142,6 +142,18 @@ impl Aliases {
         let mut stack = vec![list];
         while let Some(group) = stack.pop() {
             for pipeline in group {
+                if let Some((header, body)) = &mut pipeline.iteration {
+                    use crate::parser::Loop;
+                    stack.push(body);
+                    match header {
+                        Loop::While(test, _) => stack.push(test),
+                        Loop::For(_, words) => {
+                            for word in words {
+                                word.collect_lists(&mut stack);
+                            }
+                        }
+                    }
+                }
                 for (test, body) in &mut pipeline.branches {
                     stack.push(test);
                     stack.push(body);

@@ -142,6 +142,9 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
     if interactive {
         session.jobs.tty = terminal::init()?;
     }
+    if !session.jobs.tty {
+        terminal::catch_interrupt()?;
+    }
     let mut editor = (interactive
         && session.jobs.tty
         && io::stderr().is_terminal()
@@ -299,7 +302,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
         };
         continuation = Continuation::Complete;
         match session.execute(unit) {
-            Outcome::Exit => break,
+            Outcome::Exit | Outcome::Jump { .. } => break,
             Outcome::SyntaxError if !interactive => break,
             Outcome::Interrupted | Outcome::Stopped | Outcome::SyntaxError | Outcome::Continue => {
                 if let Some(editor) = &mut editor

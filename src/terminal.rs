@@ -15,6 +15,19 @@ pub fn interrupted() -> bool {
     INTERRUPTED.swap(false, Ordering::Relaxed)
 }
 
+pub fn catch_interrupt() -> nix::Result<()> {
+    let action = SigAction::new(
+        SigHandler::Handler(interrupt),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+    // SAFETY: 处理函数只写原子标志。
+    unsafe {
+        signal::sigaction(SIGINT, &action)?;
+    }
+    Ok(())
+}
+
 pub fn signals(child: bool) -> nix::Result<()> {
     for sig in [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE] {
         let handler = if child {

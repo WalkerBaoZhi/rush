@@ -31,47 +31,66 @@ class Gate(unittest.TestCase):
 
     @patch("review.output")
     def test_single_packet_preserves_git_order(self, run):
-        run.return_value = file_diff("README.md", 35_000) + file_diff("src/main.rs", 40_000)
+        run.return_value = file_diff("README.md", 5_000) + file_diff("src/main.rs", 40_000)
         packet, = review.packets("base", "tree", b"goal")
         self.assertTrue(packet.endswith(run.return_value))
 
     @patch("review.output")
-    def test_limit_includes_prefix(self, run):
-        first = file_diff("src/a.rs", 60_000)
-        run.return_value = first
-        packet, = review.packets("base", "tree", b"goal")
-        size = 120_000 - len(packet) - len(file_diff("src/b.rs", 0))
+    def test_budget_and_stable_scope(self, run):
+        first = file_diff("src/a.rs", 24_000)
+        size = review.DIFF_LIMIT - len(first) - len(file_diff("src/b.rs", 0))
         run.return_value = first + file_diff("src/b.rs", size)
         exact, = review.packets("base", "tree", b"goal")
-        self.assertEqual(len(exact), 120_000)
+        self.assertTrue(exact.endswith(run.return_value))
         run.return_value = first + file_diff("src/b.rs", size + 1)
-        self.assertEqual(len(list(review.packets("base", "tree", b"goal"))), 2)
+        for brief in (b"goal", b"x" * 16000):
+            parts = list(review.packets("base", "tree", brief))
+            self.assertEqual(len(parts), 2)
+            self.assertTrue(parts[0].endswith(first))
+            self.assertTrue(parts[1].endswith(file_diff("src/b.rs", size + 1)))
+            self.assertTrue(all(len(p) <= 64 * 1024 for p in parts))
+        with self.assertRaises(ValueError):
+            list(review.packets("base", "tree", b"x" * review.PREFIX_LIMIT))
 
     @patch("review.output")
-    def test_split_priority_and_reproducibility(self, run):
-        readme = file_diff("README.md", 45_000)
-        docs = file_diff("docs/guide.md", 35_000)
-        manifest = file_diff("Cargo.toml", 5_000)
-        script = file_diff("scripts/review.py", 15_000)
-        source = file_diff("src/main.rs", 60_000)
-        test = file_diff("tests/cli.rs", 30_000)
-        run.return_value = manifest + readme + docs + script + source + test
+    def test_related_tests_stay_with_source(self, run):
+        source = file_diff("src/agent/approval.rs", 25_000)
+        test = file_diff("tests/approval.rs", 20_000)
+        other = file_diff("src/a.rs", 15_000)
+        run.return_value = source + other + test
         parts = list(review.packets("base", "tree", b"goal"))
-        prefix = parts[0].split(b"diff --git ", 1)[0]
-        self.assertEqual(parts, [prefix + manifest + source + script + test,
-                                 prefix + readme + docs])
-        again = list(review.packets("base", "tree", b"goal"))
-        self.assertEqual(again, parts)
-        self.assertEqual(list(map(review.digest, again)), list(map(review.digest, parts)))
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(parts[0].endswith(other))
+        self.assertTrue(parts[1].endswith(source + test))
+        self.assertEqual(parts, list(review.packets("base", "tree", b"goal")))
 
     @patch("review.output")
-    def test_oversized_file_isolated(self, run):
-        files = [file_diff("src/a.rs", 100), file_diff("src/b.rs", 125_000),
-                 file_diff("src/c.rs", 100)]
-        run.return_value = b"".join(files)
-        parts = list(review.packets("base", "tree", b"goal"))
-        prefix = parts[0].split(b"diff --git ", 1)[0]
-        self.assertEqual(parts, [prefix + file for file in files])
+    def test_hunks_and_oversized_file(self, run):
+        header = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n"
+        h1 = b"@@ -1 +1 @@\n-old\n+" + b"a" * 30000 + b"\n"
+        h2 = b"@@ -9 +9 @@\n-old\n+" + b"b" * 30000 + b"\n"
+        run.return_value = header + h1 + h2
+        a, b = review.packets("base", "tree", b"goal")
+        self.assertTrue(a.endswith(header + h1))
+        self.assertTrue(b.endswith(header + h2))
+        for bad in [header + h1 + b"x"*50000, file_diff("src/f.rs", 125_000)]:
+            run.return_value = bad
+            with self.assertRaises(ValueError):
+                list(review.packets("base", "tree", b"goal"))
+
+    @patch("review.output")
+    def test_context(self, run):
+        run.side_effect = [b"100644 blob oid", b"one\ntwo\nthree\n"]
+        self.assertTrue(review.context("tree", ["src/file.rs:2-2"]).endswith(b"\ntwo\n"))
+        self.assertEqual(run.call_args.args, ("git", "cat-file", "blob", "tree:src/file.rs"))
+        for unsafe in ["src/../outside.rs:1-1", "/etc/hosts:1-2", "tests/key.txt:2-2"]:
+            with self.assertRaises(ValueError):
+                review.context("tree", [unsafe])
+        for entry in [[b"120000 blob oid"], [b"100644 blob oid", b"one\0two"],
+                      [b"100644 blob oid", b"one\n"]]:
+            run.side_effect = entry
+            with self.assertRaises(ValueError):
+                review.context("tree", ["src/file.rs:1-2"])
 
     @patch("review.output")
     def test_reject_empty_or_binary(self, run):

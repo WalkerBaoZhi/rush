@@ -10,6 +10,7 @@ pub enum Condition {
 
 #[derive(Clone)]
 pub struct Pipeline {
+    pub tail: Option<Box<SimpleCommand>>,
     pub negate: bool,
     pub iteration: Option<(Loop, Vec<Pipeline>)>,
     pub branches: Vec<Branch>,
@@ -231,6 +232,7 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
         let negate = keyword(input, b"!");
         skip_layout(input);
         let mut pipeline = Pipeline {
+            tail: None,
             background: false,
             condition,
             negate,
@@ -266,13 +268,16 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
                 }
                 pipeline.iteration = Some((header, body));
             }
-            skip_space(input);
+            let tail = command(input, true)?;
+            if !tail.redirects.is_empty() {
+                pipeline.tail = Some(Box::new(tail));
+            }
         } else {
             loop {
                 if input.peek().is_none() {
                     return Err(TRAILING);
                 }
-                pipeline.commands.push(command(input)?);
+                pipeline.commands.push(command(input, false)?);
                 let mut op = input.clone();
                 if op.next() != Some(b'|') || op.peek() == Some(&b'|') {
                     break;
@@ -321,7 +326,7 @@ fn skip_space(input: &mut Input<'_>) {
         while input.next_if(|b| *b != b'\n').is_some() {}
     }
 }
-fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
+fn command(input: &mut Input<'_>, tail: bool) -> Result<SimpleCommand, &'static str> {
     let mut cmd = SimpleCommand::default();
     loop {
         skip_space(input);
@@ -338,6 +343,9 @@ fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
                     _ => return Err("仅支持标准流重定向"),
                 });
             } else {
+                if tail {
+                    return Err("块尾仅允许重定向");
+                }
                 if cmd.words.is_empty() {
                     if word.assignment().is_some() {
                         cmd.assignments.push(word);
@@ -354,7 +362,7 @@ fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
         }
         cmd.redirects.push(redirect(input, fd)?);
     }
-    if cmd.words.is_empty() && cmd.assignments.is_empty() {
+    if !tail && cmd.words.is_empty() && cmd.assignments.is_empty() {
         return Err("缺少命令");
     }
     Ok(cmd)

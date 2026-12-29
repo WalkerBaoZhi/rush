@@ -3,6 +3,15 @@ use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal::*};
 use nix::sys::termios::{SetArg::TCSANOW, Termios, tcgetattr, tcsetattr};
 use nix::unistd::{Pid, getpgrp, getpid, setpgid, tcgetpgrp, tcsetpgrp};
 use std::io::stdin;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::OnceLock;
+
+// 块内 stdin 可被替换，作业控制始终使用原终端。
+static TTY: OnceLock<OwnedFd> = OnceLock::new();
+pub fn tty() -> nix::Result<&'static OwnedFd> {
+    TTY.get().ok_or(Errno::ENOTTY)
+}
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -58,22 +67,28 @@ pub fn init() -> nix::Result<bool> {
         setpgid(getpid(), getpid())?;
         tcsetpgrp(stdin(), getpgrp())?;
     }
+    let fd = stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(nix::libc::EIO)))?;
+    TTY.set(fd).map_err(|_| Errno::EALREADY)?;
     Ok(true)
 }
 
 // 从交出终端起，正常返回和所有错误路径都必须恢复 Shell 的前台组和终端模式。
-pub struct Foreground(Termios);
+pub struct Foreground(Termios, &'static OwnedFd);
 
 impl Foreground {
     pub fn save() -> nix::Result<Self> {
-        tcgetattr(stdin()).map(Self)
+        let fd = tty()?;
+        Ok(Self(tcgetattr(fd)?, fd))
     }
 
     pub fn give(group: Pid, modes: Option<&Termios>) -> nix::Result<Self> {
         let saved = Self::save()?;
-        tcsetpgrp(stdin(), group)?;
+        tcsetpgrp(saved.1, group)?;
         if let Some(modes) = modes {
-            tcsetattr(stdin(), TCSANOW, modes)?;
+            tcsetattr(saved.1, TCSANOW, modes)?;
         }
         Ok(saved)
     }
@@ -81,10 +96,10 @@ impl Foreground {
 
 impl Drop for Foreground {
     fn drop(&mut self) {
-        if let Err(e) = tcsetpgrp(stdin(), getpgrp()) {
+        if let Err(e) = tcsetpgrp(self.1, getpgrp()) {
             eprintln!("rush: 恢复前台进程组: {e}");
         }
-        if let Err(e) = tcsetattr(stdin(), TCSANOW, &self.0) {
+        if let Err(e) = tcsetattr(self.1, TCSANOW, &self.0) {
             eprintln!("rush: 恢复终端属性: {e}");
         }
     }

@@ -193,7 +193,7 @@ impl Jobs {
             while !job.live.is_empty() {
                 if let Some(sig) = job.stopped() {
                     if self.tty {
-                        job.modes = Some(tcgetattr(io::stdin())?);
+                        job.modes = Some(tcgetattr(crate::terminal::tty()?)?);
                     }
                     return Ok(128 + sig as u8);
                 }

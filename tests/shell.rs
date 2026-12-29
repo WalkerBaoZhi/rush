@@ -1940,7 +1940,7 @@ fn conditional_units() {
         "if true; then true; fi | true",
         "true | if true; then true; fi",
         "if true; then true; fi &",
-        "if true; then true; fi >out",
+        "if true; then true; fi >out | true",
         "true $(if true; then true)",
         "if true; then\ntrue\n",
         "if true; then true",
@@ -1951,7 +1951,7 @@ fn conditional_units() {
         "for 1x in a; do true; done",
         "for PWD in; do true; done",
         "for OLDPWD in; do true; done",
-        "while true; do true; done >out",
+        "for i in a; do :; done >out &",
         "for x in a; do\ntrue",
         "for",
         "while",
@@ -2002,5 +2002,26 @@ fn loop_control() {
             b"",
             "",
         );
+    }
+}
+
+#[test]
+fn block_streams() {
+    let s = Sandbox::new();
+    let unit = "alias p='/bin/echo result'
+false && if true; then :; fi >skip
+for i in a b; do if true; then /bin/echo $i; continue; fi >>~/inner; exit 8; done >outer
+alias p=false; while true; do /bin/cat; break; done <inn* >$HOME/$(p) 2>&1
+until false; do /bin/echo c 1>&2; break; done 2>>res*
+/bin/cat result; /bin/cat";
+    check(s.run(&["-c", unit], b"rest"), 0, b"a\nb\nc\nrest", "");
+    assert!(!s.0.join("skip").exists());
+    assert_eq!(fs::read(s.0.join("outer")).unwrap(), b"");
+    for tail in [">missing/*", "<input >partial 2>missing/file"] {
+        let cmd =
+            format!("if true; then exit 8; fi {tail}; /bin/echo $?; /bin/cat; /bin/echo err 1>&2");
+        let out = s.run(&["-c", &cmd], b"rest");
+        assert!(out.stderr.ends_with(b"err\n"));
+        check(out, 0, b"1\nrest", "rush");
     }
 }

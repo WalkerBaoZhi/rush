@@ -309,6 +309,77 @@ with shell() as run:
     run(b"@\xff\n")
     assert b"result:2" in run(b"probe $?\n")
 
+def compound_jobs(run):
+    proc = Path(f'/proc/{run.pid}')
+    modes = termios.tcgetattr(run.fd)
+
+    def until(check):
+        end = time.monotonic() + 3
+        while not check():
+            assert time.monotonic() < end, check
+            time.sleep(.01)
+
+    def command(line):
+        data = run(line if line in (b'\x03', b'\x1a') else line + b'\n')
+        assert os.tcgetpgrp(run.fd) == run.pid, data
+        assert termios.tcgetattr(run.fd) == modes, data
+        return data
+
+    def children(pid):
+        return Path(f'/proc/{pid}/task/{pid}/children').read_text().split()
+
+    def recovered():
+        assert b'\r\n' + os.fsencode(home) + b'\r\n' in command(b'/bin/pwd')
+
+    assert b'\r\n2\r\n' in command(b'for x in a b; do /bin/echo "$x"; done | /usr/bin/wc -l')
+    loop = b'for x in a; do cd /; /bin/echo "$(pwd)"; done'
+    assert b'\r\n/\r\n' in command(loop + b' | /bin/cat')
+    recovered()
+    assert b'[' in command(loop + b' >bgout &')
+    until(lambda: not children(run.pid))
+    assert (home / 'bgout').read_bytes() == b'/\n'
+    assert b'Done' in command(b'jobs')
+    recovered()
+
+    def descendants(pid):
+        return [p for c in children(pid) for p in [c, *descendants(c)]]
+
+    for nested in (False, True):
+        body = b'true $(/bin/sleep 30)' if nested else b'/bin/sleep 30'
+        os.write(run.fd, b'if true; then ' + body + b'; fi | /bin/cat\n')
+        until(lambda: os.tcgetpgrp(run.fd) not in (0, run.pid))
+        group = os.tcgetpgrp(run.fd)
+        until(lambda: any(Path(f'/proc/{p}/comm').read_text().strip() == 'sleep'
+                          for p in descendants(run.pid)))
+        tracked = [Path(f'/proc/{p}') for p in descendants(run.pid)]
+        if not nested:
+            assert b'Stopped' in command(b'\x1a')
+            recovered()
+            assert b'Stopped' in command(b'jobs')
+            command(b'bg')
+            assert b'Running' in command(b'jobs')
+            recovered()
+            os.write(run.fd, b'fg\n')
+            until(lambda: os.tcgetpgrp(run.fd) == group)
+        command(b'\x03')
+        recovered()
+        assert not children(run.pid)
+        until(lambda: not any(p.exists() for p in tracked))
+
+    def snapshot():
+        assert not children(run.pid)
+        return {p.name: os.readlink(p) for p in (proc / 'fd').iterdir()}
+
+    for line, status in [(b'true $(/bin/echo ok)', b'0'),
+                         (b'if true; then true; fi | /bin/false', b'1'),
+                         (b'if true; then pwd; fi >out', b'0')]:
+        before = snapshot()
+        for _ in range(100):
+            assert b'\r\n' + status + b'\r\n' in command(line + b'; /bin/echo $?')
+        assert snapshot() == before, line
+    assert (home / 'out').read_text() == str(home) + '\n'
+
+
 # 模型只收到去掉 @ 的任务原文。前台作业结束后恢复提示符和退出状态。
 with socket.socket() as sock:
     sock.bind(('127.0.0.1', 0))
@@ -321,11 +392,12 @@ with socket.socket() as sock:
     version = "1" * 32
     slot = cfg.parent / f'credential-chosen-{version}'
     slot.touch(mode=0o600)
-    slot.write_text('fixture')
+    slot.write_text('fixture-secret-81')
     cfg.write_text('version=2\n[agent]\nprovider="chosen"\nmodel="fixture"\n'
                    '[providers.chosen]\nprotocol="openai-chat"\n' +
                    saved_config.split('\n', 2)[2] + f'credential="file:{version}"\n')
     cfg.chmod(0o600)
+    cfg.parent.chmod(0o700)
     import ctypes
     libc = ctypes.CDLL(None)
     fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -338,6 +410,14 @@ with socket.socket() as sock:
         for term in ('xterm', 'dumb'):
             with shell(term) as run:
                 run()
+                if term == 'dumb':
+                    try:
+                        compound_jobs(run)
+                    except Exception:
+                        # Let Rush reap active jobs before the fixture forces exit.
+                        os.kill(run.pid, signal.SIGHUP)
+                        os.waitid(os.P_PID, run.pid, os.WEXITED | os.WNOWAIT)
+                        raise
                 assert b'result:two\r\n' in run(b'probe one; @@help two # @unused\n')
                 assert b'result:three\r\n' in run(b'probe ok &&\n@local three\n')
                 assert b'result:four\r\n' in run(b'probe ok &&\n@@help four\n')
@@ -349,8 +429,14 @@ with socket.socket() as sock:
                 assert b'result:ok\r\n' in run(b'LOCAL=2 probe ok\n')
                 run(b'export HOME=/missing\n')
         assert not select.select([sock, fd], [], [], 0)[0]
-        cfg.read_bytes()
-        slot.read_bytes()
+        with shell('dumb') as run:
+            run()
+            os.write(run.fd, b'@control\n')
+            from session_config import accept_local
+            with accept_local(run, sock)[0] as conn:
+                conn.settimeout(2)
+                assert conn.recv(5, socket.MSG_WAITALL) == b'POST '
+            run()
         assert {wd for wd, _, _, _ in struct.iter_unpack('iIII', os.read(fd, 4096))} == ids
     finally:
         os.close(fd)

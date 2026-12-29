@@ -56,10 +56,9 @@ impl Session {
 
     fn capture(
         &mut self,
-        mut list: Vec<parser::Pipeline>,
+        list: Vec<parser::Pipeline>,
         total: &mut usize,
     ) -> Result<(Vec<u8>, u8), Error> {
-        self.aliases.expand(&mut list)?;
         let owner = !self.capturing;
         let _tty = if self.jobs.tty {
             Some(terminal::Foreground::save().map_err(failure)?)

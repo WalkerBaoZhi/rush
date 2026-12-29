@@ -30,6 +30,14 @@ enum Part {
 }
 
 impl Word {
+    pub fn collect_lists<'a>(&'a mut self, stack: &mut Vec<&'a mut [crate::parser::Pipeline]>) {
+        for part in &mut self.parts {
+            if let Part::Substitution { list, .. } = part {
+                stack.push(list);
+            }
+        }
+    }
+
     pub fn has_substitution(&self) -> bool {
         self.parts
             .iter()
@@ -227,7 +235,12 @@ fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> 
             .clone()
             .take(before.len() - input.len() - 1)
             .collect();
-        let list = crate::parser::parse(&source)?;
+        let list = match crate::parser::parse(&source) {
+            Err(crate::parser::BLOCK | crate::parser::TRAILING) => {
+                return Err("命令替换内语法不完整");
+            }
+            result => result?,
+        };
         return Ok(Part::Substitution { list, quoted });
     }
     let braced = input.next_if_eq(&b'{').is_some();
@@ -327,7 +340,9 @@ fn double_quoted(input: &mut Input<'_>, parts: &mut Vec<Part>) -> Result<(), &'s
 pub fn reserved(name: &[u8]) -> bool {
     matches!(
         name,
-        b"!" | b"if"
+        b"{" | b"}"
+            | b"!"
+            | b"if"
             | b"then"
             | b"elif"
             | b"else"

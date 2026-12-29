@@ -519,6 +519,15 @@ with socket.socket() as sock:
     for term in ('xterm', 'dumb'):
         with shell(term) as run:
             run()
+            run(b'if true >cancel-if; then\n', b'\r\n> ')
+            run(b'\x03')
+            assert b'result:130' in run(b'probe $?\n')
+            assert not (home / 'cancel-if').exists()
+            run(b'if true; then\n', b'\r\n> ')
+            run(b'@foo inside\n', b'\r\n> ')
+            run(b'@@foo local\n', b'\r\n> ')
+            data = run(b'fi\n')
+            assert b'result:inside' in data and b'result:local' in data
             run(b'alias single=@foo double=@@foo\n')
             assert b'result:first' in run(b'single first\n')
             assert b'result:second' in run(b'double second\n')

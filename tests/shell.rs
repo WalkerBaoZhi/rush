@@ -1872,3 +1872,69 @@ fn substitution_cleanup() {
         "",
     );
 }
+
+#[test]
+fn conditional_units() {
+    let s = Sandbox::new();
+    s.program("interrupt", "kill -INT $$");
+    s.program("ordinary", "exit 130");
+    s.program("if", "echo literal");
+    for (unit, status, out) in [
+        ("! false | true || ! true | false", 0, ""),
+        ("! ordinary && /bin/echo ok", 0, "ok\n"),
+        ("! exit 7", 7, ""),
+        ("! exit 130", 130, ""),
+        ("! false", 0, ""),
+        ("false && if exit 1; then exit 2; fi || true", 0, ""),
+        ("! if interrupt; then exit 8; fi; true", 130, ""),
+        ("if true; then false; elif exit 7; then true; fi", 1, ""),
+        ("if false; then exit 1; fi", 0, ""),
+        (
+            "if false; then exit 1; else /bin/echo yes | /bin/cat; fi",
+            0,
+            "yes\n",
+        ),
+        (
+            "export B=bad; if false; then exit 1; elif true; then cd /; export A=ok; unset B; else exit 2; fi; pwd; /bin/echo $A$B",
+            0,
+            "/\nok\n",
+        ),
+        (r"K=if; 'if'; i\f; $K", 0, "literal\nliteral\nliteral\n"),
+        (
+            "alias p='/bin/echo old'\nif\n p\nthen\n unalias p; alias p='/bin/echo new'\n p; /bin/echo $(if true; then /bin/echo $(p); fi)\nfi\np",
+            0,
+            "old\nold\nold\nnew\n",
+        ),
+    ] {
+        check(s.run(&["-c", unit], b""), status, out.as_bytes(), "");
+        check(s.run(&[], unit.as_bytes()), status, out.as_bytes(), "");
+    }
+    let nested = |n| format!("{}true{}", "if true; then ".repeat(n), "; fi".repeat(n));
+    check(s.run(&["-c", &nested(32)], b""), 0, b"", "");
+    for bad in [
+        "if true; then true; fi | true",
+        "true | if true; then true; fi",
+        "if true; then true; fi &",
+        "if true; then true; fi >out",
+        "true $(if true; then true)",
+        "if true; then\ntrue\n",
+        "if true; then true",
+        "if then true; fi",
+        "if true; then fi",
+        "if true; then true; else fi",
+        "for",
+        "while",
+        "until",
+        "case x in esac",
+        "{ true; }",
+        "(true)",
+        "f() { true; }",
+        "true <<EOF",
+        &nested(33),
+    ] {
+        let unit = format!("true >marker; {bad}");
+        check(s.run(&[], unit.as_bytes()), 2, b"", "rush");
+        check(s.run(&["-c", &unit], b""), 2, b"", "rush");
+        assert!(!s.0.join("marker").exists(), "{bad}");
+    }
+}

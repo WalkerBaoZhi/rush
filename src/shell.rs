@@ -273,7 +273,29 @@ impl Session {
                 _ => {}
             }
             self.jobs.interruption = None;
-            match self.pipeline(pipeline.commands, pipeline.background) {
+            let result = if pipeline.branches.is_empty() {
+                self.pipeline(pipeline.commands, pipeline.background)
+            } else {
+                let mut selected = Vec::new();
+                for (test, body) in pipeline.branches {
+                    if !test.is_empty() {
+                        let control = self.execute(Ok(test));
+                        if !matches!(control, Outcome::Continue) || self.fatal.is_some() {
+                            return control;
+                        }
+                        if self.status != 0 {
+                            continue;
+                        }
+                    }
+                    selected = body;
+                    break;
+                }
+                if selected.is_empty() {
+                    self.status = 0;
+                }
+                Ok(self.execute(Ok(selected)))
+            };
+            match result {
                 Ok(Outcome::Continue) => {
                     if self.fatal.is_some() {
                         return Outcome::Continue;
@@ -287,6 +309,9 @@ impl Session {
                     eprintln!("rush: 启动作业: {error}");
                     self.status = 1;
                 }
+            }
+            if pipeline.negate {
+                self.status = u8::from(self.status == 0);
             }
         }
         Outcome::Continue

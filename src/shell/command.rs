@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStringExt;
 
 #[derive(Default)]
 pub(super) struct Command {
+    pub block: Option<Box<parser::Pipeline>>,
     pub assignment_status: u8,
     pub argv: Vec<OsString>,
     pub redirects: Vec<Redirect<(OsString, bool)>>,
@@ -81,6 +82,7 @@ impl Command {
             });
         }
         Ok(Self {
+            block: cmd.block,
             assignment_status: 0,
             argv,
             redirects,
@@ -127,7 +129,7 @@ impl Session {
     pub(super) fn commit_environment(&mut self, next: Environment) {
         // 管道及后台内置在 fork 子进程中运行，不能操作从父会话继承的作业表。
         if self.environment.main_pid != std::process::id() {
-            if self.capturing {
+            if self.capturing || self.nested {
                 self.environment = next;
             }
             return;

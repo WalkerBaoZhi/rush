@@ -1937,10 +1937,9 @@ fn conditional_units() {
     let nested = |n| format!("{}true{}", "if true; then ".repeat(n), "; fi".repeat(n));
     check(s.run(&["-c", &nested(32)], b""), 0, b"", "");
     for bad in [
-        "if true; then true; fi | true",
-        "true | if true; then true; fi",
-        "if true; then true; fi &",
-        "if true; then true; fi >out | true",
+        "! if true; then true; fi &",
+        "if true; then true & fi",
+        "if true; then true; fi & true",
         "true $(if true; then true)",
         "if true; then\ntrue\n",
         "if true; then true",
@@ -2024,4 +2023,119 @@ until false; do /bin/echo c 1>&2; break; done 2>>res*
         assert!(out.stderr.ends_with(b"err\n"));
         check(out, 0, b"1\nrest", "rush");
     }
+}
+
+#[test]
+fn compound_jobs() {
+    let s = Sandbox::new();
+    for (code, status, out) in [
+        (
+            r#"for x in a b; do /bin/echo "$x"; done | /usr/bin/wc -l"#,
+            0,
+            "2\n",
+        ),
+        (
+            "while true; do /bin/echo hi; break; done | if false; then exit 9; elif true; then /bin/cat; fi | until false; do /bin/cat; break; done",
+            0,
+            "hi\n",
+        ),
+        (
+            "until false; do /bin/echo x; break; done | for i in a; do /bin/cat; done | while true; do /bin/cat; exit 7; done",
+            7,
+            "x\n",
+        ),
+        (
+            "for x in a b; do /bin/echo $x; done | /bin/cat",
+            0,
+            "a\nb\n",
+        ),
+        (
+            "true | if true; then export Z=inner; /usr/bin/printenv Z; unset Z; /bin/echo x$Z; fi",
+            0,
+            "inner\nx\n",
+        ),
+        (
+            "if true; then /bin/echo chain; fi | while true; do /bin/cat; break; done | until false; do /bin/cat; break; done | for i in a; do /bin/cat; done",
+            0,
+            "chain\n",
+        ),
+        ("! true | if true; then exit 5; fi", 0, ""),
+        (
+            "if true; then /usr/bin/yes; fi | /usr/bin/head -n 1",
+            0,
+            "y\n",
+        ),
+        (
+            "if true; then /bin/echo file; /bin/echo pipe >&2; fi 2>&1 >f | /bin/cat; /bin/cat f; /bin/echo parent",
+            0,
+            "pipe\nfile\nparent\n",
+        ),
+        (
+            "alias p='/bin/echo ok'\nexport X=a; Y=b; true | if true; then cd /; unset X; export Y=c; unalias p; exit 6; fi; /bin/echo $? $X $Y; /usr/bin/printenv X; /bin/cat f\np",
+            0,
+            "6 a b\na\nfile\nok\n",
+        ),
+    ] {
+        check(s.run(&["-c", code], b""), status, out.as_bytes(), "");
+    }
+    for (op, status, msg) in [
+        ("fg", 1, "fg/bg"),
+        ("bg", 1, "fg/bg"),
+        ("break", 2, "循环"),
+        ("continue", 2, "循环"),
+    ] {
+        let code = format!("for i in a; do true | if true; then {op}; fi; exit $?; done");
+        check(s.run(&["-c", &code], b""), status, b"", msg);
+    }
+    let o = s.run(
+        &[
+            "-c",
+            "if true; then /bin/echo bad >marker; fi | if true; then true; fi >missing*",
+        ],
+        b"",
+    );
+    assert!(!o.status.success() && !s.0.join("marker").exists(), "{o:?}");
+}
+
+#[test]
+fn background_blocks() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("data"), "explicit\n").unwrap();
+    for (job, out, name) in [
+        ("if true; then /bin/echo bg; fi &", "bg\n", "if … fi"),
+        (
+            "if true; then /bin/cat; fi | /bin/cat &",
+            "",
+            "if … fi | /bin/cat",
+        ),
+        (
+            "for i in secret; do /bin/cat; done <data &",
+            "explicit\n",
+            "for … done",
+        ),
+    ] {
+        let code = format!("{job}\n/bin/sleep 0.2");
+        let o = s.run(&["-c", &code], b"stdin\n");
+        assert_eq!(o.stderr, format!("[1] Running {name}\n").as_bytes());
+        check(o, 0, out.as_bytes(), name);
+    }
+    check(s.run(&["-c","X=parent\nif true; then X=child; cd /; /bin/echo $X; exit 9; fi &\n/bin/sleep 0.2; /bin/echo $X; /bin/cat data"],b""),0,b"child\nparent\nexplicit\n","Running if");
+    s.program(
+        "group",
+        r#"exec /usr/bin/python3 -c 'import os; assert os.getppid()==os.getpgrp(); print(os.getpgrp())'"#,
+    );
+    let code = "/bin/sleep 3 &\nif true; then jobs; group; /bin/echo $(group); exit 4; fi | /bin/cat &\n/bin/sleep 0.3\njobs";
+    let o = s.run(&["-c", code], b"");
+    let output = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<_> = output.lines().collect();
+    assert!(
+        o.status.success()
+            && lines.len() == 4
+            && lines[0].parse::<u32>().is_ok()
+            && lines[1].parse::<u32>().is_ok()
+            && lines[0] != lines[1]
+            && output.contains("[1] Running /bin/sleep")
+            && output.contains("[2] Done"),
+        "{o:?}"
+    );
 }

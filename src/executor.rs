@@ -88,10 +88,15 @@ impl Drop for Restore {
 impl Streams {
     pub fn install(self) -> io::Result<Restore> {
         let saved = Restore(Self::stage(&mut None, true)?);
+        self.connect()?;
+        Ok(saved)
+    }
+
+    pub fn connect(self) -> io::Result<()> {
         dup2_stdin(&self.input)?;
         dup2_stdout(&self.output)?;
         dup2_stderr(&self.error)?;
-        Ok(saved)
+        Ok(())
     }
 
     pub fn stage(next: &mut Option<io::PipeReader>, last: bool) -> io::Result<Self> {

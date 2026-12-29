@@ -10,7 +10,6 @@ pub enum Condition {
 
 #[derive(Clone)]
 pub struct Pipeline {
-    pub tail: Option<Box<SimpleCommand>>,
     pub negate: bool,
     pub iteration: Option<(Loop, Vec<Pipeline>)>,
     pub branches: Vec<Branch>,
@@ -21,6 +20,7 @@ pub struct Pipeline {
 
 #[derive(Default, Clone)]
 pub struct SimpleCommand {
+    pub block: Option<Box<Pipeline>>,
     pub assignments: Vec<Word>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
@@ -203,6 +203,56 @@ fn branches(input: &mut Input<'_>, depth: usize) -> Result<Vec<Branch>, &'static
 
 type Branch = (Vec<Pipeline>, Vec<Pipeline>);
 
+fn segment(input: &mut Input<'_>, depth: usize) -> Result<SimpleCommand, &'static str> {
+    if input.peek().is_none() {
+        return Err(TRAILING);
+    }
+    if let Some(kind) = [b"if".as_slice(), b"for", b"while", b"until"]
+        .into_iter()
+        .find(|k| keyword(input, k))
+    {
+        let mut pipeline = Pipeline {
+            background: false,
+            condition: Condition::Always,
+            negate: false,
+            iteration: None,
+            branches: Vec::new(),
+            commands: Vec::new(),
+        };
+        if depth >= 32 {
+            return Err("复合命令超过 32 层");
+        }
+        let inner = depth + 1;
+        if kind == b"if" {
+            pipeline.branches = branches(input, inner)?
+        } else {
+            let header = if kind == b"for" {
+                for_header(input)?
+            } else {
+                Loop::While(sequence(input, inner)?, kind == b"until")
+            };
+            if input.peek().is_none() {
+                return Err(BLOCK);
+            }
+            if !keyword(input, b"do") {
+                return Err("循环缺少 do");
+            }
+            let body = sequence(input, inner)?;
+            if !keyword(input, b"done") {
+                return Err("循环缺少 done");
+            }
+            pipeline.iteration = Some((header, body));
+        }
+        let tail = command(input, true)?;
+        Ok(SimpleCommand {
+            block: Some(Box::new(pipeline)),
+            ..tail
+        })
+    } else {
+        command(input, false)
+    }
+}
+
 fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
     let mut list = Vec::new();
     let mut condition = Condition::Always;
@@ -232,7 +282,6 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
         let negate = keyword(input, b"!");
         skip_layout(input);
         let mut pipeline = Pipeline {
-            tail: None,
             background: false,
             condition,
             negate,
@@ -240,52 +289,16 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
             branches: Vec::new(),
             commands: Vec::new(),
         };
-        if let Some(kind) = [b"if".as_slice(), b"for", b"while", b"until"]
-            .into_iter()
-            .find(|k| keyword(input, k))
-        {
-            if depth >= 32 {
-                return Err("复合命令超过 32 层");
+        loop {
+            pipeline.commands.push(segment(input, depth)?);
+            let mut op = input.clone();
+            if op.next() != Some(b'|') || op.peek() == Some(&b'|') {
+                break;
             }
-            let inner = depth + 1;
-            if kind == b"if" {
-                pipeline.branches = branches(input, inner)?
-            } else {
-                let header = if kind == b"for" {
-                    for_header(input)?
-                } else {
-                    Loop::While(sequence(input, inner)?, kind == b"until")
-                };
-                if input.peek().is_none() {
-                    return Err(BLOCK);
-                }
-                if !keyword(input, b"do") {
-                    return Err("循环缺少 do");
-                }
-                let body = sequence(input, inner)?;
-                if !keyword(input, b"done") {
-                    return Err("循环缺少 done");
-                }
-                pipeline.iteration = Some((header, body));
-            }
-            let tail = command(input, true)?;
-            if !tail.redirects.is_empty() {
-                pipeline.tail = Some(Box::new(tail));
-            }
-        } else {
-            loop {
-                if input.peek().is_none() {
-                    return Err(TRAILING);
-                }
-                pipeline.commands.push(command(input, false)?);
-                let mut op = input.clone();
-                if op.next() != Some(b'|') || op.peek() == Some(&b'|') {
-                    break;
-                }
-                *input = op;
-                skip_layout(input);
-            }
+            *input = op;
+            skip_layout(input);
         }
+
         condition = match input.next() {
             None if depth > 0 => return Err(BLOCK),
             None => {

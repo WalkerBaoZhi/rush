@@ -2,6 +2,14 @@
 
 本文档提供 Rush `0.8.0` 的完整配置格式、凭据后端、权限边界、交互管理命令、编辑快捷键与构建验证说明。产品概览与快速上手见[项目首页](../README.md)。
 
+## 单参数分发
+
+v0.9 R1 开发版只对单个非选项参数做本地判断。多参数直接执行，`rush -- PROGRAM` 强制执行程序，`rush -a TASK` 强制进入 Agent。脚本、`-c`、重定向的命令流和无前缀 REPL 输入保持 Shell 语义。程序失败后不会转给模型。
+
+- 已存在的路径、PATH 同名文件优先，包括不可执行文件。直接 argv 的 PATH 缺省用 `/bin:/usr/bin`，空串不搜索，非空列表中的空段代表当前目录。找不到返回 127，无法执行返回 126。
+- `rush '帮我添加清华的软件源'`、`rush '阅读 ./test.in'` 和 `rush 'please explain pipes'` 在无同名程序时按默认权限进入 Agent。即使 stdin 重定向，明确任务也会发送到配置端点，请勿包含秘密。缺少配置或凭据时返回 1。
+- `rush 'gti status'`、`rush 'ls -la'` 按完整程序名查找，不会拆词。`rush '中文'`、`rush 'disk usage summary'` 若无同名程序则需选择。stdin、stderr 均为终端且有前台控制终端时，在脱敏预览后输入 `a` / `agent` 发送原文，或 `p` / `program` 执行原名。忽略大小写和首尾空白。空行、其他回答或 EOF 返回 1，Ctrl+C 返回 130。无法询问时返回 2 并提示显式入口。
+
 ## 模型配置
 
 默认读取 `$XDG_CONFIG_HOME/rush/config.toml`。若 `XDG_CONFIG_HOME` 未设置或不是绝对路径，则回退为 `$HOME/.config/rush/config.toml`。Rush 不会搜索当前项目目录，也不会读取编辑器配置。

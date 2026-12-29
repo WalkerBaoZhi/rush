@@ -62,6 +62,12 @@ def shell(term='xterm', root=home / "config"):
             os.waitpid(pid, 0)
         os.close(fd)
 
+if sys.argv[2:] == ["fusion"]:
+    from fusion import check_fusion
+    check_fusion(shell, config.with_suffix('.toml'))
+    sys.exit(0)
+
+
 if sys.argv[2:] == ["session_context"]:
     from session_context import check_context
     check_context(shell, config, history)

@@ -17,11 +17,7 @@ def event(delta, finish):
             + json.dumps(data).encode() + b'\n\ndata: [DONE]\n\n')
 
 
-def check_context(shell, config, history):
-    root = Path.cwd()
-    sub = root / 'sub'
-    sub.mkdir()
-    (root / 'echo').symlink_to('/bin/echo')
+def install_inspector(root, strict=False):
     read_fd, write_fd = os.pipe()
     baseline = {}
     for n in os.listdir('/proc/self/fd'):
@@ -36,6 +32,9 @@ def check_context(shell, config, history):
     check.write_text(f"""#!/usr/bin/python3
 import os
 baseline = {baseline!r}
+extra = set(os.environ) - {set(os.environ)!r} - {{'TERM', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'OLDPWD'}}
+if {strict}:
+    assert not extra, extra
 assert not any(any(tag in k for tag in ('CONTEXT', 'RECENT_COMMANDS', 'LAST_STATUS',
     'CHANGE_DIRECTORY', 'RUSH_DIRECTORY', 'RUSH_CWD')) for k in os.environ)
 for n in os.listdir('/proc/self/fd'):
@@ -54,6 +53,14 @@ print('isolated')
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+def check_context(shell, config, history):
+    root = Path.cwd()
+    sub = root / 'sub'
+    sub.mkdir()
+    (root / 'echo').symlink_to('/bin/echo')
+    install_inspector(root)
     config.write_text('history=file\n')
     with shell() as run:
         run()

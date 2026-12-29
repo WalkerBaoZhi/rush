@@ -1,5 +1,6 @@
 """Session snapshots, synthetic credentials and two isolated local endpoints."""
 import os
+from unittest.mock import patch
 import select
 import socket
 import json
@@ -53,15 +54,11 @@ def check_session(shell, home):
             assert b'\r\n1\r\n' in run(b'/bin/echo $?\n')
             quiet()
 
-        with shell(root=one) as run:
+        with patch.dict(os.environ, S3_REF='fixture1'), shell(root=one) as run:
             run()
-            run(b'export S3_REF=fixture1\n')
-            assert b'demo' in run(b'@@status\n')
-            def task(sock, value):
-                prompt = run(b'@test\n', b'[yes/N] > ')
-                assert str(sock.getsockname()[1]).encode() in prompt and value not in prompt
-                quiet()
-                os.write(run.fd, b'yes\n')
+            def request(run, sock, value):
+                if not select.select([sock], [], [], 2)[0]:
+                    raise AssertionError(run(prompt=b"[yes/N] > "))
                 with sock.accept()[0] as conn:
                     conn.settimeout(2)
                     with conn.makefile('rb') as r:
@@ -73,6 +70,28 @@ def check_session(shell, home):
                                  b'data: {"choices":[{"index":0,"delta":{"content":"s3ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
                 assert b's3ok' in run()
                 quiet()
+            os.write(run.fd, b'@test\n')
+            request(run, a, b'fixture1')
+            (home / 'sub').mkdir()
+            run(b'cd sub\n')
+            assert str(home / 'sub').encode() in run(b'pwd\n')
+            os.write(run.fd, b'@test\n')
+            request(run, a, b'fixture1')
+            run(b'export S3_REF=fixture2\n')
+            run(b'@test\n', b'[yes/N] > ')
+            run(b'no\n')
+            quiet()
+
+        with shell(root=one) as run:
+            run()
+            run(b'export S3_REF=fixture1\n')
+            assert b'demo' in run(b'@@status\n')
+            def task(sock, value):
+                prompt = run(b'@test\n', b'[yes/N] > ')
+                assert str(sock.getsockname()[1]).encode() in prompt and value not in prompt
+                quiet()
+                os.write(run.fd, b'yes\n')
+                request(run, sock, value)
             # 确认期间替换同路径文件，审批不得转用于新文件。
             run(b'@stale\n', b'[yes/N] > ')
             config(one, b)

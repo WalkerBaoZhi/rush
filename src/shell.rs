@@ -1,4 +1,5 @@
 mod command;
+mod directory;
 pub(crate) mod environment;
 use command::Command;
 use environment::Environment;
@@ -497,12 +498,28 @@ impl Session {
                 self.change_variables(name == b"export", args, cmd.overlay.as_ref(), &mut streams),
                 false,
             ),
+            b"true" | b":" => (0, false),
+            b"false" => (1, false),
+            b"cd" if args.len() <= 1 => {
+                let target = directory::target(args, effective);
+                let result = target.and_then(|(path, print)| {
+                    self.cd(
+                        path,
+                        print,
+                        cmd.hidden_args || args.is_empty(),
+                        &mut streams,
+                    )
+                });
+                if let Err(message) = result {
+                    let _ = writeln!(streams.error, "rush: cd: {message}");
+                    return (1, false);
+                }
+                (0, false)
+            }
             b"cd" | b"pwd" | b"exit" => run_builtin(
                 program,
                 args,
                 self.status,
-                effective,
-                cmd.hidden_args,
                 &mut streams.output,
                 &mut streams.error,
             ),
@@ -526,8 +543,6 @@ fn run_builtin(
     program: &OsStr,
     args: &[OsString],
     previous: u8,
-    effective: &Environment,
-    hidden_args: bool,
     mut output: impl Write,
     mut error: impl Write,
 ) -> (u8, bool) {
@@ -546,20 +561,6 @@ fn run_builtin(
                 output.write_all(b"\n")
             })
             .map_err(|e| format!("pwd: {e}")),
-        (b"cd", _) if args.len() <= 1 => args
-            .first()
-            .cloned()
-            .or_else(|| effective.get(OsStr::new("HOME")))
-            .ok_or_else(|| "cd: 未设置 HOME".to_string())
-            .and_then(|path| {
-                env::set_current_dir(&path).map_err(|e| {
-                    if hidden_args || args.is_empty() {
-                        format!("cd: {e}")
-                    } else {
-                        format!("cd: {path:?}: {e}")
-                    }
-                })
-            }),
         _ => {
             let _ = writeln!(error, "rush: {program:?}: 内置命令或参数错误");
             return (2, false);

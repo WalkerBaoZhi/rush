@@ -67,6 +67,10 @@ impl Environment {
         self.vars.get(key)?.value.clone()
     }
 
+    pub(super) fn remember_directory(&mut self, old: OsString) {
+        self.vars.entry("OLDPWD".into()).or_default().value = Some(old);
+    }
+
     pub(crate) fn set(
         &mut self,
         name: &OsStr,

@@ -194,11 +194,6 @@ fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
     if cmd.words.is_empty() && cmd.assignments.is_empty() {
         return Err("缺少命令");
     }
-    if cmd.words.first().and_then(Word::bare) == Some(b"cd")
-        && cmd.words.get(1).and_then(Word::bare) == Some(b"-")
-    {
-        return Err("暂不支持 cd -");
-    }
     Ok(cmd)
 }
 

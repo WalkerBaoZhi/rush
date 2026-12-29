@@ -55,24 +55,39 @@ pub const OPEN: &str = "命令替换未闭合";
 
 // 每层单独维护引用和词首状态，物理行续接和右括号查找共用规则。
 pub fn scan(input: &mut Input<'_>, depth: usize) -> Result<(), &'static str> {
+    scan_nested(input, depth, 0, None)
+}
+
+// 在寻找命令替换的右括号时，参数 word 有独立的引号和注释规则。
+fn scan_nested(
+    input: &mut Input<'_>,
+    depth: usize,
+    braces: usize,
+    operand: Option<bool>,
+) -> Result<(), &'static str> {
+    if braces > 32 {
+        return Err("参数展开超过 32 层");
+    }
     if depth > 16 {
         return Err("命令替换超过 16 层");
     }
     let mut quote = None;
     let mut start = true;
     while let Some(c) = input.next() {
-        if quote.is_none() && start && c == b'#' {
+        if operand.is_none() && quote.is_none() && start && c == b'#' {
             while input.next_if(|b| *b != b'\n').is_some() {}
             continue;
         }
         start = quote.is_none() && b" \t\n;|&<>".contains(&c);
         match c {
+            b'}' if operand.is_some() && quote.is_none() => return Ok(()),
+            b'\'' if operand == Some(true) => {}
             b'\\' if quote != Some(b'\'') => {
                 if input.next().ok_or(JOIN)? == b'$'
                     && quote.is_none()
                     && input.next_if_eq(&b'(').is_some()
                 {
-                    scan(input, depth + 1)?;
+                    scan_nested(input, depth + 1, braces, None)?;
                 }
             }
             b'\'' | b'"' if quote == Some(c) => quote = None,
@@ -82,12 +97,19 @@ pub fn scan(input: &mut Input<'_>, depth: usize) -> Result<(), &'static str> {
                     if input.peek() == Some(&b'(') {
                         return Err("不支持算术展开");
                     }
-                    scan(input, depth + 1)?;
+                    scan_nested(input, depth + 1, braces, None)?;
+                } else if input.next_if_eq(&b'{').is_some() {
+                    scan_nested(
+                        input,
+                        depth,
+                        braces + 1,
+                        Some(operand == Some(true) || quote.is_some()),
+                    )?;
                 } else {
                     input.next_if_eq(&b'$');
                 }
             }
-            b')' if quote.is_none() && depth > 0 => return Ok(()),
+            b')' if operand.is_none() && quote.is_none() && depth > 0 => return Ok(()),
             _ => {}
         }
     }
@@ -106,7 +128,7 @@ pub fn read_unit(
         return Err(Continuation::Join);
     }
     match parse(line) {
-        Err(reason @ (SINGLE | DOUBLE | OPEN | TRAILING | BLOCK)) => {
+        Err(reason @ (crate::word::BRACE | SINGLE | DOUBLE | OPEN | TRAILING | BLOCK)) => {
             line.push(b'\n');
             Err(Continuation::More(reason))
         }

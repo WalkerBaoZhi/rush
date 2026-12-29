@@ -154,7 +154,7 @@ fn reject_whole_command_before_execution() {
         "**",
         "\\",
         "'ok' | | wc",
-        "${bad:-x}",
+        "${bad:=x}",
         "2>&3",
         "3>file",
         ">> >file",
@@ -1826,6 +1826,7 @@ fn substitution_limits() {
     );
     s.program("mark", ": > marker");
     for line in [
+        "X=1 A=${X:-$(emit 1)} B=${X:+$(emit 4194304)} C=$(emit 4194304)",
         "A=$(emit 4194303)",
         "A=$(emit 4194304)",
         "A=$(emit 4194304) B=$(emit 4194304)",
@@ -1834,6 +1835,8 @@ fn substitution_limits() {
     }
     check(s.run(&["-c", "A=$(emit 4194305)"], b""), 1, b"", "4 MiB");
     for expr in [
+        "${X:-$(emit 4194305)}",
+        "${X:-$(emit 4194304)}$(emit 4194304)$(emit 1)",
         "$(emit 4194305)",
         "$(emit 4194304)$(emit 4194304)$(emit 1)",
         "$(/usr/bin/head -c1 /dev/zero)",
@@ -2138,4 +2141,124 @@ fn background_blocks() {
             && output.contains("[2] Done"),
         "{o:?}"
     );
+}
+
+#[test]
+fn parameter_expansion() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '<%s>\n' "$@""#);
+    fs::write(s.0.join("x.file"), "").unwrap();
+    for line in [
+        r#"X=; Y=ok; probe ${X:-a b} ${Y:+c} ${Y:-no} ${X:+no} ${#X} ${#Y}"#,
+        r#"probe ${X:-} ${X:-""} ${X:-"a b"} ${X:-'c d'} ${X:-e\ f} ${X:-\}}"#,
+        r#"probe "${X:-}" "${X:+alt}" "${X:-"a b"}" "${X:-'a b'}" "${X:-\"\\\$\`\}}""#,
+        r#"X=你好; probe ${A:-${B:-ok}} ${A:-${#X}} ${A:-$(/bin/echo "${B:-hi}")} ${#X}"#,
+        r#"false; probe ${#?} ${?:-x} ${?:+ok} ${$:+pid} ${PWD:-bad}"#,
+        r#"probe ${A:-~/x} "${A:-~/x}" ${A:-*.file} "${A:-*.file}""#,
+        r#"A=old; A=new probe ${A:-x} >${A:-out}; /bin/cat old"#,
+        r#"export A=${X:-a b *}; probe "$A"; if true; then for x in ${X:-a b}; do probe "$x"; done; fi"#,
+    ] {
+        let expected = s.launch("/bin/sh", &["-c", line], b"");
+        check(s.run(&["-c", line], b""), 0, &expected.stdout, "");
+        assert!(expected.status.success(), "{line}");
+    }
+    check(
+        s.run(
+            &[
+                "-c",
+                r#"X='*.file'; probe ${X:-no} ${A:-$X} ${A:-$(/bin/echo '*.file')}"#,
+            ],
+            b"",
+        ),
+        0,
+        b"<*.file>\n<*.file>\n<*.file>\n",
+        "",
+    );
+    check(
+        s.run(&[], b"X=\xff\xfe; probe ${#X} ${X:-x} ${Y:-\xff}\n"),
+        0,
+        b"<2>\n<\xff\xfe>\n<\xff>\n",
+        "",
+    );
+    check(
+        s.run(&[], b"alias a=probe\nalias a=false; probe ${X:-$(a ok)}\n"),
+        0,
+        b"<<ok>>\n",
+        "",
+    );
+    check(s.run(&["-c",r#"A=1 B=${A:+$(/bin/echo "$A")}; probe "$B"; X=; C=${X:-$(/bin/echo ok; exit 7)}; probe "$?" "$C""#],b""),0,b"<1>\n<7>\n<ok>\n","");
+    check(
+        s.run(&["-c", r#"cd /; probe "${OLDPWD:-no}" "${PWD:+ok}""#], b""),
+        0,
+        format!("<{}>\n<ok>\n", s.0.display()).as_bytes(),
+        "",
+    );
+    let pid = s.run(&["-c", "/bin/echo ${$:-x} ${#$}"], b"");
+    let text = String::from_utf8(pid.stdout).unwrap();
+    let (digits, length) = text.trim().split_once(' ').unwrap();
+    assert!(digits.parse::<u32>().is_ok());
+    assert_eq!(digits.len().to_string(), length);
+    for (line, code) in [
+        (
+            "A=1 B=${A:-$(/usr/bin/touch marker)}; true ${A:-missing*} ${X:+missing*}",
+            0,
+        ),
+        ("X=1; A=${X:-$(exit 7)}", 0),
+        ("X=; A=${X:-$(/bin/echo ok; exit 7)}", 7),
+        ("X=1; true ${X:-$(/usr/bin/head -c 9000000 /dev/zero)}", 0),
+        ("true ${X:-$(/usr/bin/head -c 1 /dev/zero)}", 1),
+        ("true >marker | true ${X:-missing*}", 1),
+        ("true >${X:-two paths}", 1),
+        ("true >${X:+none}", 1),
+        ("alias a='probe ${X:-$(true)}'", 2),
+    ] {
+        let out = s.run(&["-c", line], b"");
+        assert_eq!(out.status.code(), Some(code), "{line} {out:?}");
+        assert!(!s.0.join("marker").exists());
+    }
+    let out = s.run(&["-c", "X=private/path; true >${X:-file}"], b"");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private"));
+}
+
+#[test]
+fn invalid_parameter_is_atomic() {
+    let s = Sandbox::new();
+    for bad in [
+        "V-x",
+        "V+x",
+        "V:=x",
+        "V=x",
+        "V:?x",
+        "V?x",
+        "V#x",
+        "V%x",
+        "V/a/b",
+        "V:0:1",
+        "!V",
+        "#",
+        "#0",
+        "#@",
+        "#*",
+        "#1",
+        "1:-x",
+        "@:-x",
+        "#V:-x",
+        "V:-$(true ||)",
+        "V:-'",
+        "V:-$(true",
+        "V:-${X:=bad}",
+    ] {
+        let line = format!("true >marker; V=1; true ${{{bad}}}");
+        let out = s.run(&["-c", &line], b"");
+        assert_eq!(out.status.code(), Some(2), "{line} {out:?}");
+        assert!(!s.0.join("marker").exists());
+    }
+    for n in [32, 33] {
+        let line = format!("true {}ok{}", "${X:-".repeat(n), "}".repeat(n));
+        assert_eq!(
+            s.run(&["-c", &line], b"").status.code(),
+            Some(if n == 32 { 0 } else { 2 })
+        );
+    }
 }

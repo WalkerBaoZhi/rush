@@ -31,31 +31,36 @@ class Gate(unittest.TestCase):
 
     @patch("review.output")
     def test_single_packet_preserves_git_order(self, run):
-        run.return_value = file_diff("README.md", 5_000) + file_diff("src/main.rs", 40_000)
+        run.return_value = file_diff("README.md", 5_000) + file_diff("src/main.rs", 15_000)
         packet, = review.packets("base", "tree", b"goal")
         self.assertTrue(packet.endswith(run.return_value))
 
     @patch("review.output")
     def test_budget_and_stable_scope(self, run):
+        self.assertEqual(review.DIFF_LIMIT, 24 * 1024)
+        self.assertEqual(review.PREFIX_LIMIT, 16 * 1024)
         first = file_diff("src/a.rs", 24_000)
         size = review.DIFF_LIMIT - len(first) - len(file_diff("src/b.rs", 0))
         run.return_value = first + file_diff("src/b.rs", size)
         exact, = review.packets("base", "tree", b"goal")
         self.assertTrue(exact.endswith(run.return_value))
+        max_brief = b"goal" + b"x" * (40 * 1024 - len(exact))
+        full, = review.packets("base", "tree", max_brief)
+        self.assertEqual(len(full), 40 * 1024)
         run.return_value = first + file_diff("src/b.rs", size + 1)
-        for brief in (b"goal", b"x" * 16000):
+        for brief in (b"goal", max_brief):
             parts = list(review.packets("base", "tree", brief))
             self.assertEqual(len(parts), 2)
             self.assertTrue(parts[0].endswith(first))
             self.assertTrue(parts[1].endswith(file_diff("src/b.rs", size + 1)))
-            self.assertTrue(all(len(p) <= 64 * 1024 for p in parts))
+            self.assertTrue(all(len(p) <= review.DIFF_LIMIT + review.PREFIX_LIMIT for p in parts))
         with self.assertRaises(ValueError):
-            list(review.packets("base", "tree", b"x" * review.PREFIX_LIMIT))
+            list(review.packets("base", "tree", max_brief + b"x"))
 
     @patch("review.output")
     def test_related_tests_stay_with_source(self, run):
-        source = file_diff("src/agent/approval.rs", 25_000)
-        test = file_diff("tests/approval.rs", 20_000)
+        source = file_diff("src/agent/approval.rs", 12_000)
+        test = file_diff("tests/approval.rs", 10_000)
         other = file_diff("src/a.rs", 15_000)
         run.return_value = source + other + test
         parts = list(review.packets("base", "tree", b"goal"))
@@ -65,10 +70,38 @@ class Gate(unittest.TestCase):
         self.assertEqual(parts, list(review.packets("base", "tree", b"goal")))
 
     @patch("review.output")
+    def test_related_tests_split_over_budget(self, run):
+        source = file_diff("src/agent/approval.rs", 18_000)
+        test = file_diff("tests/approval.rs", 10_000)
+        run.return_value = source + test
+        parts = list(review.packets("base", "tree", b"goal"))
+        self.assertEqual(len(parts), 2)
+        diffs = [part.split(b"goal\n", 1)[1] for part in parts]
+        self.assertTrue(all(len(diff) <= 24 * 1024 for diff in diffs))
+        self.assertEqual(b"".join(diffs), run.return_value)
+
+    @patch("review.output")
+    def test_python_tests_stay_with_source(self, run):
+        source = file_diff("scripts/review.py", 12_000)
+        test = file_diff("scripts/test_review.py", 10_000)
+        other = file_diff("scripts/setup.py", 15_000)
+        run.return_value = source + other + test
+        a, b = review.packets("base", "tree", b"goal")
+        self.assertTrue(a.endswith(source + test))
+        self.assertTrue(b.endswith(other))
+
+    @patch("review.output")
+    def test_single_hunk_over_budget(self, run):
+        header = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n"
+        run.return_value = header + b"@@ -1 +1 @@\n-old\n+" + b"x" * 30_000 + b"\n"
+        with self.assertRaises(ValueError):
+            list(review.packets("base", "tree", b"goal"))
+
+    @patch("review.output")
     def test_hunks_and_oversized_file(self, run):
         header = b"diff --git a/f b/f\n--- a/f\n+++ b/f\n"
-        h1 = b"@@ -1 +1 @@\n-old\n+" + b"a" * 30000 + b"\n"
-        h2 = b"@@ -9 +9 @@\n-old\n+" + b"b" * 30000 + b"\n"
+        h1 = b"@@ -1 +1 @@\n-old\n+" + b"a" * 15000 + b"\n"
+        h2 = b"@@ -9 +9 @@\n-old\n+" + b"b" * 15000 + b"\n"
         run.return_value = header + h1 + h2
         a, b = review.packets("base", "tree", b"goal")
         self.assertTrue(a.endswith(header + h1))

@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 REPO = "WalkerBaoZhi/rush"
-DIFF_LIMIT = 48 * 1024
+DIFF_LIMIT = 24 * 1024
 PREFIX_LIMIT = 16 * 1024
 STATE = Path.home() / ".local/state/codearts-review"
 REVIEWER = Path.home() / ".local/bin/codearts-review"

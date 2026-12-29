@@ -2,6 +2,12 @@
 
 更新于 2026-12-29（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## CodeArts 审查分片 · 2026-12-29
+
+S8a 跨模块审查在 auditor-v2 默认推理下连续两次触及 65,536 token 上限（`finish=length`）。将每片差异从 48 KiB 下调至 24 KiB，前缀仍限 16 KiB。基于 `5ac70a3` 离线复现，三个文件共 45,105 字节的模拟差异由 1 包（45,265 字节）变为 3 包（每包 15,195 字节，含前缀）。
+
+`python3 scripts/test_review.py` 12 项通过（含精确边界、40 KiB 总包上限、30,000 字节单 hunk 拒绝与超限配对拆分），`git diff --check` 通过。仅本地修改，未提交或推送。S8a 待在最新 `dev` 上复审以验证截断是否解决，S8b 未启动。
+
 ## S7 命令替换 · 2026-12-29
 
 - 基线 `origin/dev a745d14` 离线构建后运行 `rush -c 'echo $(echo ok)'`，stdout 为空，stderr 为 `rush: 暂不支持该参数或命令替换`，退出 2。实现后 stdout 为 `ok` 加 LF，退出 0。

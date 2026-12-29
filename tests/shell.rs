@@ -151,7 +151,7 @@ fn reject_whole_command_before_execution() {
         "> ",
         "'a",
         "$(",
-        "*",
+        "**",
         "\\",
         "'ok' | | wc",
         "${bad:-x}",
@@ -1553,3 +1553,4 @@ fn s4_raw_directory_and_direct_argv() {
     s.program("true", "printf '%s' \"$1\"; exit 23");
     check(s.run(&["true", "~/x"], b""), 23, b"~/x", "");
 }
+mod glob;

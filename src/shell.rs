@@ -41,9 +41,9 @@ pub struct Session {
 enum Stage<'a> {
     Wizard(Box<dyn FnOnce() -> io::Result<u8> + 'a>),
     Switch(&'a Switch, io::PipeWriter),
-    Command(SimpleCommand),
+    Command(Command),
     Models(&'a View, Query<'a>),
-    Agent(SimpleCommand),
+    Agent(Command),
 }
 
 impl Session {
@@ -220,7 +220,7 @@ impl Session {
 
     // 以独立前台作业运行同一二进制，沿用终端交接和信号处理。任务不经 Shell 解析。
     pub fn agent(&mut self, task: &[u8], mode: crate::agent::Mode) {
-        use crate::{agent::Mode, word::Word};
+        use crate::agent::Mode;
         if !std::str::from_utf8(task).is_ok_and(|s| !s.trim().is_empty() && !s.contains('\0')) {
             eprintln!("rush: @ 后需要非空的 UTF-8 任务");
             self.status = 2;
@@ -231,8 +231,8 @@ impl Session {
             Mode::Auto => "auto",
             Mode::Full => "full",
         };
-        let command = SimpleCommand {
-            words: [
+        let command = Command {
+            argv: [
                 b"/proc/self/exe".as_slice(),
                 b"--permissions",
                 permission.as_bytes(),
@@ -240,7 +240,7 @@ impl Session {
                 task,
             ]
             .into_iter()
-            .map(Word::literal)
+            .map(|b| OsStr::from_bytes(b).to_owned())
             .collect(),
             ..Default::default()
         };
@@ -286,7 +286,23 @@ impl Session {
     }
 
     fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
-        self.launch(commands.into_iter().map(Stage::Command), background)
+        let mut stages = Vec::with_capacity(commands.len());
+        for command in commands {
+            let prepared = Command::prepare(command, self.status, &self.environment);
+            if terminal::interrupted() || matches!(&prepared, Err(e) if e.0 == 130) {
+                self.status = 130;
+                return Ok(Outcome::Interrupted);
+            }
+            match prepared {
+                Ok(cmd) => stages.push(Stage::Command(cmd)),
+                Err(error) => {
+                    self.status = error.0;
+                    eprintln!("rush: {}", error.1);
+                    return Ok(Outcome::Continue);
+                }
+            }
+        }
+        self.launch(stages.into_iter(), background)
     }
 
     fn launch<'a>(
@@ -342,21 +358,12 @@ impl Session {
                 Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
                 Stage::Wizard(run) => {
                     wizard = Some(run);
-                    SimpleCommand::default()
+                    Command::default()
                 }
-                Stage::Models(..) => SimpleCommand::default(),
+                Stage::Models(..) => Command::default(),
                 Stage::Switch(plan, pipe) => {
                     review = Some((plan, pipe));
-                    SimpleCommand::default()
-                }
-            };
-            let cmd = match Command::prepare(cmd, self.status, &self.environment) {
-                Ok(cmd) => cmd,
-                Err(message) => {
-                    job.terminate();
-                    eprintln!("rush: {message}");
-                    self.status = 2;
-                    return Ok(Outcome::Continue);
+                    Command::default()
                 }
             };
             let mut streams = match Streams::stage(&mut input, index + 1 == count) {
@@ -476,7 +483,7 @@ impl Session {
 
     fn run_stage(&mut self, mut streams: Streams, cmd: Command, parent: bool) -> (u8, bool) {
         for redirect in cmd.redirects {
-            if let Err(error) = streams.redirect(redirect, self.status, &self.environment) {
+            if let Err(error) = streams.redirect(redirect) {
                 if parent && terminal::interrupted() {
                     self.jobs.interruption = Some(Outcome::Interrupted);
                     eprintln!();

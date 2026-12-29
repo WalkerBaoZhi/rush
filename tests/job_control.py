@@ -52,6 +52,21 @@ def restored():
 try:
     prompt()
     original = termios.tcgetattr(tty)
+    Path("stdin7").write_bytes(b"explicit")
+    send(b'/bin/echo "[$(/bin/cat)][$("/bin/cat" <stdin7)]"\n')
+    assert b"[][explicit]" in restored()
+    for key in (b"\x03", b"\x1a"):
+        send(b"true $(/bin/sleep 30) >cancelled\n")
+        until(lambda: children() and os.getpgid(children()[0]) != pid)
+        assert os.tcgetpgrp(tty) == pid
+        send(key)
+        restored()
+        send(b"/bin/echo status=$?; jobs; /bin/echo recovered\n")
+        data = restored()
+        assert b"Stopped" not in data and b"Running" not in data
+        assert b"recovered\r\n" in data and not Path("cancelled").exists()
+        if key == b"\x03":
+            assert b"status=130" in data, data
     # 多层有穷分支让扫描持续到观察到打开的目录描述符。
     scan = Path("scan")
     scan.mkdir()
@@ -95,6 +110,9 @@ try:
     assert not Path("after").exists()
     send(b'jobs\n')
     assert b'Stopped' in restored()
+    send(b'/bin/echo "inner[$(jobs)]"\n')
+    assert b"inner[]" in restored()
+    assert os.getpgid(group) == group
     send(b'bg %1\n')
     assert b'Running' in restored()
     send(b'fg\n')

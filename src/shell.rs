@@ -1,6 +1,7 @@
 mod command;
 mod directory;
 pub(crate) mod environment;
+mod substitution;
 use command::Command;
 use environment::Environment;
 mod recent;
@@ -26,6 +27,8 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    capturing: bool,
+    fatal: Option<u8>,
     pub aliases: crate::alias::Aliases,
     pub environment: Environment,
     observed: Option<View>,
@@ -272,6 +275,9 @@ impl Session {
             self.jobs.interruption = None;
             match self.pipeline(pipeline.commands, pipeline.background) {
                 Ok(Outcome::Continue) => {
+                    if self.fatal.is_some() {
+                        return Outcome::Continue;
+                    }
                     if let Some(reason) = self.jobs.interruption.take() {
                         return reason;
                     }
@@ -288,8 +294,22 @@ impl Session {
 
     fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
         let mut stages = Vec::with_capacity(commands.len());
-        for command in commands {
-            let prepared = Command::prepare(command, self.status, &self.environment);
+        let mut total = 0;
+        for mut command in commands {
+            let prepared = self.substitute(&mut command, &mut total).and_then(|last| {
+                let mut result = Command::prepare(command, self.status, &self.environment)?;
+                result.assignment_status = last;
+                Ok(result)
+            });
+            if let Err(e) = &prepared
+                && self.capturing
+            {
+                self.fatal = Some(e.0);
+            }
+            if matches!(&prepared, Err(e) if e.0 == 128 + nix::libc::SIGTSTP as u8) {
+                self.status = 128 + nix::libc::SIGTSTP as u8;
+                return Ok(Outcome::Stopped);
+            }
             if terminal::interrupted() || matches!(&prepared, Err(e) if e.0 == 130) {
                 self.status = 130;
                 return Ok(Outcome::Interrupted);
@@ -314,7 +334,8 @@ impl Session {
         let count = commands.len();
         let mut input = None;
         let mut job = Job::default();
-        let grouped = self.jobs.tty || background;
+        job.capture = self.capturing;
+        let grouped = !self.capturing && (self.jobs.tty || background);
         // 所有子进程等待读到 EOF，父进程建好进程组并交出终端后才关闭写端。
         let (mut gate, release) = io::pipe()?;
         // 收齐子进程的就绪通知再交出终端，避免首次 Ctrl+C 被继承的处理器吞掉。
@@ -498,7 +519,7 @@ impl Session {
             if let Some(next) = cmd.overlay {
                 self.commit_environment(next);
             }
-            return (0, false);
+            return (cmd.assignment_status, false);
         };
         let effective = cmd.overlay.as_ref().unwrap_or(&self.environment);
         match program.as_bytes() {

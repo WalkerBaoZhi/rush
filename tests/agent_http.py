@@ -296,6 +296,7 @@ def shell_isolation():
         script += "A=1; export B=2; unset B; C=3 @probe zero >capture\n# ignore @\n@probe one; @@help two &&\n@probe three |\n@@help four\n"
         script += "true &&\n@probe *.s5; false && @probe missing*; true\n"
         script += "alias ax=@probe bx=@@help\nax alias &&\nbx local\nunalias -a\n"
+        script += "A=$(@probe inside >inner; @@help local >outer)\n"
         for args, data, expected in [
                 (["@probe", "*.s5"], b"", b"*.s5\0"),
                 (["@probe", ";", "#", "~", ":"], b"", b";\0#\0~\0:\0"),
@@ -304,6 +305,8 @@ def shell_isolation():
             result = subprocess.run([RUSH, *args], cwd=root, env=dict(env, PATH=str(root)),
                                     input=data, capture_output=True, timeout=3)
             assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
+        assert (root / "inner").read_bytes() == b"inside\0"
+        assert (root / "outer").read_bytes() == b"local\0"
         assert not select.select([listener, watch], [], [], 0)[0]
         with task(multi="file") as (proc, conn):
             conn.sendall(HEAD + FIRST + END)

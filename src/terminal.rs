@@ -52,8 +52,12 @@ pub fn init() -> nix::Result<bool> {
 pub struct Foreground(Termios);
 
 impl Foreground {
+    pub fn save() -> nix::Result<Self> {
+        tcgetattr(stdin()).map(Self)
+    }
+
     pub fn give(group: Pid, modes: Option<&Termios>) -> nix::Result<Self> {
-        let saved = Self(tcgetattr(stdin())?);
+        let saved = Self::save()?;
         tcsetpgrp(stdin(), group)?;
         if let Some(modes) = modes {
             tcsetattr(stdin(), TCSANOW, modes)?;
@@ -69,6 +73,47 @@ impl Drop for Foreground {
         }
         if let Err(e) = tcsetattr(stdin(), TCSANOW, &self.0) {
             eprintln!("rush: 恢复终端属性: {e}");
+        }
+    }
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn stop_capture(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+pub fn stopped() -> bool {
+    STOP.swap(false, Ordering::Relaxed)
+}
+
+pub struct CaptureSignals(Vec<(signal::Signal, SigAction)>);
+impl CaptureSignals {
+    pub fn install() -> nix::Result<Self> {
+        let mut guard = Self(Vec::new());
+        stopped();
+        for (sig, handler) in [
+            (SIGINT, interrupt as extern "C" fn(i32)),
+            (SIGTSTP, stop_capture),
+        ] {
+            let action = SigAction::new(
+                SigHandler::Handler(handler),
+                SaFlags::empty(),
+                SigSet::empty(),
+            );
+            // SAFETY: 单线程安装，仅写原子标志。
+            guard
+                .0
+                .push((sig, unsafe { signal::sigaction(sig, &action)? }));
+        }
+        Ok(guard)
+    }
+}
+impl Drop for CaptureSignals {
+    fn drop(&mut self) {
+        for (sig, action) in &self.0 {
+            // SAFETY: 恢复同一信号先前的处理方式。
+            if let Err(e) = unsafe { signal::sigaction(*sig, action) } {
+                eprintln!("rush: 恢复信号: {e}")
+            }
         }
     }
 }

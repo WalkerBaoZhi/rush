@@ -13,6 +13,7 @@ pub struct Job {
     pub group: Option<Pid>,
     pub name: String,
     pub internal: bool,
+    pub capture: bool,
     live: BTreeMap<Pid, Option<Signal>>,
     last: Option<Pid>,
     status: u8,
@@ -27,7 +28,7 @@ impl Job {
     }
 
     fn stopped(&self) -> Option<Signal> {
-        if self.live.values().all(Option::is_some) {
+        if self.capture || self.live.values().all(Option::is_some) {
             self.live.values().find_map(|s| *s)
         } else {
             None
@@ -194,6 +195,12 @@ impl Jobs {
                     if self.tty {
                         job.modes = Some(tcgetattr(io::stdin())?);
                     }
+                    return Ok(128 + sig as u8);
+                }
+                if job.capture
+                    && let Some(sig) = job.interrupted
+                {
+                    job.terminate();
                     return Ok(128 + sig as u8);
                 }
                 match waitpid(None, Some(Flag::WUNTRACED | Flag::WCONTINUED)) {

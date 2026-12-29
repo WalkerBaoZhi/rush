@@ -1,25 +1,28 @@
 //! 先解析完整单元，执行到相应管道时再展开变量和打开文件。
 use crate::word::{Input, Word, next_word};
 
+#[derive(Clone)]
 pub enum Condition {
     Always,
     Success,
     Failure,
 }
 
+#[derive(Clone)]
 pub struct Pipeline {
     pub background: bool,
     pub condition: Condition,
     pub commands: Vec<SimpleCommand>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SimpleCommand {
     pub assignments: Vec<Word>,
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
 }
 
+#[derive(Clone)]
 pub enum Redirect<T = Word> {
     Read(T),
     Write { stderr: bool, append: bool, path: T },
@@ -40,32 +43,51 @@ fn joins_next_line(line: &[u8]) -> bool {
     if !line.ends_with(b"\\") {
         return false;
     }
+    matches!(scan(&mut line.iter().copied().peekable(), 0), Err(JOIN))
+}
+
+const JOIN: &str = "需要续行";
+pub const OPEN: &str = "命令替换未闭合";
+
+// 每层单独维护引用和词首状态，物理行续接和右括号查找共用规则。
+pub fn scan(input: &mut Input<'_>, depth: usize) -> Result<(), &'static str> {
+    if depth > 16 {
+        return Err("命令替换超过 16 层");
+    }
     let mut quote = None;
-    // 注释里的引号和反斜杠都不参与续行判断。
     let mut start = true;
-    let mut bytes = line.iter().copied();
-    while let Some(byte) = bytes.next() {
-        if quote.is_none() && start && byte == b'#' {
-            for c in bytes.by_ref() {
-                if c == b'\n' {
-                    break;
-                }
-            }
+    while let Some(c) = input.next() {
+        if quote.is_none() && start && c == b'#' {
+            while input.next_if(|b| *b != b'\n').is_some() {}
             continue;
         }
-        start = quote.is_none() && b" \t\n;|&<>".contains(&byte);
-        match byte {
+        start = quote.is_none() && b" \t\n;|&<>".contains(&c);
+        match c {
             b'\\' if quote != Some(b'\'') => {
-                if bytes.next().is_none() {
-                    return true;
+                if input.next().ok_or(JOIN)? == b'$'
+                    && quote.is_none()
+                    && input.next_if_eq(&b'(').is_some()
+                {
+                    scan(input, depth + 1)?;
                 }
             }
-            b'\'' | b'"' if quote == Some(byte) => quote = None,
-            b'\'' | b'"' if quote.is_none() => quote = Some(byte),
+            b'\'' | b'"' if quote == Some(c) => quote = None,
+            b'\'' | b'"' if quote.is_none() => quote = Some(c),
+            b'$' if quote != Some(b'\'') => {
+                if input.next_if_eq(&b'(').is_some() {
+                    if input.peek() == Some(&b'(') {
+                        return Err("不支持算术展开");
+                    }
+                    scan(input, depth + 1)?;
+                } else {
+                    input.next_if_eq(&b'$');
+                }
+            }
+            b')' if quote.is_none() && depth > 0 => return Ok(()),
             _ => {}
         }
     }
-    false
+    Err(OPEN)
 }
 
 pub type Unit = Result<Vec<Pipeline>, &'static str>;
@@ -80,7 +102,7 @@ pub fn read_unit(
         return Err(Continuation::Join);
     }
     match parse(line) {
-        Err(reason @ (SINGLE | DOUBLE | TRAILING)) => {
+        Err(reason @ (SINGLE | DOUBLE | OPEN | TRAILING)) => {
             line.push(b'\n');
             Err(Continuation::More(reason))
         }
@@ -116,7 +138,7 @@ pub fn parse(line: &[u8]) -> Unit {
                 list.push(pipeline);
                 return Ok(list);
             }
-            Some(b';') => {
+            Some(b';' | b'\n') => {
                 skip_layout(&mut input);
                 if input.peek().is_none() {
                     list.push(pipeline);
@@ -160,7 +182,11 @@ fn skip_layout(input: &mut Input<'_>) {
 fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
     let mut cmd = SimpleCommand::default();
     loop {
-        skip_layout(input);
+        while input.next_if(|b| b" \t".contains(b)).is_some() {}
+        if input.peek() == Some(&b'#') {
+            while input.next_if(|b| *b != b'\n').is_some() {}
+        }
+
         let mut fd = None;
         if let Some(word) = next_word(input)? {
             // 只有紧贴重定向符的未引用数字才是文件描述符。

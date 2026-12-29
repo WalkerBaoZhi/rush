@@ -29,7 +29,7 @@ impl Command {
             }
             hidden_args |= word.expanded();
             if argv.first().is_some_and(|name| name == "export") && word.assignment().is_some() {
-                argv.push(word.path(status, original));
+                argv.push(word.assignment_value(status, original));
             } else {
                 for field in word.fields(status, original) {
                     if field.as_bytes().contains(&b'=') {
@@ -45,7 +45,7 @@ impl Command {
         let mut overlay = None;
         for assignment in cmd.assignments {
             let env = overlay.get_or_insert_with(|| original.clone());
-            let bytes = assignment.path(status, env).into_vec();
+            let bytes = assignment.assignment_value(status, env).into_vec();
             let (name, value) = split_assignment(&bytes).ok_or("无效赋值")?;
             env.set(name, value, !argv.is_empty())?;
         }
@@ -61,7 +61,19 @@ impl Command {
     pub fn builtin(&self) -> bool {
         matches!(
             self.argv.first().map(|p| p.as_bytes()),
-            None | Some(b"cd" | b"pwd" | b"exit" | b"jobs" | b"fg" | b"bg" | b"export" | b"unset")
+            None | Some(
+                b"true"
+                    | b"false"
+                    | b":"
+                    | b"cd"
+                    | b"pwd"
+                    | b"exit"
+                    | b"jobs"
+                    | b"fg"
+                    | b"bg"
+                    | b"export"
+                    | b"unset"
+            )
         )
     }
 }

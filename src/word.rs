@@ -44,14 +44,41 @@ impl Word {
             if matches!(name.as_slice(), b"?" | b"$") && text.starts_with(b"="))
     }
 
+    fn tilde(&self, offset: usize) -> bool {
+        let Some(Part::Bare(first)) = self.parts.first() else {
+            return false;
+        };
+        matches!(first.get(offset..), Some(b"~")) && self.parts.len() == 1
+            || first.get(offset..).is_some_and(|s| s.starts_with(b"~/"))
+    }
+
+    // 在拆字段之前把 HOME 放入字面片段，后续不再解析其中的字节。
+    fn expand_home(&mut self, offset: usize, env: &Environment) {
+        if self.tilde(offset)
+            && let Some(home) = env.get(OsStr::new("HOME")).filter(|h| !h.is_empty())
+            && let Some(Part::Bare(first)) = self.parts.first_mut()
+        {
+            first.splice(offset..=offset, home.as_bytes().iter().copied());
+        }
+    }
+
+    pub fn assignment_value(mut self, status: u8, env: &Environment) -> OsString {
+        if let Some(name) = self.assignment() {
+            self.expand_home(name.len() + 1, env);
+        }
+        self.join(status, env)
+    }
+
     pub fn expanded(&self) -> bool {
-        self.parts
-            .iter()
-            .any(|p| matches!(p, Part::Variable { .. }))
+        self.tilde(0)
+            || self
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Variable { .. }))
     }
 
     pub fn validate_program(&self) -> Result<(), &'static str> {
-        if matches!(self.bare(), Some(b"alias" | b"unalias" | b":")) {
+        if matches!(self.bare(), Some(b"alias" | b"unalias")) {
             return Err("暂不支持该内置命令");
         }
         if matches!(
@@ -77,7 +104,8 @@ impl Word {
         Ok(())
     }
 
-    pub fn fields(self, status: u8, env: &Environment) -> Vec<OsString> {
+    pub fn fields(mut self, status: u8, env: &Environment) -> Vec<OsString> {
+        self.expand_home(0, env);
         let mut fields = Vec::new();
         let mut current = None::<OsString>;
         for part in self.parts {
@@ -110,7 +138,12 @@ impl Word {
         fields
     }
 
-    pub fn path(self, status: u8, env: &Environment) -> OsString {
+    pub fn path(mut self, status: u8, env: &Environment) -> OsString {
+        self.expand_home(0, env);
+        self.join(status, env)
+    }
+
+    fn join(self, status: u8, env: &Environment) -> OsString {
         let mut path = OsString::new();
         for part in self.parts {
             path.push(match part {
@@ -166,7 +199,6 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
     let mut word = Word::default();
     while let Some(byte) = input.next_if(|b| !b" \t\n;|&<>".contains(b)) {
         match byte {
-            b'~' if word.parts.is_empty() => return Err("暂不支持波浪号展开"),
             b'\'' => {
                 let mut text = Vec::new();
                 loop {

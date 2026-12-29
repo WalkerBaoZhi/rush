@@ -2,6 +2,15 @@
 
 更新于 2026-12-29（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## S4 目录与基础内置 · 2026-12-29
+
+- 基线 `origin/dev 198bfff`。先新增 `s4_basics`，旧版对 `/bin/echo ~`、`cd -`、`PATH= true`、`PATH= false`、`PATH= :` 依次返回 2、2、127、127、2，修复后为 0、1、0、1、0（未设置 OLDPWD）。
+- 已实现词首、赋值和重定向的 HOME 展开，物理目录切换、OLDPWD 与导出快照同步、FD 恢复、断管诊断及三个基础内置。直接 argv 保持原样。回环监听与 inotify 验证普通入口无请求、无配置和假凭据读取，显式 Agent 正对照通过。
+- `cargo fmt --all -- --check`、离线锁定的全工作区 Clippy（所有目标、警告视为错误）及 `git diff --check` 通过。沙箱内创建套接字报 EPERM，沙箱外 `cargo test --offline --locked --workspace` 通过 97 项单测和 62 项集成测试，另有 4 个隔离驱动按设计忽略。
+- S4 复核返修。旧版普通 `cd sub` 后再次发起任务出现凭据重新授权提示，原目录被删除时 `cd "$HOME"` 返回 1。修复后普通前台 `cd` 刷新导出快照并保留 Agent 状态，原物理路径不可读时保留 OLDPWD。回环测试验证切目录前后沿用凭据，export 更换凭据后仍需授权。独立进程验证脱困退出码为 0、pwd 与导出目录变量正确。
+- 独立测试进程删除当前目录，验证实际 getcwd 失败与 fchdir 恢复。恢复失败使用注入错误覆盖。断管使用已关闭读端的真实管道。未访问真实模型或验证登录 Shell。
+- 本 worktree 未提交、未推送、未建 PR，待审查。下一步为 S4 复核，S5 未启动。
+
 ## Agent 过期预览 · 2026-12-29
 
 - PR #52 已合入 `dev`（`e03d5d6`）。分支 `fix/agent-stale-preview` 迁移并复核[遗留 P1](https://github.com/WalkerBaoZhi/rush/pull/52#discussion_r5069529582) 的首次修复。增强终端提交前先观察配置，预览缺失或过期时拒绝并提示重试。

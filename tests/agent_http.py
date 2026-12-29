@@ -291,9 +291,10 @@ def shell_isolation():
             fake = root / name
             fake.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\n')
             fake.chmod(0o700)
-        script = "A=1; export B=2; unset B; C=3 @probe zero >capture\n# ignore @\n@probe one; @@help two &&\n@probe three |\n@@help four\n"
+        script = "export OLDPWD; cd .; cd - >back; PATH= true ~ &&\nfalse || : ~/x; export TEST=~/x\n"
+        script += "A=1; export B=2; unset B; C=3 @probe zero >capture\n# ignore @\n@probe one; @@help two &&\n@probe three |\n@@help four\n"
         for args, data, expected in [
-                (["@probe", ";", "#"], b"", b";\0#\0"),
+                (["@probe", ";", "#", "~", ":"], b"", b";\0#\0~\0:\0"),
                 (["-c", script], b"", b"one\0two\0four\0"),
                 ([], script.encode(), b"one\0two\0four\0")]:
             result = subprocess.run([RUSH, *args], cwd=root, env=dict(env, PATH=str(root)),

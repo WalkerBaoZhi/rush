@@ -10,6 +10,7 @@ use std::io::{self, Write};
 
 #[derive(Default)]
 pub struct Job {
+    pub directory: Option<crate::relocation::Channel>,
     pub group: Option<Pid>,
     pub name: String,
     pub internal: bool,
@@ -109,6 +110,7 @@ impl Job {
 
 #[derive(Default)]
 pub struct Jobs {
+    pub completed: Option<crate::relocation::Channel>,
     pub tty: bool,
     pub interruption: Option<crate::shell::Outcome>,
     next: u32,
@@ -128,7 +130,15 @@ impl Jobs {
     }
 
     fn record(&mut self, event: Event) {
-        self.entries.values_mut().any(|job| job.update(event));
+        for job in self.entries.values_mut() {
+            if job.update(event) {
+                // 后台退出只保留 jobs 状态，不接收目录请求。
+                if job.live.is_empty() {
+                    job.directory = None;
+                }
+                break;
+            }
+        }
     }
 
     pub fn refresh(&mut self) {
@@ -239,6 +249,9 @@ impl Jobs {
                 } else {
                     job.interrupted.map(|_| crate::shell::Outcome::Interrupted)
                 };
+                if status == 0 && job.live.is_empty() && self.interruption.is_none() {
+                    self.completed = job.directory.take();
+                }
                 if !job.live.is_empty() {
                     if job.group.is_some() {
                         self.remember(id, job, err);

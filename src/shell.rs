@@ -28,6 +28,7 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    generation: u64,
     pub context: crate::context::Context,
     depth: usize,
     nested: bool,
@@ -51,7 +52,7 @@ enum Stage<'a> {
     Switch(&'a Switch, io::PipeWriter),
     Command(Command),
     Models(&'a View, Query<'a>),
-    Agent(Command),
+    Agent(Command, bool),
 }
 
 impl Session {
@@ -254,7 +255,10 @@ impl Session {
             ..Default::default()
         };
         self.jobs.interruption = None;
-        if let Err(error) = self.launch(std::iter::once(Stage::Agent(command)), false) {
+        if let Err(error) = self.launch(
+            std::iter::once(Stage::Agent(command, mode == Mode::Full)),
+            false,
+        ) {
             eprintln!("rush: 启动 Agent 失败，{error}");
             self.status = 1;
         }
@@ -506,7 +510,7 @@ impl Session {
             let mut review = None;
             let mut channel = None;
             let mut delivery = None;
-            if matches!(stage, Stage::Agent(_) | Stage::Models(..)) {
+            if matches!(stage, Stage::Agent(..) | Stage::Models(..)) {
                 self.refresh_selection()?;
                 let view = if let Stage::Models(v, list) = &stage {
                     query = Some(*list);
@@ -526,18 +530,27 @@ impl Session {
                 }
                 if matches!(
                     stage,
-                    Stage::Agent(_) | Stage::Models(_, Query::Doctor { full: true })
+                    Stage::Agent(..) | Stage::Models(_, Query::Doctor { full: true })
                 ) {
                     report = Some(recent::Report::new(view.clone(), query.is_some())?);
                 }
                 delivery = self.vault.prepare_for(&view)?;
                 channel = Some(view.pipe()?);
             }
-            // 仅内部前台任务通过 fork 继承快照，不占用参数、环境或描述符。
-            let context =
-                matches!(stage, Stage::Agent(_)).then(|| self.context.snapshot(self.status));
+            let context = if let Stage::Agent(_, full) = &stage
+                && let Some((parent, channel)) =
+                    crate::relocation::Channel::pair(self.generation, *full)?
+            {
+                job.directory = Some(parent);
+                Some(crate::relocation::Interactive {
+                    snapshot: self.context.snapshot(self.status),
+                    channel,
+                })
+            } else {
+                None
+            };
             let cmd = match stage {
-                Stage::Command(cmd) | Stage::Agent(cmd) => cmd,
+                Stage::Command(cmd) | Stage::Agent(cmd, _) => cmd,
                 Stage::Wizard(run) => {
                     wizard = Some(run);
                     Command::default()
@@ -603,6 +616,7 @@ impl Session {
             // 子进程独立打开重定向（包括 FIFO），随后 exec 或 _exit，不运行父会话析构。
             match unsafe { fork() } {
                 Ok(ForkResult::Child) => {
+                    drop(job.directory.take());
                     drop(release);
                     drop(ready);
                     drop(input);
@@ -682,6 +696,7 @@ impl Session {
         }
         drop(ready);
         self.status = self.jobs.launch(job, background, release);
+        self.apply_directory(&mut io::stderr());
         if let Some(r) = report {
             r.receive(self)
         }
@@ -789,11 +804,13 @@ impl Session {
                 let _ = writeln!(streams.error, "rush: fg/bg 只能在父会话中使用");
                 (1, false)
             }
-            name @ (b"jobs" | b"fg" | b"bg") => (
-                self.jobs
-                    .builtin(name, args, &mut streams.output, &mut streams.error),
-                false,
-            ),
+            name @ (b"jobs" | b"fg" | b"bg") => {
+                let code = self
+                    .jobs
+                    .builtin(name, args, &mut streams.output, &mut streams.error);
+                self.apply_directory(&mut streams.error);
+                (code, false)
+            }
             _ => (
                 streams.exec(program, args, effective, cmd.hidden_program),
                 false,

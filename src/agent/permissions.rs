@@ -123,7 +123,12 @@ impl Permissions {
         let known = |s: &String| {
             matches!(
                 s.as_str(),
-                "session_context" | "read_file" | "search_text" | "replace_text" | "run_command"
+                "change_directory"
+                    | "session_context"
+                    | "read_file"
+                    | "search_text"
+                    | "replace_text"
+                    | "run_command"
             )
         };
         if r.allow.iter().any(|s| !known(s) || s == "run_command")

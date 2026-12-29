@@ -306,6 +306,11 @@ def shell_isolation():
             result = subprocess.run([RUSH, *args], cwd=root, env=dict(env, PATH=str(root)),
                                     input=data, capture_output=True, timeout=3)
             assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
+        blocks = ("if true; then @probe pipe; fi | /bin/cat\n"
+                  "for x in bg; do @@help $x; done &\n/bin/sleep 0.2")
+        result = subprocess.run([RUSH, "-c", blocks], cwd=root, env=dict(env, PATH=str(root)),
+                                capture_output=True, timeout=3)
+        assert result.returncode == 0 and result.stdout == b"pipe\0bg\0", result
         assert (root / "inner").read_bytes() == b"inside\0"
         assert (root / "outer").read_bytes() == b"local\0"
         assert not select.select([listener, watch], [], [], 0)[0]

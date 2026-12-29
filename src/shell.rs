@@ -29,6 +29,7 @@ pub enum Outcome {
 #[derive(Default)]
 pub struct Session {
     depth: usize,
+    nested: bool,
     capturing: bool,
     fatal: Option<u8>,
     pub aliases: crate::alias::Aliases,
@@ -268,7 +269,7 @@ impl Session {
                 return Outcome::SyntaxError;
             }
         };
-        for pipeline in list {
+        for mut pipeline in list {
             if terminal::interrupted() {
                 self.status = 130;
                 return Outcome::Interrupted;
@@ -279,7 +280,21 @@ impl Session {
                 _ => {}
             }
             self.jobs.interruption = None;
-            let _restore = if let Some(mut tail) = pipeline.tail {
+            // 只有独立前台块在本会话展开并恢复标准流。
+            let tail = if !pipeline.background
+                && let [cmd] = pipeline.commands.as_mut_slice()
+                && let Some(block) = cmd.block.take()
+            {
+                pipeline.iteration = block.iteration;
+                pipeline.branches = block.branches;
+                pipeline
+                    .commands
+                    .pop()
+                    .filter(|cmd| !cmd.redirects.is_empty())
+            } else {
+                None
+            };
+            let _restore = if let Some(mut tail) = tail {
                 match self.block_streams(&mut tail) {
                     Ok(saved) => Some(saved),
                     Err(e) => {
@@ -478,7 +493,7 @@ impl Session {
         // 所有子进程等待读到 EOF，父进程建好进程组并交出终端后才关闭写端。
         let (mut gate, release) = io::pipe()?;
         // 收齐子进程的就绪通知再交出终端，避免首次 Ctrl+C 被继承的处理器吞掉。
-        let (mut ready, preparing) = io::pipe()?;
+        let (mut ready, mut preparing) = io::pipe()?;
         let mut report = None;
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
@@ -552,7 +567,22 @@ impl Session {
             if background && !self.jobs.tty && index == 0 {
                 streams.detach_input()?;
             }
-            if let Some(name) = cmd.argv.first() {
+            if let Some(block) = &cmd.block {
+                if !job.name.is_empty() {
+                    job.name.push_str(" | ");
+                }
+                job.name.push_str(match &block.iteration {
+                    None => "if … fi",
+                    Some((parser::Loop::For(..), _)) => "for … done",
+                    Some((parser::Loop::While(_, until), _)) => {
+                        if *until {
+                            "until … done"
+                        } else {
+                            "while … done"
+                        }
+                    }
+                });
+            } else if let Some(name) = cmd.argv.first() {
                 if !job.name.is_empty() {
                     job.name.push_str(" | ");
                 }
@@ -572,8 +602,12 @@ impl Session {
                     drop(input);
                     let result = (|| -> io::Result<u8> {
                         terminal::signals(true)?;
-                        if grouped {
-                            setpgid(Pid::from_raw(0), job.group.unwrap_or(Pid::from_raw(0)))?;
+                        if grouped
+                            && let Err(e) =
+                                setpgid(Pid::from_raw(0), job.group.unwrap_or(Pid::from_raw(0)))
+                        {
+                            preparing.write_all(&[1])?;
+                            return Err(e.into());
                         }
                         drop(preparing);
                         if gate.read(&mut [0])? != 0 {
@@ -630,7 +664,13 @@ impl Session {
         }
         drop(gate);
         drop(preparing);
-        if let Err(e) = io::copy(&mut ready, &mut io::sink()) {
+        if let Err(e) = ready.read(&mut [0]).and_then(|n| {
+            if n == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other("子进程建组失败"))
+            }
+        }) {
             job.terminate();
             return Err(e);
         }
@@ -653,6 +693,18 @@ impl Session {
                 let _ = writeln!(streams.error, "rush: {error}");
                 return (1, false);
             }
+        }
+        if let Some(block) = cmd.block {
+            if let Err(e) = streams.connect() {
+                eprintln!("rush: 管道: {e}");
+                return (1, false);
+            }
+            self.nested = true;
+            self.depth = 0;
+            // 跳过继承的 Jobs 析构，避免挂断父会话作业。
+            std::mem::forget(std::mem::take(&mut self.jobs));
+            self.execute(Ok(vec![*block]));
+            return (self.fatal.unwrap_or(self.status), false);
         }
         let Some((program, args)) = cmd.argv.split_first() else {
             if let Some(next) = cmd.overlay {
@@ -723,7 +775,7 @@ impl Session {
                 &mut streams.output,
                 &mut streams.error,
             ),
-            b"fg" | b"bg" if !parent => {
+            b"fg" | b"bg" if !parent || self.nested || self.capturing => {
                 let _ = writeln!(streams.error, "rush: fg/bg 只能在父会话中使用");
                 (1, false)
             }

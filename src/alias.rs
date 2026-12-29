@@ -158,12 +158,11 @@ impl Aliases {
                     stack.push(test);
                     stack.push(body);
                 }
-                for cmd in pipeline
-                    .commands
-                    .iter_mut()
-                    .chain(pipeline.tail.as_deref_mut())
-                {
+                for cmd in &mut pipeline.commands {
                     use crate::parser::Redirect::*;
+                    if let Some(block) = cmd.block.as_deref_mut() {
+                        stack.push(std::slice::from_mut(block));
+                    }
                     self.expand_command(&mut cmd.words, &mut tokens, &mut bytes)?;
                     for word in cmd.words.iter_mut().chain(&mut cmd.assignments) {
                         word.collect_lists(&mut stack);

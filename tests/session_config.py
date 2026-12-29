@@ -30,6 +30,29 @@ def check_session(shell, home):
         def quiet():
             assert not select.select([a, b], [], [], .05)[0]
 
+        # 匿名端点不会弹出凭据确认，过期预览必须独立拒绝提交。
+        preview_root = home / 'preview'
+        def replace_target(sock):
+            folder = preview_root / 'rush'
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / 'next.toml'
+            tmp.write_text('provider="openai-chat"\nmodel="demo"\n'
+                           f'base_url="http://127.0.0.1:{sock.getsockname()[1]}/v1"\n')
+            tmp.chmod(0o600)
+            tmp.replace(folder / 'config.toml')
+
+        replace_target(a)
+        with shell(root=preview_root) as run:
+            run()
+            assert b'demo' in run(b'@stop', b'\x1b[11C')
+            replace_target(b)
+            assert b'ASK MODE' in run(b'\x1b[Z', b'\x1b[11C')
+            os.write(run.fd, b'\n')
+            assert b not in select.select([b], [], [], .5)[0], 'stale preview reached B'
+            assert '配置已变更'.encode() in run()
+            assert b'\r\n1\r\n' in run(b'/bin/echo $?\n')
+            quiet()
+
         with shell(root=one) as run:
             run()
             run(b'export S3_REF=fixture1\n')

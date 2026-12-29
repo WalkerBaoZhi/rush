@@ -241,9 +241,9 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                 continue;
             }
             editor::Input::Agent(task, mode) => {
-                let stale = session.preview.as_ref().is_some_and(|view| !view.fresh());
                 session.observe_config();
-                if stale {
+                // 增强编辑器进入 Agent 时已有预览，切换权限模式或提交时可能使它失效。
+                if editor.is_some() && session.preview.as_ref().is_none_or(|view| !view.fresh()) {
                     eprintln!("rush: {}", agent::selection::RETRY);
                     session.status = 1;
                     continue;

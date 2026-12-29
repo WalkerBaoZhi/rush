@@ -56,8 +56,9 @@ try:
     Path("stdin7").write_bytes(b"explicit")
     send(b'/bin/echo "[$(/bin/cat)][$("/bin/cat" <stdin7)]"\n')
     assert b"[][explicit]" in restored()
-    for key in (b"\x03", b"\x1a"):
-        send(b"true $(/bin/sleep 30) >cancelled\n")
+    for key, expr in [(k, e) for k in (b"\x03", b"\x1a")
+                      for e in (b"$(/bin/sleep 30)", b"${NONE:-$(/bin/sleep 30)}")]:
+        send(b"true " + expr + b" >cancelled\n")
         until(lambda: children() and os.getpgid(children()[0]) != pid)
         assert os.tcgetpgrp(tty) == pid
         send(key)

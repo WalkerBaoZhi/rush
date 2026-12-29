@@ -116,7 +116,7 @@ impl Command {
     }
 }
 
-fn split_assignment(bytes: &[u8]) -> Option<(&OsStr, OsString)> {
+pub(super) fn split_assignment(bytes: &[u8]) -> Option<(&OsStr, OsString)> {
     let index = bytes.iter().position(|&b| b == b'=')?;
     Some((
         OsStr::from_bytes(&bytes[..index]),

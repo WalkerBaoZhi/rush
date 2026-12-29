@@ -39,17 +39,33 @@ impl Session {
             Redirect::Read(path) | Redirect::Write { path, .. } => Some(path),
             _ => None,
         });
-        for word in cmd
+        let status = self.status;
+        let mut overlay = None;
+        let count = cmd.assignments.len();
+        for (i, word) in cmd
             .assignments
             .iter_mut()
             .chain(&mut cmd.words)
             .chain(paths)
+            .enumerate()
         {
+            if i == count {
+                overlay = None;
+            }
+            word.select(status, overlay.as_ref().unwrap_or(&self.environment));
             word.substitute(|list| {
-                let (data, status) = self.capture(list, total)?;
-                last = status;
+                let (data, code) = self.capture(list, total, overlay.as_ref())?;
+                last = code;
                 Ok(OsString::from_vec(data))
             })?;
+            // 只有后续前缀赋值可见临时值，普通参数和重定向使用原环境。
+            if i + 1 < count {
+                let env = overlay.get_or_insert_with(|| self.environment.clone());
+                let bytes = word.clone().assignment_value(status, env)?;
+                let (name, value) =
+                    command::split_assignment(bytes.as_bytes()).ok_or("无效赋值")?;
+                env.set(name, value, false)?;
+            }
         }
         Ok(last)
     }
@@ -61,8 +77,9 @@ impl Session {
         let mut total = 0;
         let mut values = Vec::new();
         for word in &mut words {
+            word.select(self.status, &self.environment);
             word.substitute(|list| {
-                self.capture(list, &mut total)
+                self.capture(list, &mut total, None)
                     .map(|(data, _)| OsString::from_vec(data))
             })?;
         }
@@ -75,6 +92,7 @@ impl Session {
         &mut self,
         list: Vec<parser::Pipeline>,
         total: &mut usize,
+        overlay: Option<&Environment>,
     ) -> Result<(Vec<u8>, u8), Error> {
         let owner = !self.capturing;
         let _tty = if self.jobs.tty {
@@ -104,6 +122,9 @@ impl Session {
                     }
                     dup2_stdout(&writer)?;
                     drop(writer);
+                    if let Some(env) = overlay {
+                        self.environment = env.clone();
+                    }
                     self.capturing = true;
                     self.depth = 0;
                     // 继承的 Jobs 析构会向父 Shell 的作业发送 HUP，必须跳过。

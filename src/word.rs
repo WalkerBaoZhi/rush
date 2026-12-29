@@ -11,6 +11,13 @@ pub struct Word {
 }
 
 #[derive(Clone)]
+enum Modifier {
+    Length,
+    Default(Word),
+    Alternate(Word),
+}
+
+#[derive(Clone)]
 enum Part {
     Bare(Vec<u8>),
     Literal(Vec<u8>),
@@ -23,6 +30,11 @@ enum Part {
         value: OsString,
         quoted: bool,
     },
+    Parameter {
+        name: Vec<u8>,
+        quoted: bool,
+        modifier: Modifier,
+    },
     Variable {
         name: Vec<u8>,
         quoted: bool,
@@ -32,16 +44,26 @@ enum Part {
 impl Word {
     pub fn collect_lists<'a>(&'a mut self, stack: &mut Vec<&'a mut [crate::parser::Pipeline]>) {
         for part in &mut self.parts {
-            if let Part::Substitution { list, .. } = part {
-                stack.push(list);
+            match part {
+                Part::Parameter {
+                    modifier: Modifier::Default(word) | Modifier::Alternate(word),
+                    ..
+                } => word.collect_lists(stack),
+                Part::Substitution { list, .. } => stack.push(list),
+                _ => {}
             }
         }
     }
 
     pub fn has_substitution(&self) -> bool {
-        self.parts
-            .iter()
-            .any(|part| matches!(part, Part::Substitution { .. }))
+        self.parts.iter().any(|part| match part {
+            Part::Substitution { .. } => true,
+            Part::Parameter {
+                modifier: Modifier::Default(word) | Modifier::Alternate(word),
+                ..
+            } => word.has_substitution(),
+            _ => false,
+        })
     }
 
     pub fn substitute(
@@ -57,6 +79,48 @@ impl Word {
             }
         }
         Ok(())
+    }
+
+    // 先按当前环境选择分支，再让 S7 仅捕获保留下来的替换。
+    pub fn select(&mut self, status: u8, env: &Environment) {
+        if !self
+            .parts
+            .iter()
+            .any(|p| matches!(p, Part::Parameter { .. }))
+        {
+            return;
+        }
+        for part in std::mem::take(&mut self.parts) {
+            match part {
+                Part::Parameter {
+                    name,
+                    quoted,
+                    modifier,
+                } => {
+                    let value = variable(&name, status, env);
+                    let value = match modifier {
+                        Modifier::Length => value.len().to_string().into(),
+                        Modifier::Default(_) if !value.is_empty() => value,
+                        Modifier::Alternate(_) if value.is_empty() => OsString::new(),
+                        Modifier::Default(mut word) | Modifier::Alternate(mut word) => {
+                            // 保留动态来源，即使分支仅含字面量也要隐藏重定向路径。
+                            self.parts.push(Part::Data {
+                                value: OsString::new(),
+                                quoted,
+                            });
+                            if !quoted {
+                                word.expand_home(0, env);
+                            }
+                            word.select(status, env);
+                            self.parts.extend(word.parts);
+                            continue;
+                        }
+                    };
+                    self.parts.push(Part::Data { value, quoted });
+                }
+                other => self.parts.push(other),
+            }
+        }
     }
 
     pub fn bare(&self) -> Option<&[u8]> {
@@ -118,7 +182,10 @@ impl Word {
             || self.parts.iter().any(|p| {
                 matches!(
                     p,
-                    Part::Variable { .. } | Part::Data { .. } | Part::Substitution { .. }
+                    Part::Parameter { .. }
+                        | Part::Variable { .. }
+                        | Part::Data { .. }
+                        | Part::Substitution { .. }
                 ) || matches!(p,Part::Bare(b) if b.iter().any(|c|b"*?[".contains(c)))
             })
     }
@@ -136,9 +203,10 @@ impl Word {
             match part {
                 Part::Bare(b) => field.push(b, glob::Origin::Bare),
                 Part::Literal(b) | Part::Home(b) => field.push(b, glob::Origin::Literal),
-                Part::Variable { .. } | Part::Data { .. } | Part::Substitution { .. } => {
-                    field.push(b"x", glob::Origin::Literal)
-                }
+                Part::Parameter { .. }
+                | Part::Variable { .. }
+                | Part::Data { .. }
+                | Part::Substitution { .. } => field.push(b"x", glob::Origin::Literal),
             }
         }
         field.validate()
@@ -153,7 +221,9 @@ impl Word {
                 Part::Bare(text) => current.get_or_insert_default().push(&text, Origin::Bare),
                 Part::Literal(text) => current.get_or_insert_default().push(&text, Origin::Literal),
                 Part::Home(text) => current.get_or_insert_default().push(&text, Origin::Home),
-                Part::Substitution { .. } => return Err("命令替换未展开".into()),
+                Part::Parameter { .. } | Part::Substitution { .. } => {
+                    return Err("命令替换未展开".into());
+                }
                 expanded => {
                     let (value, quoted) = match expanded {
                         Part::Variable { name, quoted } => (variable(&name, status, env), quoted),
@@ -204,7 +274,9 @@ impl Word {
                     OsString::from_vec(text)
                 }
                 Part::Data { value, .. } => value,
-                Part::Substitution { .. } => return Err("命令替换未展开".into()),
+                Part::Parameter { .. } | Part::Substitution { .. } => {
+                    return Err("命令替换未展开".into());
+                }
                 Part::Variable { name, .. } => variable(&name, status, env),
             });
         }
@@ -244,6 +316,10 @@ fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> 
         return Ok(Part::Substitution { list, quoted });
     }
     let braced = input.next_if_eq(&b'{').is_some();
+    if braced && DEPTH.get() >= 32 {
+        return Err("参数展开超过 32 层");
+    }
+    let length = braced && input.next_if_eq(&b'#').is_some();
     let mut name = Vec::new();
     match input.peek().copied() {
         Some(b'?' | b'$') => name.extend(input.next()),
@@ -259,8 +335,31 @@ fn parameter(input: &mut Input<'_>, quoted: bool) -> Result<Part, &'static str> 
         _ if !braced => return Ok(Part::Literal(vec![b'$'])),
         _ => return Err("无效变量名"),
     }
-    if braced && input.next_if_eq(&b'}').is_none() {
-        return Err("变量缺少右花括号或展开语法不受支持");
+    if braced {
+        if input.next_if_eq(&b'}').is_some() {
+            if length {
+                return Ok(Part::Parameter {
+                    name,
+                    quoted,
+                    modifier: Modifier::Length,
+                });
+            }
+        } else {
+            if length || input.next() != Some(b':') {
+                return Err("变量缺少右花括号或展开语法不受支持");
+            }
+            let modifier = match input.next() {
+                Some(b'+') => Modifier::Alternate(operand(input, quoted)?),
+                Some(b'-') => Modifier::Default(operand(input, quoted)?),
+                _ => return Err("不支持该参数展开"),
+            };
+
+            return Ok(Part::Parameter {
+                name,
+                quoted,
+                modifier,
+            });
+        }
     }
     Ok(Part::Variable { name, quoted })
 }
@@ -271,10 +370,31 @@ const ESCAPE: &str = "行尾反斜杠缺少转义字符";
 const DOUBLE_ESCAPE: &str = "双引号内行尾反斜杠缺少转义字符";
 
 pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
+    let word = read_word(input, None)?;
+    Ok((!word.parts.is_empty()).then_some(word))
+}
+
+pub const BRACE: &str = "参数展开未闭合";
+
+// 命令替换会重新进入 parser::parse，计数必须跨解析入口保留。
+thread_local! {static DEPTH:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+fn operand(input: &mut Input<'_>, quoted: bool) -> Result<Word, &'static str> {
+    let depth = DEPTH.get();
+    DEPTH.set(depth + 1);
+    let result = read_word(input, Some(quoted));
+    DEPTH.set(depth);
+    result
+}
+
+fn read_word(input: &mut Input<'_>, operand: Option<bool>) -> Result<Word, &'static str> {
     let mut word = Word::default();
-    while let Some(byte) = input.next_if(|b| !b" \t\n;|&<>".contains(b)) {
+    let quoted = operand == Some(true);
+    while let Some(byte) = input.next_if(|b| operand.is_some() || !b" \t\n;|&<>".contains(b)) {
+        if operand.is_some() && byte == b'}' {
+            return Ok(word);
+        }
         match byte {
-            b'\'' => {
+            b'\'' if !quoted => {
                 let mut text = Vec::new();
                 loop {
                     match input.next() {
@@ -286,11 +406,14 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
                 word.parts.push(Part::Literal(text));
             }
             b'"' => double_quoted(input, &mut word.parts)?,
-            b'$' => word.parts.push(parameter(input, false)?),
+            b'$' => word.parts.push(parameter(input, quoted)?),
             b'\\' => {
                 let escaped = input.next().ok_or(ESCAPE)?;
+                if quoted && !b"\"\\$`}".contains(&escaped) {
+                    word.parts.push(Part::Literal(vec![b'\\']));
+                }
                 let mut literal = vec![escaped];
-                if escaped == b'$' && input.next_if_eq(&b'(').is_some() {
+                if !quoted && escaped == b'$' && input.next_if_eq(&b'(').is_some() {
                     literal.push(b'(');
                     let before = input.clone();
                     crate::parser::scan(input, 1)?;
@@ -299,6 +422,14 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
                 }
                 word.parts.push(Part::Literal(literal));
             }
+            b if quoted && b != b'`' => match word.parts.last_mut() {
+                Some(Part::Literal(bytes)) => bytes.push(b),
+                _ => word.parts.push(Part::Literal(vec![b])),
+            },
+            b if space(b) => word.parts.push(Part::Data {
+                value: OsString::from_vec(vec![b]),
+                quoted: false,
+            }),
             b if b"`()".contains(&b) => return Err("暂不支持该操作符或展开语法"),
             b => match word.parts.last_mut() {
                 Some(Part::Bare(bytes)) => bytes.push(b),
@@ -306,7 +437,11 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
             },
         }
     }
-    Ok((!word.parts.is_empty()).then_some(word))
+    if operand.is_some() {
+        Err(BRACE)
+    } else {
+        Ok(word)
+    }
 }
 
 fn double_quoted(input: &mut Input<'_>, parts: &mut Vec<Part>) -> Result<(), &'static str> {
@@ -356,4 +491,33 @@ pub fn reserved(name: &[u8]) -> bool {
             | b"done"
             | b"in"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_depth_and_nested_substitution() {
+        let parse = |n: usize, inner: &str| {
+            let source = format!("{}{}{}", "${A:-".repeat(n), inner, "}".repeat(n));
+            next_word(
+                &mut source
+                    .bytes()
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .copied()
+                    .peekable(),
+            )
+        };
+        assert!(parse(32, "ok").is_ok());
+        assert!(parse(33, "ok").is_err());
+        assert!(parse(32, "${#X}").is_err());
+        assert!(
+            parse(31, "$(true ${#X})")
+                .unwrap()
+                .unwrap()
+                .has_substitution()
+        );
+    }
 }

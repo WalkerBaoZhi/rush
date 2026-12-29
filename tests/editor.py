@@ -407,9 +407,22 @@ with socket.socket() as sock:
         assert len(ids) == 2 and -1 not in ids
         for name in ('@local', '@@help'):
             (home / name).symlink_to(probe)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(home / 'config'))
+        source = b'X=1; ${X:+@local} ${#X}; ${NONE:-@@help} ok'
+        for args, data, expected in [
+            (['-c', source], b'', b'result:1\nresult:ok\n'),
+            ([], source + b'\n', b'result:1\nresult:ok\n'),
+            *[([*prefix, 'probe', source], b'', b'result:' + source + b'\n')
+              for prefix in ([], ['--'])],
+        ]:
+            got = subprocess.run([sys.argv[1], *args], input=data, capture_output=True,
+                                 timeout=4, env=env)
+            assert (got.returncode, got.stdout, got.stderr) == (0, expected, b''), got
         for term in ('xterm', 'dumb'):
             with shell(term) as run:
                 run()
+                output = run(source + b'\n')
+                assert b'result:1\r\n' in output and b'result:ok\r\n' in output, output
                 if term == 'dumb':
                     try:
                         compound_jobs(run)

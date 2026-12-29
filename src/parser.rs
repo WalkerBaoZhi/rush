@@ -10,6 +10,8 @@ pub enum Condition {
 
 #[derive(Clone)]
 pub struct Pipeline {
+    pub negate: bool,
+    pub branches: Vec<Branch>,
     pub background: bool,
     pub condition: Condition,
     pub commands: Vec<SimpleCommand>,
@@ -29,7 +31,7 @@ pub enum Redirect<T = Word> {
     Duplicate { stderr: bool, source_stderr: bool },
 }
 
-const TRAILING: &str = "操作符后缺少命令";
+pub const TRAILING: &str = "操作符后缺少命令";
 
 #[derive(PartialEq, Eq)]
 pub enum Continuation {
@@ -102,7 +104,7 @@ pub fn read_unit(
         return Err(Continuation::Join);
     }
     match parse(line) {
-        Err(reason @ (SINGLE | DOUBLE | OPEN | TRAILING)) => {
+        Err(reason @ (SINGLE | DOUBLE | OPEN | TRAILING | BLOCK)) => {
             line.push(b'\n');
             Err(Continuation::More(reason))
         }
@@ -117,40 +119,116 @@ pub fn parse(line: &[u8]) -> Unit {
     if line.iter().any(|b| matches!(b, 0 | b'\r')) {
         return Err("命令不能包含 NUL 或回车");
     }
-    let mut input = line.iter().copied().peekable();
-    let mut list = Vec::new();
-    let mut pipeline = Pipeline {
-        background: false,
-        condition: Condition::Always,
-        commands: Vec::new(),
-    };
+    sequence(&mut line.iter().copied().peekable(), 0)
+}
+
+pub const BLOCK: &str = "if 未闭合";
+
+// 只匹配完整的原始字节词，避免预读时重复解析命令替换。
+fn keyword(input: &mut Input<'_>, name: &[u8]) -> bool {
+    let mut rest = input.clone();
+    if rest.by_ref().take(name.len()).eq(name.iter().copied())
+        && rest.peek().is_none_or(|c| b" \t\n;|&<>".contains(c))
+    {
+        *input = rest;
+        true
+    } else {
+        false
+    }
+}
+
+fn branches(input: &mut Input<'_>, depth: usize) -> Result<Vec<Branch>, &'static str> {
+    if depth > 32 {
+        return Err("if 超过 32 层");
+    }
+    let mut arms = Vec::new();
     loop {
-        skip_layout(&mut input);
-        if input.peek().is_none() && list.is_empty() && pipeline.commands.is_empty() {
-            return Ok(list);
+        let test = sequence(input, depth)?;
+        if !keyword(input, b"then") {
+            return Err("if 缺少 then");
         }
+        arms.push((test, sequence(input, depth)?));
+        if !keyword(input, b"elif") {
+            break;
+        }
+    }
+    if keyword(input, b"else") {
+        arms.push((Vec::new(), sequence(input, depth)?));
+    }
+    if !keyword(input, b"fi") {
+        return Err("需要 fi");
+    }
+    Ok(arms)
+}
+
+type Branch = (Vec<Pipeline>, Vec<Pipeline>);
+
+fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
+    let mut list = Vec::new();
+    let mut condition = Condition::Always;
+    loop {
+        skip_layout(input);
         if input.peek().is_none() {
+            if depth > 0 {
+                return Err(BLOCK);
+            }
+            if matches!(condition, Condition::Always) {
+                return Ok(list);
+            }
             return Err(TRAILING);
         }
-        pipeline.commands.push(command(&mut input)?);
-        let condition = match input.next() {
+        if depth > 0
+            && matches!(condition, Condition::Always)
+            && [b"then".as_slice(), b"elif", b"else", b"fi"]
+                .iter()
+                .any(|k| keyword(&mut input.clone(), k))
+        {
+            return if list.is_empty() {
+                Err("if 条件或分支为空")
+            } else {
+                Ok(list)
+            };
+        }
+        let negate = keyword(input, b"!");
+        skip_layout(input);
+        let mut pipeline = Pipeline {
+            background: false,
+            condition,
+            negate,
+            branches: Vec::new(),
+            commands: Vec::new(),
+        };
+        if keyword(input, b"if") {
+            pipeline.branches = branches(input, depth + 1)?;
+            while input.next_if(|b| b" \t".contains(b)).is_some() {}
+            if input.peek() == Some(&b'#') {
+                while input.next_if(|b| *b != b'\n').is_some() {}
+            }
+        } else {
+            loop {
+                if input.peek().is_none() {
+                    return Err(TRAILING);
+                }
+                pipeline.commands.push(command(input)?);
+                let mut op = input.clone();
+                if op.next() != Some(b'|') || op.peek() == Some(&b'|') {
+                    break;
+                }
+                *input = op;
+                skip_layout(input);
+            }
+        }
+        condition = match input.next() {
+            None if depth > 0 => return Err(BLOCK),
             None => {
                 list.push(pipeline);
                 return Ok(list);
             }
-            Some(b';' | b'\n') => {
-                skip_layout(&mut input);
-                if input.peek().is_none() {
-                    list.push(pipeline);
-                    return Ok(list);
-                }
-                Condition::Always
-            }
+            Some(b';' | b'\n') => Condition::Always,
             Some(b'|') if input.next_if_eq(&b'|').is_some() => Condition::Failure,
-            Some(b'|') => continue,
             Some(b'&') if input.next_if_eq(&b'&').is_some() => Condition::Success,
-            Some(b'&') => {
-                skip_layout(&mut input);
+            Some(b'&') if depth == 0 && pipeline.branches.is_empty() && !negate => {
+                skip_layout(input);
                 if input.peek().is_some() || !list.is_empty() {
                     return Err("仅支持在单条管道末尾使用 &");
                 }
@@ -161,11 +239,6 @@ pub fn parse(line: &[u8]) -> Unit {
             _ => return Err("不支持的操作符"),
         };
         list.push(pipeline);
-        pipeline = Pipeline {
-            background: false,
-            condition,
-            commands: Vec::new(),
-        };
     }
 }
 

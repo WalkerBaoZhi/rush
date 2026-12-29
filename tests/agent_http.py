@@ -296,12 +296,13 @@ def shell_isolation():
         script += "A=1; export B=2; unset B; C=3 @probe zero >capture\n# ignore @\n@probe one; @@help two &&\n@probe three |\n@@help four\n"
         script += "true &&\n@probe *.s5; false && @probe missing*; true\n"
         script += "alias ax=@probe bx=@@help\nax alias &&\nbx local\nunalias -a\n"
+        script += "if true; then\n@probe block\n@@help branch\nfi\n"
         script += "A=$(@probe inside >inner; @@help local >outer)\n"
         for args, data, expected in [
                 (["@probe", "*.s5"], b"", b"*.s5\0"),
                 (["@probe", ";", "#", "~", ":"], b"", b";\0#\0~\0:\0"),
-                (["-c", script], b"", b"one\0two\0four\0one.s5\0alias\0local\0"),
-                ([], script.encode(), b"one\0two\0four\0one.s5\0alias\0local\0")]:
+                (["-c", script], b"", b"one\0two\0four\0one.s5\0alias\0local\0block\0branch\0"),
+                ([], script.encode(), b"one\0two\0four\0one.s5\0alias\0local\0block\0branch\0")]:
             result = subprocess.run([RUSH, *args], cwd=root, env=dict(env, PATH=str(root)),
                                     input=data, capture_output=True, timeout=3)
             assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result

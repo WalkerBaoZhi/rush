@@ -139,23 +139,51 @@ impl Aliases {
     // 整单元借用同一张只读表。先检查预算再复制词，任何错误都在执行前返回。
     pub fn expand(&self, list: &mut [Pipeline]) -> Result<(), &'static str> {
         let (mut tokens, mut bytes) = (0, 0);
-        for cmd in list.iter_mut().flat_map(|p| &mut p.commands) {
-            let mut chain = Vec::new();
-            while let Some(name) = cmd.words.first().and_then(Word::bare) {
-                let Some((key, value)) = self.0.get_key_value(name) else {
-                    break;
-                };
-                if chain.contains(&key) {
-                    break;
+        let mut stack = vec![list];
+        while let Some(group) = stack.pop() {
+            for pipeline in group {
+                for (test, body) in &mut pipeline.branches {
+                    stack.push(test);
+                    stack.push(body);
                 }
-                chain.push(key);
-                tokens += value.words.len();
-                bytes += value.source.len();
-                if chain.len() > 32 || tokens > 4096 || bytes > 65536 {
-                    return Err("别名展开超限");
+                for cmd in &mut pipeline.commands {
+                    use crate::parser::Redirect::*;
+                    self.expand_command(&mut cmd.words, &mut tokens, &mut bytes)?;
+                    for word in cmd.words.iter_mut().chain(&mut cmd.assignments) {
+                        word.collect_lists(&mut stack);
+                    }
+                    for redirect in &mut cmd.redirects {
+                        if let Read(path) | Write { path, .. } = redirect {
+                            path.collect_lists(&mut stack);
+                        }
+                    }
                 }
-                cmd.words.splice(..1, value.words.iter().cloned());
             }
+        }
+        Ok(())
+    }
+
+    fn expand_command(
+        &self,
+        words: &mut Vec<Word>,
+        tokens: &mut usize,
+        bytes: &mut usize,
+    ) -> Result<(), &'static str> {
+        let mut chain = Vec::new();
+        while let Some(name) = words.first().and_then(Word::bare) {
+            let Some((key, value)) = self.0.get_key_value(name) else {
+                break;
+            };
+            if chain.contains(&key) {
+                break;
+            }
+            chain.push(key);
+            *tokens += value.words.len();
+            *bytes += value.source.len();
+            if chain.len() > 32 || *tokens > 4096 || *bytes > 65536 {
+                return Err("别名展开超限");
+            }
+            words.splice(..1, value.words.iter().cloned());
         }
         Ok(())
     }

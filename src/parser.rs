@@ -20,17 +20,10 @@ pub struct SimpleCommand {
     pub redirects: Vec<Redirect>,
 }
 
-pub enum Redirect {
-    Read(Word),
-    Write {
-        stderr: bool,
-        append: bool,
-        path: Word,
-    },
-    Duplicate {
-        stderr: bool,
-        source_stderr: bool,
-    },
+pub enum Redirect<T = Word> {
+    Read(T),
+    Write { stderr: bool, append: bool, path: T },
+    Duplicate { stderr: bool, source_stderr: bool },
 }
 
 const TRAILING: &str = "操作符后缺少命令";

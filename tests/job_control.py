@@ -52,6 +52,27 @@ def restored():
 try:
     prompt()
     original = termios.tcgetattr(tty)
+    # 多层有穷分支让扫描持续到观察到打开的目录描述符。
+    scan = Path("scan")
+    scan.mkdir()
+    for i in range(16):
+        (scan / str(i)).symlink_to(".")
+    send(b"true >marker | true scan/*/*/*/*/*/*/missing; true >after\n")
+    def scanning():
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                if os.readlink(fd) == str(scan.absolute()):
+                    return True
+            except FileNotFoundError:
+                pass
+        return False
+    until(scanning)
+    send(b"\x03")
+    restored()
+    assert not scanning() and not children()
+    assert not Path("marker").exists() and not Path("after").exists()
+    send(b"/bin/echo $?\n")
+    assert b"\r\n130\r\n" in restored()
     send(b'/bin/sleep 20 | /bin/cat || /bin/echo wrong >marker; pwd >after\n')
     group = foreground()
     until(lambda: len(children()) == 2)

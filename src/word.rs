@@ -1,3 +1,4 @@
+pub(crate) mod glob;
 use crate::shell::environment::{Environment, valid_name};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -12,16 +13,11 @@ pub struct Word {
 enum Part {
     Bare(Vec<u8>),
     Literal(Vec<u8>),
+    Home(Vec<u8>),
     Variable { name: Vec<u8>, quoted: bool },
 }
 
 impl Word {
-    pub fn literal(bytes: &[u8]) -> Self {
-        Self {
-            parts: vec![Part::Literal(bytes.to_vec())],
-        }
-    }
-
     pub fn bare(&self) -> Option<&[u8]> {
         match self.parts.as_slice() {
             [Part::Bare(text)] => Some(text),
@@ -58,7 +54,10 @@ impl Word {
             && let Some(home) = env.get(OsStr::new("HOME")).filter(|h| !h.is_empty())
             && let Some(Part::Bare(first)) = self.parts.first_mut()
         {
-            first.splice(offset..=offset, home.as_bytes().iter().copied());
+            let suffix = first.split_off(offset + 1);
+            first.truncate(offset);
+            self.parts.insert(1, Part::Home(home.into_vec()));
+            self.parts.insert(2, Part::Bare(suffix));
         }
     }
 
@@ -71,10 +70,10 @@ impl Word {
 
     pub fn expanded(&self) -> bool {
         self.tilde(0)
-            || self
-                .parts
-                .iter()
-                .any(|p| matches!(p, Part::Variable { .. }))
+            || self.parts.iter().any(|p| {
+                matches!(p, Part::Variable { .. })
+                    || matches!(p,Part::Bare(b) if b.iter().any(|c|b"*?[".contains(c)))
+            })
     }
 
     pub fn validate_program(&self) -> Result<(), &'static str> {
@@ -104,50 +103,61 @@ impl Word {
         Ok(())
     }
 
-    pub fn fields(mut self, status: u8, env: &Environment) -> Vec<OsString> {
+    pub fn fields(mut self, status: u8, env: &Environment) -> Result<Vec<OsString>, glob::Error> {
         self.expand_home(0, env);
         let mut fields = Vec::new();
-        let mut current = None::<OsString>;
+        use glob::Origin;
+        let mut current = None::<glob::Field>;
         for part in self.parts {
             match part {
-                Part::Bare(text) | Part::Literal(text) => current
-                    .get_or_insert_default()
-                    .push(OsString::from_vec(text)),
+                Part::Bare(text) => current.get_or_insert_default().push(&text, Origin::Bare),
+                Part::Literal(text) => current.get_or_insert_default().push(&text, Origin::Literal),
+                Part::Home(text) => current.get_or_insert_default().push(&text, Origin::Home),
                 Part::Variable { name, quoted } => {
                     let value = variable(&name, status, env);
                     if quoted {
-                        current.get_or_insert_default().push(value);
+                        current
+                            .get_or_insert_default()
+                            .push(value.as_bytes(), Origin::Variable { quoted });
                         continue;
                     }
                     // 只拆分未引用的展开结果，字面空参数也必须保留。
                     for chunk in value.as_bytes().chunk_by(|a, b| space(*a) == space(*b)) {
                         if chunk.first().is_some_and(|b| space(*b)) {
                             if let Some(field) = current.take() {
-                                fields.push(field);
+                                field.expand(&mut fields)?;
                             }
                         } else {
                             current
                                 .get_or_insert_default()
-                                .push(OsStr::from_bytes(chunk));
+                                .push(chunk, Origin::Variable { quoted });
                         }
                     }
                 }
             }
         }
-        fields.extend(current);
-        fields
+        if let Some(field) = current {
+            field.expand(&mut fields)?;
+        }
+        Ok(fields)
     }
 
-    pub fn path(mut self, status: u8, env: &Environment) -> OsString {
-        self.expand_home(0, env);
-        self.join(status, env)
+    pub fn target(self, status: u8, env: &Environment) -> Result<(OsString, bool), glob::Error> {
+        let hidden = self.expanded();
+        let mut paths = self.fields(status, env)?.into_iter();
+        match (paths.next(), paths.next()) {
+            (Some(path), None) => Ok((path, hidden)),
+            _ => Err(glob::Error(1, "重定向目标必须恰好一个字段".into())),
+        }
     }
 
     fn join(self, status: u8, env: &Environment) -> OsString {
         let mut path = OsString::new();
         for part in self.parts {
             path.push(match part {
-                Part::Bare(text) | Part::Literal(text) => OsString::from_vec(text),
+                Part::Bare(text) | Part::Literal(text) | Part::Home(text) => {
+                    OsString::from_vec(text)
+                }
                 Part::Variable { name, .. } => variable(&name, status, env),
             });
         }
@@ -215,7 +225,7 @@ pub fn next_word(input: &mut Input<'_>) -> Result<Option<Word>, &'static str> {
             b'\\' => word
                 .parts
                 .push(Part::Literal(vec![input.next().ok_or(ESCAPE)?])),
-            b if b"`()*?[]{}".contains(&b) => return Err("暂不支持该操作符或展开语法"),
+            b if b"`()".contains(&b) => return Err("暂不支持该操作符或展开语法"),
             b => match word.parts.last_mut() {
                 Some(Part::Bare(bytes)) => bytes.push(b),
                 _ => word.parts.push(Part::Bare(vec![b])),

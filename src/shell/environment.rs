@@ -14,7 +14,7 @@ struct Variable {
 #[derive(Clone)]
 pub(crate) struct Environment {
     vars: BTreeMap<OsString, Variable>,
-    // 重定向可能在 fork 后展开，$$ 必须仍指向父 Shell。
+    // $$ 始终指向父 Shell，子进程不能提交父会话变更。
     pub(crate) main_pid: u32,
 }
 

@@ -80,16 +80,9 @@ impl Streams {
     }
 
     // 每次复制都使用这一刻的目标，后续重定向不会改变已复制的描述符。
-    pub fn redirect(
-        &mut self,
-        redirect: Redirect,
-        status: u8,
-        env: &Environment,
-    ) -> Result<(), String> {
+    pub fn redirect(&mut self, redirect: Redirect<(OsString, bool)>) -> Result<(), String> {
         let (stderr, file) = match redirect {
-            Redirect::Read(word) => {
-                let hidden = word.expanded();
-                let path = word.path(status, env);
+            Redirect::Read((path, hidden)) => {
                 // 保留 EINTR，避免 Ctrl+C 后自动重试阻塞的 FIFO 打开操作。
                 self.input = open(
                     path.as_os_str(),
@@ -111,8 +104,7 @@ impl Streams {
                 append,
                 path,
             } => {
-                let hidden = path.expanded();
-                let path = path.path(status, env);
+                let (path, hidden) = path;
                 let flags = OFlag::O_WRONLY
                     | OFlag::O_CREAT
                     | OFlag::O_CLOEXEC

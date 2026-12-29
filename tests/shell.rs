@@ -153,7 +153,6 @@ fn reject_whole_command_before_execution() {
         "$(",
         "*",
         "\\",
-        "~",
         "'ok' | | wc",
         "${bad:-x}",
         "2>&3",
@@ -1057,8 +1056,6 @@ fn syntax_error_preserves_only_prior_units() {
         "probe \\",
         "probe &&",
         "alias x",
-        "cd -",
-        ":",
     ] {
         let line = format!("probe ok\nprobe >keep; probe >new; {bad}");
         for out in [s.run(&["-c", &line], b""), s.run(&[], line.as_bytes())] {
@@ -1353,4 +1350,206 @@ fn session_config() {
         String::from_utf8_lossy(&out.stderr)
     );
     check(out, 0, b"", "");
+}
+
+#[test]
+fn s4_basics() {
+    let s = Sandbox::new();
+    let cases = [
+        ("/bin/echo ~", 0),
+        ("cd -", 1),
+        ("PATH= true", 0),
+        ("PATH= false", 1),
+        ("PATH= :", 0),
+    ];
+    let results = cases.map(|(line, _)| s.run(&["-c", line], b""));
+    assert_eq!(
+        results.each_ref().map(|o| o.status.code()),
+        cases.map(|(_, code)| Some(code))
+    );
+    for ((line, code), out) in cases.into_iter().zip(results) {
+        let expected = if line.starts_with('/') {
+            format!("{}\n", s.0.display())
+        } else {
+            String::new()
+        };
+        check(
+            out,
+            code,
+            expected.as_bytes(),
+            if line == "cd -" { "OLDPWD" } else { "" },
+        );
+    }
+}
+
+#[test]
+fn s4_home_bytes() {
+    let s = Sandbox::new();
+    s.program("probe", r#"printf '%s\0' "$@""#);
+    let home = b"a *\n\xff;$A";
+    let script = r#"A=~; export B=~/x; probe ~ ~/ ~user '~' "~" \~ x=~ "$A" "$B"; C=~/y /usr/bin/printenv C"#;
+    let out = s.launch_with_env(
+        env!("CARGO_BIN_EXE_rush"),
+        &["-c", script],
+        b"",
+        &[("HOME", OsStr::from_bytes(home))],
+    );
+    check(
+        out,
+        0,
+        &[
+            &home[..],
+            b"\0",
+            home,
+            b"/\0~user\0~\0~\0~\0x=~\0",
+            home,
+            b"\0",
+            home,
+            b"/x\0",
+            home,
+            b"/y\n",
+        ]
+        .concat(),
+        "",
+    );
+    let script = r#"HOME=bad probe ~ >~/out; unset HOME; probe ~; HOME=; probe ~/x; HOME=new A=~/x PATH=~/a:~/b; /bin/echo "$A" "$PATH""#;
+    check(
+        s.run(&["-c", script], b""),
+        0,
+        b"~\0~/x\0new/x new/a:~/b\n",
+        "",
+    );
+    assert_eq!(
+        fs::read(s.0.join("out")).unwrap(),
+        [s.0.as_os_str().as_bytes(), b"\0"].concat()
+    );
+}
+
+#[test]
+fn s4_deleted_cwd() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("gone")).unwrap();
+    let script = r#"export OLDPWD; cd gone; /bin/rmdir ../gone; cd "$HOME" && pwd && /usr/bin/printenv PWD OLDPWD"#;
+    let root = s.0.display();
+    check(
+        s.run(&["-c", script], b""),
+        0,
+        format!("{root}\n{root}\n{root}\n").as_bytes(),
+        "",
+    );
+}
+
+#[test]
+fn s4_directories() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("a")).unwrap();
+    std::os::unix::fs::symlink("a", s.0.join("link")).unwrap();
+    let root = s.0.display();
+    let script = r#"export OLDPWD; cd link; /usr/bin/printenv PWD OLDPWD; cd - >back; cd -; cd .. | :
+cd .. &
+/bin/echo "$PWD" "$OLDPWD"; cd - >missing/out || /bin/echo "$PWD" "$OLDPWD"; unset OLDPWD; cd -"#;
+    let out = s.run(&["-c", script], b"");
+    check(
+        out,
+        1,
+        format!("{root}/a\n{root}\n{root}/a\n{root}/a {root}\n{root}/a {root}\n").as_bytes(),
+        "OLDPWD",
+    );
+    assert_eq!(
+        fs::read(s.0.join("a/back")).unwrap(),
+        format!("{root}\n").as_bytes()
+    );
+    for (line, key) in [
+        ("unset HOME; cd", "HOME"),
+        ("HOME= cd", "HOME"),
+        ("cd -", "OLDPWD"),
+    ] {
+        let out = s.launch_with_env(
+            env!("CARGO_BIN_EXE_rush"),
+            &["-c", line],
+            b"",
+            &[("OLDPWD", OsStr::new(""))],
+        );
+        assert_eq!(
+            out.stderr,
+            format!("rush: cd: 未设置 {key} 或值为空\n").as_bytes()
+        );
+        check(out, 1, b"", key);
+    }
+    for line in [
+        "HOME=private-missing cd",
+        "X=private-missing; cd $X",
+        "HOME=private-missing; cd ~/x",
+    ] {
+        let out = s.run(&["-c", line], b"");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-missing"));
+        check(out, 1, b"", "cd");
+    }
+}
+
+#[test]
+fn s4_broken_pipe() {
+    let s = Sandbox::new();
+    fs::create_dir(s.0.join("a")).unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let out = Command::new("/usr/bin/timeout")
+        .args([
+            "-k",
+            "1s",
+            "5s",
+            env!("CARGO_BIN_EXE_rush"),
+            "-c",
+            r#"cd a; cd -; rc=$?; /bin/echo "$PWD" "$OLDPWD" >state; exit $rc"#,
+        ])
+        .current_dir(&s.0)
+        .env_clear()
+        .stdout(write)
+        .output()
+        .unwrap();
+    check(out, 1, b"", "目录已改变");
+    let root = s.0.display();
+    assert_eq!(
+        fs::read(s.0.join("state")).unwrap(),
+        format!("{root} {root}/a\n").as_bytes()
+    );
+}
+
+#[test]
+fn s4_status_and_scope() {
+    let s = Sandbox::new();
+    s.program("probe", "echo hit");
+    let script = r#"A=old; A=new true $WORDS; false && probe; true || probe; : && probe; false | true; /bin/echo "$?" "$A"
+: &
+true | false"#;
+    check(s.run(&["-c", script], b""), 1, b"hit\n0 old\n", "Running :");
+    for name in ["true", "false", ":"] {
+        check(
+            s.run(&["-c", &format!("PATH= {name} arg >missing/out")], b""),
+            1,
+            b"",
+            "missing",
+        );
+    }
+}
+
+#[test]
+fn s4_raw_directory_and_direct_argv() {
+    let s = Sandbox::new();
+    let dir = s.0.join(OsStr::from_bytes(b"a *\xff"));
+    fs::create_dir(&dir).unwrap();
+    let out = s.launch_with_env(
+        env!("CARGO_BIN_EXE_rush"),
+        &["-c", "cd -; pwd"],
+        b"",
+        &[("OLDPWD", dir.as_os_str())],
+    );
+    check(
+        out,
+        0,
+        &[dir.as_os_str().as_bytes(), b"\n"].concat().repeat(2),
+        "",
+    );
+    s.program("true", "printf '%s' \"$1\"; exit 23");
+    check(s.run(&["true", "~/x"], b""), 23, b"~/x", "");
 }

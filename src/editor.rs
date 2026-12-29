@@ -560,7 +560,9 @@ fn candidates(text: &str, session: &Session) -> Vec<String> {
         (if d.is_empty() { "/" } else { d }, b)
     });
     let dirs = if command {
-        for name in ["cd", "pwd", "exit", "jobs", "fg", "bg", "export", "unset"] {
+        for name in [
+            "cd", "pwd", "exit", "jobs", "fg", "bg", "export", "unset", "true", "false", ":",
+        ] {
             if name.starts_with(base) {
                 options.insert(name.to_string());
             }

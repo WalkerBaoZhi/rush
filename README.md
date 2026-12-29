@@ -7,6 +7,7 @@
 > **Rush** is a standalone Linux shell written in Rust that lets standard Unix commands and an explicit, multi-step AI Agent share one prompt. Ordinary commands always work offline with zero model calls and zero credential loading.
 >
 > - **Independent Shell**: Raw argv execution, quoting, variables, pipelines, redirects, job control (`jobs`/`fg`/`bg`), line editing, history, highlighting, and Tab completion.
+> - **Local CLI routing**: A single natural-language argument can start the Agent. Use `rush -- PROGRAM` to force program execution.
 > - **Explicit Agent & Permissions**: Invoke via `@task` (interactive) or `rush -a TASK` (CLI) with three permission modes (`ask`, `auto`, `full`), independent outbound approval, unified budgets, bounded context trimming, and commit-point recovery reporting.
 > - **Built-in `@@` Config TUI**: Interactive provider onboarding (`@@onboard`), switching (`@@models`), diagnostics (`@@doctor`), permissions (`@@permissions`), settings/i18n (`@@settings`), and session-isolated capability badges.
 >
@@ -66,7 +67,9 @@ rush> @@onboard
 rush> @@doctor --full
 ```
 
-### 3. 显式调用 Agent
+### 3. 调用 Agent
+
+开发版 R1 支持 `rush '帮我添加清华的软件源'`。单参数先查本地同名程序，明确的自然语言会发送到配置端点。歧义输入在前台终端询问，无交互条件时返回 2。需要确保只运行程序时用 `rush -- '修一下'`。详见[单参数分发](docs/guide.md#单参数分发)。
 
 ```sh
 # 命令行入口（默认使用用户配置模式，未指定时为 ask）
@@ -129,7 +132,7 @@ AUTO MODE - deepseek-flash / deepseek
 - **平台与登录 Shell**：目前已在 Linux（含 Debian WSL2）完成验证；**建议作为普通交互 Shell 使用，暂不建议设为系统默认登录 Shell**（物理登录与 SSH 非交互环境尚未完成独立验收）。
 - **[会话环境](docs/guide.md#会话环境)**：导出值对外部程序可见。持久导出环境改变后，下一次显式操作重新核验配置，使用凭据前须重新授权。
 - **Shell 兼容边界**：支持受限通配符与 `$(...)` 命令替换，尚未实现完整 POSIX 脚本。
-- **Agent 入口与协议**：当前仅支持显式入口（行首 `@` 与 `rush -a`），无前缀自然语言自动路由尚未开放；模型协议目前支持 OpenAI Chat Completions 兼容端点（真机重点实测 DeepSeek 官方端点，其余兼容服务通过离线回环验证）。
+- **Agent 入口与协议**：CLI 支持单参数分发与显式 `rush -a`，交互任务仍需行首 `@`；模型协议目前支持 OpenAI Chat Completions 兼容端点（真机重点实测 DeepSeek 官方端点，其余兼容服务通过离线回环验证）。
 - **凭据与会话**：尚未提供磁盘模型列表缓存及跨会话对话持久化；Linux 内核桌面密钥环需目标环境支持。
 
 更多设计细节与长期演进见 [PLAN.MD](PLAN.MD)。

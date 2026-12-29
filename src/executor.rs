@@ -45,6 +45,10 @@ fn failure(program: &OsStr, error: io::Error, mut stderr: impl Write) -> u8 {
 }
 
 pub fn external(program: &OsStr, args: &[OsString]) -> u8 {
+    // execvp 会把空 PATH 当成当前目录。直接 argv 只在非空 PATH 的空段搜索当前目录。
+    if !program.as_bytes().contains(&b'/') && env::var_os("PATH").is_some_and(|p| p.is_empty()) {
+        return failure(program, Errno::ENOENT.into(), io::stderr());
+    }
     match command(program, args).status() {
         Ok(status) => code(status),
         Err(error) => failure(program, error, io::stderr()),

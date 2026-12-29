@@ -14,6 +14,7 @@ mod history;
 mod jobs;
 mod parser;
 mod paths;
+mod router;
 mod shell;
 mod terminal;
 mod word;
@@ -31,7 +32,10 @@ use std::process::ExitCode;
 
 const HELP: &str = "用法:
   rush                  终端进入交互模式，否则逐行读取 stdin
-  rush [--] PROGRAM [ARG...]  原样传参，执行外部程序
+  rush PROGRAM ARG...   多参数原样执行外部程序
+  rush -- PROGRAM [ARG...]  强制执行外部程序
+  rush TASK             单参数本地判断，同名程序优先，明确自然语言发送给 Agent
+                        歧义时在前台终端选择 a/p，否则返回 2
   rush -c COMMAND       按完整换行执行 Shell 单元
   rush -a TASK          显式 Agent 入口，TASK 为一个非空白 UTF-8 参数
   rush --permissions ask|auto|full -a TASK  单次选择待我审批、自动审批或完全权限
@@ -134,6 +138,11 @@ fn run(
             eprintln!("rush: 选项或参数错误 {flag:?}，请查看 rush --help");
             2
         }
+        [arg] => match router::resolve(arg)? {
+            router::Route::Program => executor::external(arg, &[]),
+            router::Route::Agent(task) => return start_agent(task, None),
+            router::Route::Stop(code) => code,
+        },
         [program, rest @ ..] => executor::external(program, rest),
     })
 }

@@ -519,6 +519,10 @@ with socket.socket() as sock:
     for term in ('xterm', 'dumb'):
         with shell(term) as run:
             run()
+            run(b'! while true; do :; done; exit 9\n', b'\r\n')
+            time.sleep(.1)
+            run(b'\x03')
+            assert b'result:130' in run(b'probe $?\n')
             run(b'if true >cancel-if; then\n', b'\r\n> ')
             run(b'\x03')
             assert b'result:130' in run(b'probe $?\n')

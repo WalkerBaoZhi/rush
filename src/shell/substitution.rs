@@ -54,6 +54,23 @@ impl Session {
         Ok(last)
     }
 
+    pub(super) fn values(
+        &mut self,
+        mut words: Vec<crate::word::Word>,
+    ) -> Result<Vec<OsString>, Error> {
+        let mut total = 0;
+        let mut values = Vec::new();
+        for word in &mut words {
+            word.substitute(|list| {
+                self.capture(list, &mut total)
+                    .map(|(data, _)| OsString::from_vec(data))
+            })?;
+        }
+        for word in words {
+            values.extend(word.fields(self.status, &self.environment)?);
+        }
+        Ok(values)
+    }
     fn capture(
         &mut self,
         list: Vec<parser::Pipeline>,
@@ -88,6 +105,7 @@ impl Session {
                     dup2_stdout(&writer)?;
                     drop(writer);
                     self.capturing = true;
+                    self.depth = 0;
                     // 继承的 Jobs 析构会向父 Shell 的作业发送 HUP，必须跳过。
                     std::mem::forget(std::mem::take(&mut self.jobs));
                     let outcome = self.execute(Ok(list));

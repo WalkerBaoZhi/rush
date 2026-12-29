@@ -19,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 
 pub enum Outcome {
     Continue,
+    Jump { levels: usize, again: bool },
     Interrupted,
     Stopped,
     SyntaxError,
@@ -27,6 +28,7 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Session {
+    depth: usize,
     capturing: bool,
     fatal: Option<u8>,
     pub aliases: crate::alias::Aliases,
@@ -267,13 +269,22 @@ impl Session {
             }
         };
         for pipeline in list {
+            if terminal::interrupted() {
+                self.status = 130;
+                return Outcome::Interrupted;
+            }
             match pipeline.condition {
                 Condition::Success if self.status != 0 => continue,
                 Condition::Failure if self.status == 0 => continue,
                 _ => {}
             }
             self.jobs.interruption = None;
-            let result = if pipeline.branches.is_empty() {
+            let result = if let Some((header, body)) = pipeline.iteration {
+                self.depth += 1;
+                let result = self.iterate(header, body);
+                self.depth -= 1;
+                Ok(result)
+            } else if pipeline.branches.is_empty() {
                 self.pipeline(pipeline.commands, pipeline.background)
             } else {
                 let mut selected = Vec::new();
@@ -317,6 +328,86 @@ impl Session {
         Outcome::Continue
     }
 
+    fn iterate(&mut self, header: parser::Loop, body: Vec<parser::Pipeline>) -> Outcome {
+        use parser::Loop;
+        let mut values = Vec::new().into_iter();
+        let mut test = Vec::new();
+        let mut until = false;
+        let mut variable = None;
+        match header {
+            Loop::For(name, words) => {
+                variable = Some(name);
+                values = match self.values(words) {
+                    Ok(v) => v.into_iter(),
+                    Err(e) => return self.expansion_error(e),
+                };
+            }
+            Loop::While(list, invert) => {
+                test = list;
+                until = invert;
+            }
+        }
+        let mut last = 0;
+        loop {
+            if terminal::interrupted() {
+                self.status = 130;
+                return Outcome::Interrupted;
+            }
+            if let Some(name) = &variable {
+                let Some(value) = values.next() else { break };
+                let mut next = self.environment.clone();
+                if let Err(e) = next.set(name, value, false) {
+                    eprintln!("rush: {e}");
+                    self.status = 2;
+                    return Outcome::SyntaxError;
+                }
+                self.commit_environment(next);
+            }
+            let mut result = self.execute(Ok(test.clone()));
+            if matches!(result, Outcome::Continue) && self.fatal.is_none() {
+                if variable.is_none() && (self.status == 0) == until {
+                    break;
+                }
+                result = self.execute(Ok(body.clone()));
+            }
+            match result {
+                Outcome::Continue if self.fatal.is_none() => last = self.status,
+                Outcome::Jump {
+                    levels: 1,
+                    again: true,
+                } => continue,
+                Outcome::Jump {
+                    levels: 1,
+                    again: false,
+                } => break,
+                Outcome::Jump { levels, again } => {
+                    return Outcome::Jump {
+                        levels: levels - 1,
+                        again,
+                    };
+                }
+                other => return other,
+            }
+        }
+        self.status = last;
+        Outcome::Continue
+    }
+
+    fn expansion_error(&mut self, e: crate::word::glob::Error) -> Outcome {
+        self.status = e.0;
+        if self.capturing {
+            self.fatal = Some(e.0)
+        }
+        match e.0 {
+            130 => Outcome::Interrupted,
+            n if n == 128 + nix::libc::SIGTSTP as u8 => Outcome::Stopped,
+            _ => {
+                eprintln!("rush: {}", e.1);
+                Outcome::Continue
+            }
+        }
+    }
+
     fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
         let mut stages = Vec::with_capacity(commands.len());
         let mut total = 0;
@@ -326,26 +417,13 @@ impl Session {
                 result.assignment_status = last;
                 Ok(result)
             });
-            if let Err(e) = &prepared
-                && self.capturing
-            {
-                self.fatal = Some(e.0);
-            }
-            if matches!(&prepared, Err(e) if e.0 == 128 + nix::libc::SIGTSTP as u8) {
-                self.status = 128 + nix::libc::SIGTSTP as u8;
-                return Ok(Outcome::Stopped);
-            }
-            if terminal::interrupted() || matches!(&prepared, Err(e) if e.0 == 130) {
+            if terminal::interrupted() {
                 self.status = 130;
                 return Ok(Outcome::Interrupted);
             }
             match prepared {
                 Ok(cmd) => stages.push(Stage::Command(cmd)),
-                Err(error) => {
-                    self.status = error.0;
-                    eprintln!("rush: {}", error.1);
-                    return Ok(Outcome::Continue);
-                }
+                Err(e) => return Ok(self.expansion_error(e)),
             }
         }
         self.launch(stages.into_iter(), background)
@@ -563,6 +641,27 @@ impl Session {
                 self.change_variables(name == b"export", args, cmd.overlay.as_ref(), &mut streams),
                 false,
             ),
+            name @ (b"break" | b"continue") => {
+                let levels = match args {
+                    [] => Some(1),
+                    [n] if n.as_bytes().iter().all(u8::is_ascii_digit) => {
+                        n.to_str().and_then(|s| s.parse::<usize>().ok())
+                    }
+                    _ => None,
+                };
+                if let Some(levels) = levels.filter(|n| parent && (1..=self.depth).contains(n)) {
+                    self.jobs.interruption = Some(Outcome::Jump {
+                        levels,
+                        again: name == b"continue",
+                    });
+                    (0, false)
+                } else {
+                    if writeln!(streams.error, "rush: 无效循环跳转").is_err() {
+                        return (2, false);
+                    }
+                    (2, false)
+                }
+            }
             b"true" | b":" => (0, false),
             b"false" => (1, false),
             b"cd" if args.len() <= 1 => {

@@ -11,6 +11,7 @@ pub enum Condition {
 #[derive(Clone)]
 pub struct Pipeline {
     pub negate: bool,
+    pub iteration: Option<(Loop, Vec<Pipeline>)>,
     pub branches: Vec<Branch>,
     pub background: bool,
     pub condition: Condition,
@@ -122,7 +123,48 @@ pub fn parse(line: &[u8]) -> Unit {
     sequence(&mut line.iter().copied().peekable(), 0)
 }
 
-pub const BLOCK: &str = "if 未闭合";
+pub const BLOCK: &str = "复合命令未闭合";
+
+#[derive(Clone)]
+pub enum Loop {
+    For(std::ffi::OsString, Vec<Word>),
+    While(Vec<Pipeline>, bool),
+}
+
+fn for_header(input: &mut Input<'_>) -> Result<Loop, &'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    skip_layout(input);
+    let word = next_word(input)?.ok_or(if input.peek().is_none() {
+        BLOCK
+    } else {
+        "缺少循环变量"
+    })?;
+    let name = word
+        .bare()
+        .filter(|n| crate::shell::environment::valid_name(n) && !matches!(*n, b"PWD" | b"OLDPWD"))
+        .ok_or("无效循环变量")?;
+    skip_layout(input);
+    if input.peek().is_none() {
+        return Err(BLOCK);
+    }
+    if !keyword(input, b"in") {
+        return Err("for 缺少 in");
+    }
+    let mut words = Vec::new();
+    loop {
+        skip_space(input);
+        if let Some(w) = next_word(input)? {
+            words.push(w)
+        } else {
+            break;
+        }
+    }
+    if !matches!(input.next().ok_or(BLOCK)?, b';' | b'\n') {
+        return Err("for 词表缺少分隔符");
+    }
+    skip_layout(input);
+    Ok(Loop::For(std::ffi::OsStr::from_bytes(name).into(), words))
+}
 
 // 只匹配完整的原始字节词，避免预读时重复解析命令替换。
 fn keyword(input: &mut Input<'_>, name: &[u8]) -> bool {
@@ -138,9 +180,6 @@ fn keyword(input: &mut Input<'_>, name: &[u8]) -> bool {
 }
 
 fn branches(input: &mut Input<'_>, depth: usize) -> Result<Vec<Branch>, &'static str> {
-    if depth > 32 {
-        return Err("if 超过 32 层");
-    }
     let mut arms = Vec::new();
     loop {
         let test = sequence(input, depth)?;
@@ -179,12 +218,12 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
         }
         if depth > 0
             && matches!(condition, Condition::Always)
-            && [b"then".as_slice(), b"elif", b"else", b"fi"]
+            && [b"then".as_slice(), b"elif", b"else", b"fi", b"do", b"done"]
                 .iter()
                 .any(|k| keyword(&mut input.clone(), k))
         {
             return if list.is_empty() {
-                Err("if 条件或分支为空")
+                Err("复合命令列表为空")
             } else {
                 Ok(list)
             };
@@ -195,15 +234,39 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
             background: false,
             condition,
             negate,
+            iteration: None,
             branches: Vec::new(),
             commands: Vec::new(),
         };
-        if keyword(input, b"if") {
-            pipeline.branches = branches(input, depth + 1)?;
-            while input.next_if(|b| b" \t".contains(b)).is_some() {}
-            if input.peek() == Some(&b'#') {
-                while input.next_if(|b| *b != b'\n').is_some() {}
+        if let Some(kind) = [b"if".as_slice(), b"for", b"while", b"until"]
+            .into_iter()
+            .find(|k| keyword(input, k))
+        {
+            if depth >= 32 {
+                return Err("复合命令超过 32 层");
             }
+            let inner = depth + 1;
+            if kind == b"if" {
+                pipeline.branches = branches(input, inner)?
+            } else {
+                let header = if kind == b"for" {
+                    for_header(input)?
+                } else {
+                    Loop::While(sequence(input, inner)?, kind == b"until")
+                };
+                if input.peek().is_none() {
+                    return Err(BLOCK);
+                }
+                if !keyword(input, b"do") {
+                    return Err("循环缺少 do");
+                }
+                let body = sequence(input, inner)?;
+                if !keyword(input, b"done") {
+                    return Err("循环缺少 done");
+                }
+                pipeline.iteration = Some((header, body));
+            }
+            skip_space(input);
         } else {
             loop {
                 if input.peek().is_none() {
@@ -227,7 +290,7 @@ fn sequence(input: &mut Input<'_>, depth: usize) -> Unit {
             Some(b';' | b'\n') => Condition::Always,
             Some(b'|') if input.next_if_eq(&b'|').is_some() => Condition::Failure,
             Some(b'&') if input.next_if_eq(&b'&').is_some() => Condition::Success,
-            Some(b'&') if depth == 0 && pipeline.branches.is_empty() && !negate => {
+            Some(b'&') if depth == 0 && !pipeline.commands.is_empty() && !negate => {
                 skip_layout(input);
                 if input.peek().is_some() || !list.is_empty() {
                     return Err("仅支持在单条管道末尾使用 &");
@@ -252,14 +315,16 @@ fn skip_layout(input: &mut Input<'_>) {
     }
 }
 
+fn skip_space(input: &mut Input<'_>) {
+    while input.next_if(|b| b" \t".contains(b)).is_some() {}
+    if input.peek() == Some(&b'#') {
+        while input.next_if(|b| *b != b'\n').is_some() {}
+    }
+}
 fn command(input: &mut Input<'_>) -> Result<SimpleCommand, &'static str> {
     let mut cmd = SimpleCommand::default();
     loop {
-        while input.next_if(|b| b" \t".contains(b)).is_some() {}
-        if input.peek() == Some(&b'#') {
-            while input.next_if(|b| *b != b'\n').is_some() {}
-        }
-
+        skip_space(input);
         let mut fd = None;
         if let Some(word) = next_word(input)? {
             // 只有紧贴重定向符的未引用数字才是文件描述符。

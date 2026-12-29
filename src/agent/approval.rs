@@ -16,6 +16,10 @@ pub(super) enum Action<'a> {
     #[cfg(test)]
     LocalSummary,
     LocalRead,
+    Directory {
+        from: &'a str,
+        to: &'a str,
+    },
     Command {
         root: &'a str,
         program: &'a str,
@@ -55,7 +59,10 @@ impl Action<'_> {
             #[cfg(test)]
             Self::Echo(_) => Policy::Ask,
             Self::LocalRead => Policy::Allow,
-            Self::Command { .. } | Self::Replace { .. } | Self::Send { .. } => Policy::Ask,
+            Self::Directory { .. }
+            | Self::Command { .. }
+            | Self::Replace { .. }
+            | Self::Send { .. } => Policy::Ask,
             Self::Blocked => Policy::Deny,
         }
     }
@@ -63,6 +70,11 @@ impl Action<'_> {
     fn preview(self) -> String {
         let quote = |s: &str| format!("\"{}\"", s.escape_debug());
         match self {
+            Self::Directory { from, to } => format!(
+                "登记切目录 原目录={} 目标物理目录={}",
+                quote(from),
+                quote(to)
+            ),
             Self::Command {
                 root,
                 program,
@@ -158,6 +170,7 @@ impl Gate {
             };
         }
         let (name, allowed) = match action {
+            Action::Directory { .. } => ("change_directory", r.allow.contains(&self.tool)),
             Action::Replace { .. } => ("replace_text", r.allow.contains(&self.tool)),
             Action::Command { program, args, .. } => (
                 "run_command",
@@ -177,7 +190,7 @@ impl Gate {
             return Policy::Allow;
         }
         if matched
-            && self.tool != "session_context" // Context can only go to the approved primary endpoint.
+            && !matches!(self.tool.as_str(),"session_context"|"change_directory") // Context can only go to the approved primary endpoint.
             && let Some(reviewer) = &r.reviewer
             && reviewer.actions.iter().any(|s| s == name)
         {
@@ -490,4 +503,41 @@ fn session_result_requires_explicit_grant() {
         gate.permissions.auto.deny = vec![deny.into()];
         assert_eq!(gate.decide(send, &ctl), Policy::Deny);
     }
+}
+
+#[test]
+fn directory_requires_separate_grants() {
+    let ctl = Control {
+        budget: Default::default(),
+        cancelled: &|| false,
+        now: &std::time::Instant::now,
+        deadline: None,
+    };
+    let mut gate = Gate::default();
+    let name = "change_directory";
+    gate.select(name);
+    let action = Action::Directory { from: "a", to: "b" };
+    let send = Action::Send {
+        endpoint: "local",
+        source: name,
+        delta: "{}",
+        resend: "",
+    };
+    gate.permissions.mode = Mode::Auto;
+    gate.permissions.bound = true;
+    gate.permissions.auto.workspace = std::env::current_dir().unwrap();
+    assert_eq!(gate.decide(action, &ctl), Policy::Ask);
+    gate.permissions.auto.fallback = Fallback::Deny;
+    assert_eq!(gate.decide(action, &ctl), Policy::Deny);
+    gate.permissions.auto.allow.push(name.into());
+    assert_eq!(gate.decide(action, &ctl), Policy::Allow);
+    assert_eq!(gate.decide(send, &ctl), Policy::Deny);
+    gate.permissions.auto.send_results.push(name.into());
+    assert_eq!(gate.decide(send, &ctl), Policy::Allow);
+    gate.permissions.bound = false;
+    assert_eq!(gate.decide(action, &ctl), Policy::Deny);
+    gate.permissions.mode = Mode::Full;
+    assert_eq!(gate.decide(action, &ctl), Policy::Allow);
+    gate.permissions.auto.deny.push(name.into());
+    assert_eq!(gate.decide(action, &ctl), Policy::Deny);
 }

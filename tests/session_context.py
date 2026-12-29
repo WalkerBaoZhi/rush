@@ -36,7 +36,8 @@ def check_context(shell, config, history):
     check.write_text(f"""#!/usr/bin/python3
 import os
 baseline = {baseline!r}
-assert not any('CONTEXT' in k or 'RECENT_COMMANDS' in k or 'LAST_STATUS' in k for k in os.environ)
+assert not any(any(tag in k for tag in ('CONTEXT', 'RECENT_COMMANDS', 'LAST_STATUS',
+    'CHANGE_DIRECTORY', 'RUSH_DIRECTORY', 'RUSH_CWD')) for k in os.environ)
 for n in os.listdir('/proc/self/fd'):
     if int(n) > 2:
         try:
@@ -97,7 +98,7 @@ credential="file:{version}"
                 headers = dict(line.lower().split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
                 raw = stream.read(int(headers[b'content-length']))
                 assert key.encode() not in raw and b'prior-session' not in raw
-                conn.sendall(reply)
+                conn.sendall(reply() if callable(reply) else reply)
                 return json.loads(raw)
 
         answer = event(dict(content='finished'), 'stop')
@@ -173,7 +174,7 @@ fallback="deny"
                     args = json.dumps(dict(program='/usr/bin/ls', args=['-1']))
                     proposal = dict(call, function=dict(name='run_command', arguments=args))
                 first = request(answer if case == 'text' else event(dict(tool_calls=[proposal]), 'tool_calls'))
-                assert [t['function']['name'] for t in first['tools']] == [name]
+                assert [t['function']['name'] for t in first['tools']] == [name, 'change_directory']
                 assert str(sub) not in json.dumps(first) and 'last_status' not in json.dumps(first)
                 assert first['messages'][1:] == [dict(role='user', content='修一下')]
                 if case in ('approve', 'reject', 'cancel', 'cleared'):
@@ -209,4 +210,110 @@ fallback="deny"
                 assert b'isolated' in run(b'inspect_state\n')
                 idle()
             idle()
+        directory = 'change_directory'
+        def change(path, ident='dir'):
+            tool = dict(index=0, id=ident, type='function', function=dict(
+                name=directory, arguments=json.dumps(dict(path=path))))
+            return event(dict(tool_calls=[tool]), 'tool_calls')
+
+        for args in [['-a', '帮我进入 sub'], ['帮我进入 sub']]:
+            with subprocess.Popen([sys.argv[1], *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))) as p:
+                assert 'tools' not in request(change('sub'))
+                p.communicate(timeout=3)
+                assert p.returncode != 0
+        os.read(fd, 4096)
+        other = root / 'other'
+        other.mkdir()
+        (root / 'linked').symlink_to(sub)
+        (root / 'secret').mkdir()
+        invalid = ('..', 'linked', 'probe', 'secret')
+        for case in ('ask', 'reject', 'cancel', 'auto', 'missing', 'deny', 'send', 'stale', 'back', 'resume',
+                     'bg', 'replace', 'link', 'last', 'text', *invalid):
+            ask = case in ('ask', 'reject', 'cancel')
+            cfg.write_text(base if ask else base + f'''
+[permissions.auto]
+workspace="{root}"
+endpoint="{url}"
+model="fixture"
+allow={json.dumps([] if case == 'missing' else [directory])}
+send_results={json.dumps([] if case == 'send' else [directory])}
+deny={json.dumps([directory] if case == 'deny' else [])}
+fallback="deny"
+''')
+            os.read(fd, 4096)
+            with shell('xterm' if ask else 'dumb') as run:
+                run()
+                saved = termios.tcgetattr(run.fd)
+                assert b'isolated' in run(b'inspect_state\n')
+                idle()
+                task = '@帮我进入刚才出错的模块目录' if case == 'resume' else '@帮我进入 sub'
+                os.write(run.fd, task.encode() + (b'\x1b[Z' if ask else b'') + b'\n')
+                first = request(event(dict(content='cd sub'), 'stop') if case == 'text'
+                                else change(case if case in invalid else 'sub'))
+                assert [t['function']['name'] for t in first['tools']] == [name, directory]
+                if ask:
+                    for step in range(2):
+                        buf = b''
+                        while not (m := re.search(rb'yes %d [a-f0-9]{8}\r?\n' % (step + 1), buf)):
+                            assert select.select([run.fd], [], [], 3)[0], buf
+                            buf += os.read(run.fd, 4096)
+                        if not step:
+                            assert str(sub).encode() in buf
+                        os.write(run.fd, {'reject': b'\n', 'cancel': b'\x03'}.get(case, m[0].replace(b'\r', b'')))
+                        if case != 'ask':
+                            break
+                failed = case in (*invalid, 'reject', 'cancel', 'missing', 'deny', 'send')
+                if not failed and case != 'text':
+                    if case == 'last':
+                        request(change('other', 'second'))
+                    def finish():
+                        if case in ('bg', 'stale', 'back', 'resume'):
+                            assert b'Stopped' in run(b'\x1a')
+                            assert b'isolated' in run(b'inspect_state\n')
+                            if case == 'bg':
+                                run(b'bg\n')
+                            else:
+                                if case != 'resume':
+                                    run(b'cd other\n')
+                                if case == 'back':
+                                    run(b'cd -\n')
+                                os.write(run.fd, b'fg\n')
+                        if case in ('link', 'replace'):
+                            sub.rename('saved')
+                            sub.mkdir() if case == 'replace' else sub.symlink_to(other)
+                        return answer
+                    assert 'Registered' in request(finish)['messages'][-1]['content']
+                if case == 'bg':
+                    buf = b''
+                    while b'finished' not in buf:
+                        assert select.select([run.fd], [], [], 3)[0], buf
+                        buf += os.read(run.fd, 4096)
+                    for _ in range(100):
+                        if b'Done' in run(b'jobs\n'):
+                            break
+                        select.select([], [], [], 0.01)
+                    else:
+                        raise AssertionError('background job did not finish')
+                    output = b''
+                else:
+                    output = run()
+                assert termios.tcgetattr(run.fd) == saved
+                status = 130 if case == 'cancel' else int(failed)
+                assert f'result:{status}'.encode() in run(b'probe $?\n'), (case, output)
+                if case == 'send':
+                    assert '已登记'.encode() in output and str(sub).encode() not in output
+                if case in ('stale', 'back'):
+                    assert '过期'.encode() in output
+                if case in ('link', 'replace'):
+                    assert '目标已改变'.encode() in output
+                    sub.rmdir() if case == 'replace' else sub.unlink()
+                    Path('saved').rename(sub)
+                expected = sub if case in ('auto', 'ask', 'resume') else other if case in ('last','stale') else root
+                assert (str(expected)+'\r\n').encode() in run(b'pwd\n'), (case, output)
+                if expected != root:
+                    assert (str(root)+'\r\n').encode() in run(b'cd -\n')
+                os.read(fd, 4096)
+                assert b'isolated' in run(b'inspect_state\n')
+                idle()
         os.close(fd)

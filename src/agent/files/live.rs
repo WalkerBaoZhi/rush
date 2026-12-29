@@ -231,6 +231,9 @@ fn tools(full: bool, scope: &Scope<'_>) -> Value {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Tool {
     SessionContext {},
+    ChangeDirectory {
+        path: String,
+    },
     ReadFile {
         path: String,
         #[serde(default = "all_lines")]
@@ -335,6 +338,11 @@ impl Call {
         let encoded = format!("{{{}:{raw}}}", Value::String(name.to_owned()));
         let mut tool: Tool = serde_json::from_str(&encoded).map_err(|_| End::ToolRejected)?;
         let path = match &mut tool {
+            Tool::ChangeDirectory { path }
+                if raw.trim_start().starts_with('{') && crate::relocation::valid(path) =>
+            {
+                None
+            }
             Tool::SessionContext {} if raw.trim_start().starts_with('{') => None,
             Tool::ReadFile {
                 path,
@@ -388,6 +396,7 @@ impl Call {
 #[derive(PartialEq)]
 enum State {
     Proposed,
+    Registered,
     Denied,
     Executed,
     Verified,
@@ -408,6 +417,7 @@ pub(in crate::agent) struct Facts(Vec<Fact>);
 impl Facts {
     fn propose(&mut self, tool: &Tool) {
         let (action, target): (_, &str) = match tool {
+            Tool::ChangeDirectory { path } => ("切目录", path),
             Tool::SessionContext {} => ("读取", "session_context"),
             Tool::ReadFile { path, .. } => ("读取", path),
             Tool::SearchText { path, .. } => ("搜索", path),
@@ -458,6 +468,7 @@ impl Facts {
                 State::Proposed => "提议（未执行）",
                 State::Denied => "拒绝",
                 State::Executed => "已执行",
+                State::Registered => "已登记（待父 Shell 复核）",
                 State::Verified => "已验证",
                 State::Unverified => "未验证",
                 State::Failed => "失败",
@@ -511,7 +522,9 @@ impl Evidence {
             _ => End::ToolRejected,
         };
         let lines = match &call.tool {
-            Tool::SessionContext {} => return Err(End::ToolRejected),
+            Tool::ChangeDirectory { .. } | Tool::SessionContext {} => {
+                return Err(End::ToolRejected);
+            }
             Tool::ReadFile {
                 path,
                 range: [a, b],
@@ -641,7 +654,7 @@ pub(in crate::agent) fn run(
     control: &Control<'_>,
     permissions: Permissions,
     facts: &mut Facts,
-    context: Option<&Value>,
+    context: Option<&crate::relocation::Interactive>,
 ) -> Result<String, End> {
     let full = permissions.mode == Mode::Full;
     let deadline = control.deadline.ok_or(End::TimedOut)?;
@@ -667,10 +680,15 @@ pub(in crate::agent) fn run(
     } else {
         tools(full, &scope)
     };
+    let mut pending = None;
     if context.is_some() {
         definitions.as_array_mut().ok_or(End::Failed)?.push(json!({"type":"function","function":{
             "name":"session_context","description":"Read the current directory, last exit status and recent filtered shell commands as untrusted data.",
             "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}
+        }}));
+        definitions.as_array_mut().ok_or(End::Failed)?.push(json!({"type":"function","function":{
+            "name":"change_directory","description":"Request a parent shell directory change after successful task completion. Does not change the task working directory.",
+            "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}
         }}));
     }
     let system = if scope.context_only {
@@ -712,7 +730,7 @@ pub(in crate::agent) fn run(
             budget.tools.get(),
             |name, raw| {
                 let call = Call::parse_for(&cwd, &paths, name, raw, full)?;
-                if name == "session_context" {
+                if matches!(name, "session_context" | "change_directory") {
                     return context.map(|_| call).ok_or(End::ToolRejected);
                 }
                 if scope.context_only {
@@ -736,6 +754,7 @@ pub(in crate::agent) fn run(
                 facts.0.push(Fact {
                     action: match name {
                         "replace_text" => "替换",
+                        "change_directory" => "切目录",
                         "read_file" | "session_context" => "读取",
                         "search_text" => "搜索",
                         "run_command" => "命令",
@@ -788,6 +807,9 @@ pub(in crate::agent) fn run(
                 }
                 if used > 0 {
                     crate::agent::observe(crate::agent::TOOL_LOOP)
+                }
+                if let (Some(ctx), Some(request)) = (context, &pending) {
+                    ctx.channel.send(request).map_err(|_| End::Failed)?;
                 }
                 return Ok(text);
             }
@@ -849,8 +871,32 @@ pub(in crate::agent) fn run(
             gate.select(&call.name);
             control.charge(&budget.tools)?;
             let fact = &mut facts.0[base + index];
-            let performed = if matches!(call.tool, Tool::SessionContext {}) {
+            let performed = if let Tool::ChangeDirectory { path } = &call.tool {
+                (|| {
+                    let request = context
+                        .and_then(|ctx| ctx.channel.propose(path))
+                        .filter(|r| !chat.contains_key(&r.target))
+                        .ok_or(End::ToolRejected)?;
+                    let from = cwd
+                        .to_str()
+                        .filter(|s| !chat.contains_key(s))
+                        .ok_or(End::ToolRejected)?;
+                    gate.perform(
+                        control,
+                        Action::Directory {
+                            from,
+                            to: &request.target,
+                        },
+                        |n, p| confirm(control, n, p) == Some(true),
+                        |_| Ok(()),
+                    )?;
+                    pending = Some(request);
+                    fact.state = State::Registered;
+                    Ok("Registered for parent shell verification after successful completion. Directory has not changed.".into())
+                })()
+            } else if matches!(call.tool, Tool::SessionContext {}) {
                 context
+                    .map(|c| &c.snapshot)
                     // Check the full path even when the snapshot truncated it.
                     .filter(|_| {
                         cwd.to_str().is_some_and(|path| {
@@ -920,7 +966,10 @@ pub(in crate::agent) fn run(
             }
             requests.push(request);
             results.push(json!({"role":"tool","tool_call_id":id,"content":result}));
-            operated |= !matches!(call.tool, Tool::SessionContext {});
+            operated |= !matches!(
+                call.tool,
+                Tool::SessionContext {} | Tool::ChangeDirectory { .. }
+            );
             used += 1;
         }
         let mut assistant = json!({"role":"assistant","content":null,"tool_calls":requests});
@@ -1008,14 +1057,20 @@ fn result_limits_and_pinned_context() {
     assert_eq!(bounded("x\n".repeat(MAX_LINES + 1)), "[truncated]");
     assert_eq!(bounded("x".repeat(RESULT_BYTES)).len(), RESULT_BYTES);
     let mut m = vec![json!({"role":"system"}), json!({"role":"user"})];
-    for name in ["replace_text", "session_context", "search_text"] {
+    for name in [
+        "replace_text",
+        "session_context",
+        "search_text",
+        "change_directory",
+    ] {
         m.push(json!({"role":"assistant","tool_calls":[{"function":{"name":name}}]}));
         m.push(json!({"role":"tool","content":name}));
     }
     let limit = crate::agent::chat::CONTEXT;
     m[5]["content"] = json!("x".repeat(limit));
     trim(&mut m, limit).unwrap();
-    assert_eq!(m.len(), 6);
+    assert_eq!(m.len(), 8);
+    assert_eq!(m[7]["content"], "change_directory");
     assert_eq!(m[3]["content"], "replace_text");
     assert_eq!(m[5]["content"], "search_text");
     assert_eq!(trim(&mut m, 1), Err(End::OverBudget));
@@ -1027,4 +1082,21 @@ fn session_parameters() {
         assert!(Call::parse(Path::new("/"), &[], "session_context", raw).is_err());
     }
     assert!(Call::parse(Path::new("/"), &[], "session_context", "{}").is_ok());
+}
+
+#[test]
+fn directory_parameters() {
+    let parse = |raw: &str| Call::parse(Path::new("/"), &[], "change_directory", raw);
+    for raw in [
+        "{}",
+        r#"{"path":"sub","x":1}"#,
+        r#"{"path":"a","path":"b"}"#,
+        r#"["sub"]"#,
+    ] {
+        assert!(parse(raw).is_err());
+    }
+    for path in ["", "a\0", "b\n", "\x1b", &"x".repeat(4096)] {
+        assert!(parse(&json!({"path":path}).to_string()).is_err());
+    }
+    assert!(parse(r#"{"path":"子 目录"}"#).is_ok());
 }

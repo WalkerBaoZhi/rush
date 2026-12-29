@@ -17,6 +17,23 @@ pub(super) fn target(args: &[OsString], env: &Environment) -> Result<(OsString, 
 }
 
 impl Session {
+    pub(super) fn apply_directory(&mut self, err: &mut impl Write) {
+        let Some(channel) = self.jobs.completed.take() else {
+            return;
+        };
+        let result = channel
+            .receive(self.generation)
+            .map_err(String::from)
+            .and_then(|request| {
+                if let Some((file, path)) = request {
+                    self.change(Some(&path), || fchdir(file).map_err(|e| e.to_string()))?;
+                }
+                Ok(())
+            });
+        if let Err(e) = result {
+            let _ = writeln!(err, "rush: {e}");
+        }
+    }
     pub(super) fn cd(
         &mut self,
         path: OsString,
@@ -24,6 +41,22 @@ impl Session {
         hidden: bool,
         streams: &mut Streams,
     ) -> Result<(), String> {
+        let new = self.change(None, || {
+            env::set_current_dir(&path).map_err(|e| {
+                if hidden || print {
+                    e.to_string()
+                } else {
+                    format!("{path:?}: {e}")
+                }
+            })
+        })?;
+        self.print_directory(new, print, streams)
+    }
+    fn change(
+        &mut self,
+        expected: Option<&str>,
+        enter: impl FnOnce() -> Result<(), String>,
+    ) -> Result<PathBuf, String> {
         let fd = open(
             ".",
             OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
@@ -31,15 +64,17 @@ impl Session {
         )
         .map_err(|e| format!("保存原目录失败: {e}"))?;
         let old = env::current_dir().ok();
-        env::set_current_dir(&path).map_err(|e| {
-            if hidden || print {
-                e.to_string()
+        enter()?;
+        let checked = env::current_dir().and_then(|p| {
+            if expected.is_some_and(|s| p.as_os_str() != s) {
+                Err(io::Error::other("目标已改变"))
             } else {
-                format!("{path:?}: {e}")
+                Ok(p)
             }
-        })?;
-        let current = resolve(env::current_dir(), || fchdir(fd), env::current_dir);
+        });
+        let current = resolve(checked, || fchdir(fd), env::current_dir);
         if current.changed {
+            self.generation += 1;
             if let Some(old) = old {
                 self.environment.remember_directory(old.into_os_string());
             }
@@ -47,7 +82,14 @@ impl Session {
                 crate::paths::install(&self.environment);
             }
         }
-        let new = current.path?;
+        current.path
+    }
+    fn print_directory(
+        &self,
+        new: PathBuf,
+        print: bool,
+        streams: &mut Streams,
+    ) -> Result<(), String> {
         if print {
             if self.environment.main_pid != std::process::id() {
                 use nix::sys::signal::{SigHandler, Signal, signal};

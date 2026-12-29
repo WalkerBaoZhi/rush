@@ -1,6 +1,7 @@
 mod agent;
 mod alias;
 mod context;
+mod relocation;
 // PTY 断开后 stderr 可返回 EIO，尤其不能在恢复终端的 Drop 中 panic。
 macro_rules! eprintln {
     ($($arg:tt)*) => {{

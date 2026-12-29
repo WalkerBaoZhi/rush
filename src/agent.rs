@@ -139,7 +139,7 @@ pub(crate) fn foreground(
     mode: Option<Mode>,
     delivery: Option<credentials::Delivery>,
     view: Option<selection::View>,
-    context: Option<serde_json::Value>,
+    context: Option<crate::relocation::Interactive>,
 ) -> io::Result<u8> {
     let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
@@ -163,7 +163,7 @@ fn run_task(
     task: &str,
     mut config: config::Config,
     budget: Budget,
-    context: Option<serde_json::Value>,
+    context: Option<crate::relocation::Interactive>,
 ) -> io::Result<u8> {
     let deadline = Instant::now() + budget.network.total;
     let runtime = runtime()?;
@@ -206,7 +206,7 @@ fn run_task(
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
             return Ok(control.stopped().unwrap_or(end));
         }
-        let context = context.filter(serde_json::Value::is_object);
+        let context = context.filter(|c| c.snapshot.is_object());
         if let Some(scope) = files::Scope::for_task(task, permissions.mode, context.is_some()) {
             let mut facts = files::Facts::default();
             let result = match files::run(

@@ -200,7 +200,9 @@ highlight=true
 for i in a b; do if true; then echo "$i"; fi; done >out 2>&1
 ```
 
-支持 `!` 取反、if/elif/else、显式 for in、while 和 until。for 词表只展开一次。break 和 continue 默认作用于一层，可指定不超过当前深度的正整数。块内可用管道。fi 或 done 后的重定向覆盖整个块，目标支持变量、`~`、通配符和命令替换，退出块即恢复标准流。Ctrl+Z 停止块内前台外部作业后，用 jobs 查看、fg 恢复该作业，剩余迭代和本单元后续命令均跳过。复合块接管道或后台返回 2。
+支持 `!` 取反、if/elif/else、显式 for in、while 和 until。for 词表只展开一次。break 和 continue 默认作用于一层，可指定不超过当前深度的正整数。块内可用管道。fi 或 done 后的重定向覆盖整个块，目标支持变量、`~`、通配符和命令替换，退出块即恢复标准流。单独在前台执行块时，Ctrl+Z 停止块内前台外部作业后，用 jobs 查看、fg 恢复该作业，剩余迭代和本单元后续命令均跳过。
+
+复合块可作为管道段，也可用末尾的 `&` 将单条管道或块放入后台。例如 `for x in a b; do /bin/echo "$x"; done | /usr/bin/wc -l` 输出 2。这些块在子会话运行，`cd /` 后的 `$(pwd)` 得到 /，父目录不变。仅顶层可用 fg/bg。Ctrl+Z 可挂起复合作业，用 jobs 查看，bg 后台继续或 fg 切回前台。Ctrl+C 中断前台作业，执行器协调清理独立的命令替换组。终端挂断时，交互 Shell 通知受管作业，唤醒停止的作业并限时清理。
 
 **受限别名**
 

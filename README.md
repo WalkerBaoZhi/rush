@@ -44,7 +44,7 @@ cargo build --release --locked
 
 ### 1. 日常 Shell 命令（无需配置模型）
 
-前台支持 if、显式 for in、while、until、break/continue 与块尾重定向。复合块暂不能接管道或放入后台。
+前台支持 if、显式 for in、while、until、break/continue 与块尾重定向。复合块作为管道段或在后台运行时，块内 cd 等变更仅影响子会话；独立前台块仍在父会话执行。
 
 ```text
 rush> printf '%s\n' 'hello world' '你好' | wc -l

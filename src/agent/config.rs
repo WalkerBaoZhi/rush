@@ -68,6 +68,7 @@ fn load_checked(
     if view.is_some_and(|v| !v.fresh()) {
         return Err(selection::RETRY.into());
     }
+    cfg.permissions.stamp = name.clone();
     if cfg.permissions.mode == super::Mode::Full && view.is_none() {
         cfg.permissions.consent = Some(path.with_file_name(format!(".full-{name}")));
     }

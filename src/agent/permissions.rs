@@ -46,6 +46,11 @@ pub(super) fn supported(program: &str, args: &[&str]) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Permissions {
     pub mode: Mode,
+    pub grants: Vec<String>,
+    #[serde(skip)]
+    pub recipient: String,
+    #[serde(skip)]
+    pub stamp: String,
     pub auto: Rules,
     pub trust: Option<std::collections::BTreeMap<String, String>>,
     #[serde(skip)]
@@ -91,6 +96,8 @@ pub(super) enum Fallback {
     Deny,
 }
 
+pub(super) const MAX_GRANTS: usize = 128;
+
 impl Permissions {
     pub fn parse(
         value: Option<&toml::Value>,
@@ -99,6 +106,7 @@ impl Permissions {
     ) -> Result<Self, &'static str> {
         let Some(value) = value else {
             return Ok(Self {
+                recipient: model.into(),
                 raw_endpoint: base.into(),
                 ..Self::default()
             });
@@ -170,6 +178,14 @@ impl Permissions {
         {
             return Err("自动审批须绑定绝对工作区、模型和端点");
         }
+        if p.grants.len() > MAX_GRANTS
+            || p.grants
+                .iter()
+                .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("工作区许可摘要无效");
+        }
+        p.recipient = model.into();
         p.raw_endpoint = base.into();
         p.bound = r.endpoint == base && r.model == model;
         Ok(p)

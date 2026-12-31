@@ -5,6 +5,8 @@ use crate::agent::{Mode, permissions::Fallback};
 use std::time::{Duration, Instant};
 
 enum Action<'a> {
+    Clear,
+    Forget,
     Menu,
     Show,
     Mode(Mode),
@@ -18,6 +20,8 @@ fn parse(cmd: &[u8]) -> Option<Action<'_>> {
         .splitn(4, ' ')
         .collect::<Vec<_>>();
     match words.as_slice() {
+        ["@@permissions", "clear-session"] => Some(Action::Clear),
+        ["@@permissions", "forget-workspace"] => Some(Action::Forget),
         ["@@permissions"] => Some(Action::Menu),
         ["@@permissions", "show"] => Some(Action::Show),
         ["@@permissions", "mode", m] => Mode::parse(m).map(Action::Mode),
@@ -109,6 +113,11 @@ fn report(s: &Snapshot, view: Option<&selection::View>, out: &mut impl Write) ->
         cfg.model,
         yes(view.is_some_and(|v| v.ask))
     )?;
+    writeln!(
+        out,
+        "当前有效模式 {}，行首 @ 初始 auto（强制人工时 ask）",
+        p.mode.name()
+    )?;
     if r.workspace.as_os_str().is_empty() {
         writeln!(out, "未配置自动审批规则")?;
     } else {
@@ -176,6 +185,12 @@ fn permissions_table(s: &mut Snapshot) -> Result<&mut Table> {
 
 impl Wizard<'_> {
     fn permissions(&mut self, action: Action<'_>) -> Result<()> {
+        if matches!(action, Action::Clear) {
+            foreground()?;
+            self.session.jobs.expire_internal();
+            println!("已清空会话许可");
+            return Ok(());
+        }
         let mut s =
             Snapshot::load().map_err(|_| "配置不可用，请检查配置或使用 @@onboard 初始化")?;
         self.session.refresh_selection()?;
@@ -208,12 +223,21 @@ impl Wizard<'_> {
         };
         let view = self.session.selection.as_ref();
         if matches!(action, Action::Show) {
+            println!(
+                "会话许可 {:?}（clear-session） 工作区许可 {:?}（forget-workspace）",
+                self.session.jobs.grants,
+                select(&s.draft)?.0.permissions.grants
+            );
             return report(&s, view, &mut io::stdout().lock());
         }
         foreground()?;
         let (default, _) = select(&s.draft)?;
         let mut keep = false;
         match action {
+            Action::Forget => {
+                confirm("确认撤销全部工作区许可？")?;
+                permissions_table(&mut s)?.remove("grants");
+            }
             Action::Mode(mode) => {
                 let m = mode.name();
                 if mode == Mode::Auto && default.permissions.auto.workspace.as_os_str().is_empty() {

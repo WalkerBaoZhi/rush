@@ -131,6 +131,7 @@ def check_onboard(shell, history):
                     assert key not in cfg.read_bytes()
                     data = tomllib.loads(cfg.read_text())
                     assert data['version'] == 2 and data['agent']['model'] == 'chosen'
+                    assert data["permissions"]["mode"] == "auto"
                     files = list(cfg.parent.glob('credential-*'))
                     assert len(files) == int(method == 4)
                     if files:

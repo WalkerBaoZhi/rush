@@ -253,8 +253,13 @@ fn run_task(
             &mut facts,
             context.as_ref(),
         ) {
-            Ok(text) => match write_text(&mut stdout, &text) {
-                Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
+            Ok((text, mut gate)) => match write_text(&mut stdout, &text) {
+                // Publish after output and the last cancellation check. Our own
+                // atomic config replacement invalidates the job's old stamp.
+                Ok(()) => Ok(match gate.finish(context.as_ref(), &control) {
+                    Ok(()) => End::Complete,
+                    Err(end) => end,
+                }),
                 Err(e) => Ok(failure(&control, e)),
             },
             Err(end) => Ok(control.stopped().unwrap_or(end)),

@@ -465,6 +465,7 @@ impl Wizard<'_> {
         foreground()?;
         let mut snapshot = Snapshot::begin()?;
         eprintln!("初始化提供商 · Esc 或 Ctrl+D 取消 · 仅在隐藏提示中输入密钥");
+        let fresh = snapshot.new_file();
         let draft = &mut snapshot.draft;
         selection::freeze(draft)?;
         let (name, pending) = self.provider(draft, false)?;
@@ -494,7 +495,24 @@ impl Wizard<'_> {
             cfg.model
         );
         self.review(draft, &cfg, &source)?;
-        confirm("确认保存配置？")?;
+        if fresh {
+            let choice = line(
+                "确认保存配置？auto（推荐，受限工具，未授权时转人工）输入 yes 或 auto；ask（受限工具，人工审批）输入 ask；full（账户权限，另需风险确认）输入 full",
+                "yes/N",
+            )?;
+            let mode = match choice.to_ascii_lowercase().as_str() {
+                "yes" | "auto" => "auto",
+                "ask" => "ask",
+                "full" => "full",
+                _ => return Err(Stop::Status(0)),
+            };
+            draft.insert(
+                "permissions".into(),
+                Table::from_iter([("mode".into(), Value::from(mode))]).into(),
+            );
+        } else {
+            confirm("确认保存配置？")?;
+        }
         foreground()?;
         let warning = snapshot.publish_draft(
             &name,

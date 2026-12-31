@@ -36,8 +36,10 @@ pub struct Request {
 pub struct Channel {
     start: Start,
     socket: UnixDatagram,
+    grants: UnixDatagram,
 }
 pub struct Interactive {
+    pub grants: Vec<String>,
     pub snapshot: crate::context::Context,
     pub channel: Channel,
 }
@@ -139,6 +141,9 @@ impl Channel {
         };
         // Rust creates both endpoints CLOEXEC. One packet avoids a pipe-capacity
         // deadlock while the parent waits for the child to exit.
+        let (x, y) = UnixDatagram::pair()?;
+        x.set_nonblocking(true)?;
+        y.set_nonblocking(true)?;
         let (a, b) = UnixDatagram::pair()?;
         a.set_nonblocking(true)?;
         b.set_nonblocking(true)?;
@@ -146,9 +151,49 @@ impl Channel {
             Self {
                 start: start.clone(),
                 socket: a,
+                grants: x,
             },
-            Self { start, socket: b },
+            Self {
+                start,
+                socket: b,
+                grants: y,
+            },
         )))
+    }
+    // The parent invalidates inherited permissions even if the job is stopped.
+    pub fn invalidate(&self) {
+        let _ = self.grants.send(&[1]);
+    }
+    pub fn monitor(&self) -> io::Result<UnixDatagram> {
+        self.grants.try_clone()
+    }
+    pub fn active(socket: &UnixDatagram) -> bool {
+        let mut fd = nix::poll::PollFd::new(
+            std::os::fd::AsFd::as_fd(socket),
+            nix::poll::PollFlags::POLLIN,
+        );
+        matches!(nix::poll::poll(std::slice::from_mut(&mut fd), 0u8), Ok(0))
+    }
+    pub fn publish(&self, keys: &[String]) -> io::Result<()> {
+        self.grants.send(&serde_json::to_vec(keys)?)?;
+        Ok(())
+    }
+    pub fn collect(&self, generation: u64, keys: &mut Vec<String>) {
+        let mut packet = [0; 10000];
+        if Start::current(generation, self.start.full).as_ref() == Some(&self.start)
+            && let Ok(n) = self.grants.recv(&mut packet)
+            && let Ok(new) = serde_json::from_slice::<Vec<String>>(&packet[..n])
+            && new.len() <= 128
+            && new
+                .iter()
+                .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            for key in new {
+                if keys.len() < 128 && !keys.contains(&key) {
+                    keys.push(key)
+                }
+            }
+        }
     }
     pub fn propose(&self, path: &str) -> Option<Request> {
         if Start::current(self.start.generation, self.start.full)? != self.start {
@@ -252,6 +297,20 @@ mod tests {
             fs::rename(saved, &sub).unwrap();
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn suspended_job_loses_session_on_directory_change() {
+        let (parent, child) = pair(false);
+        let monitor = child.monitor().unwrap();
+        assert!(Channel::active(&monitor));
+        parent.invalidate();
+        assert!(!Channel::active(&monitor));
+        assert!(!Channel::active(&monitor));
+        child.publish(&["a".repeat(64)]).unwrap();
+        let mut keys = vec![];
+        parent.collect(4, &mut keys);
+        assert!(keys.is_empty());
     }
 
     #[test]

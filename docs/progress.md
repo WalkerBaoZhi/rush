@@ -1,6 +1,17 @@
 # Rush 进度与待办
 
-更新于 2026-12-31（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
+更新于 2027-01-01（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
+
+## v1.1 E3 三种模式与授权范围 · 2026-12-31
+
+- 2027-01-01 第 2 轮 CodeArts 分诊。R1 误报，`clear-session` 调用 `expire_internal` 清空许可并终止挂起的内部作业。R2 误报，基线 `517e189` 尚无工作区许可摘要持久化，129 条来自本分支首轮缺陷，已修复。
+- R3（medium）确认并返修。修复前 PTY 只提示读取结果外发，2048 字节替换预览追加说明后无提示被拒。现先校验动作 ≤ 2048 字节，含说明的预览上限 16 KiB。`agent_tool_approvals_and_evidence` 验证短预览及 2048 字节完整展示、随机码确认和落盘，2500 字节无替换提示且原文不变。`session_context` 验证交互四级说明。沙箱创建 socket 返回 EPERM，回环测试在沙箱外通过。本轮未提交、推送、建 PR 或调用云审查。
+- 第 1 轮 CodeArts R1（high）本地返修。旧追加逻辑在 128＋1、120＋9 和重复摘要用例中生成 129 条，重载报“工作区许可摘要无效”。审批与保存共用去重和 128 条总量检查，满额提示清理，超限保留原配置。`remember_limits` 验证拒绝、去重和重载，PTY 验证满额配置不变及 127＋1 保存后重启复用。未提交或云复审。
+- 基线 `517e189` 运行旧版 `policy_and_one_shot_preview`、`session_result_requires_explicit_grant` 及 `onboard_wizard` 通过。旧代码的人工审批只返回布尔值，full 在工作区绑定失效时仍允许会话外发，首次建档没有模式选择。旧向导是否写入模式由源码核对，旧测试本身没有断言该字段。
+- [权限契约](guide.md#额外许可) 落地，见 [Gate](../src/agent/approval.rs) 和 [许可复核](../src/agent/approval/grants.rs)。新增会话与工作区摘要管理和撤销。首次建档推荐 auto，缺省配置继续 ask。执行与外发分别审批，full 的会话数据仍须明确许可。工具进程设置 no_new_privs，直接身份切换程序拒绝。
+- [PTY 回归](../tests/session_context.py) 覆盖四种有效期、退出重启、撤销、目录往返和配置并发变更。审批中目标变化提前拒绝，[工具测试](../tests/agent_tools.py) 同步核对拒绝事实和少发的一次请求。新单测覆盖命令参数、差异、目标替换、接收模型、挂起作业失效和导出环境失效。
+- 基线沙箱拒绝回环 socket（EPERM），影响 `private_pipe`、`mock_endpoint`、`full_pipe_deadline`、`stalled_handshake_headers_and_total_time_are_bounded` 和 `tls_requires_a_trusted_certificate`。沙箱外使用隔离配置和回环模拟端点复跑，最终离线锁定全量测试通过（119 个单测、87 个集成测试，另有 4 个由驱动单独启动的忽略项）。fmt、离线锁定 Clippy、审查脚本 9 项和差异检查通过。
+- 限制与下一步。工作区规则只列摘要，按类别整体清空。未验证真实模型、隔离账户登录或任意 full 程序的内部行为。E6 前仍要求可信工作区，no_new_privs 无法隔离当前账户权限。按任务要求仅保留 worktree 修改，未提交、推送、建 PR 或云审查。
 
 ## v1.1 E2 最小会话上下文 · 2026-12-31
 

@@ -1,4 +1,5 @@
 """为 Rust 审批测试建立控制终端，stdin 始终是独立管道。"""
+import errno
 import os
 import pty
 import re
@@ -11,26 +12,73 @@ import time
 command = [sys.argv[1], "--exact", "agent::approval::controlling_terminal"]
 
 
+jobs = ("resume", "expired", "bg")
+
+
 def child(case):
     return subprocess.Popen(command, env={"RUSH_B2_CHILD": case},
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, start_new_session=case == "none",
-                            preexec_fn=os.setpgrp if case == "background" else None)
+                            process_group=0 if case in (*jobs, "background") else -1)
 
 
 def check(case):
+    if case in jobs:
+        # libtest 主线程继承屏蔽字，只有审批线程解除屏蔽。
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCONT})
     proc = child(case)
     try:
-        output, _ = proc.communicate(b"yes 1\n", timeout=4)
-        assert proc.returncode == 0 and b"1 passed" in output, (case, output)
+        if case in jobs:
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            os.tcsetpgrp(0, proc.pid)
+            proc.stdin.write(b"G")
+            proc.stdin.flush()
+            # 由直接父进程确认整个作业已停，避免只看到 libtest 主线程停止。
+            def stopped(sig):
+                _, status = os.waitpid(proc.pid, os.WUNTRACED)
+                if not os.WIFSTOPPED(status):
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    raise AssertionError((case, status, proc.stdout.read()))
+                assert os.WSTOPSIG(status) == sig, (case, status)
+
+            stopped(signal.SIGSTOP)
+            if case == "bg":
+                os.tcsetpgrp(0, os.getpgrp())
+                os.kill(proc.pid, signal.SIGCONT)
+                stopped(signal.SIGTTIN)
+                os.tcsetpgrp(0, proc.pid)
+            else:
+                time.sleep(.45)
+            os.kill(proc.pid, signal.SIGCONT)
+        output, _ = proc.communicate(b"yes 1\n", timeout=6)
+        assert proc.returncode == 0 and b"1 passed" in output, (case, proc.returncode, output)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
 
 
+def read_master():
+    global pid
+    assert select.select([master], [], [], max(0, end-time.monotonic()))[0], (case, buf)
+    try:
+        data = os.read(master, 4096)
+        if data:
+            return data
+    except OSError as exc:
+        if exc.errno != errno.EIO:
+            raise
+    while time.monotonic() < end:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            pid = None
+            raise AssertionError((case, "PTY closed", os.waitstatus_to_exitcode(status), buf))
+        time.sleep(.01)
+    raise AssertionError((case, "PTY closed without exit", buf))
+
+
 check("none")
-for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout", "short", "resume", "expired"):
+for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout", "short", *jobs):
     pid, master = pty.fork()
     if not pid:
         check(case)
@@ -38,30 +86,20 @@ for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "canc
     try:
         end = time.monotonic() + 6
         buf = b""
+        offset = 0
         if case != "background":
-            while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf)):
-                assert select.select([master], [], [], max(0, end-time.monotonic()))[0], (case, buf)
-                buf += os.read(master, 4096)
+            while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf[offset:])):
+                buf += read_master()
             assert b"fake\\nyes 1" in buf
             answer = match.group().replace(b"\r", b"")
-            if case in ("resume", "expired"):
+            if case in jobs:
                 with open(f"/proc/{pid}/task/{pid}/children") as children:
                     target = int(children.read().strip())
                 os.kill(target, signal.SIGSTOP)
-                for _ in range(100):
-                    with open(f"/proc/{target}/stat") as state:
-                        if state.read().split()[2] == "T":
-                            break
-                    time.sleep(.001)
-                else:
-                    raise AssertionError("not stopped")
-                time.sleep(.45)
-                os.kill(target, signal.SIGCONT)
-                if case == "resume":
-                    buf = b""
-                    while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf)):
-                        assert select.select([master], [], [], max(0, end-time.monotonic()))[0], buf
-                        buf += os.read(master, 4096)
+                if case != "expired":
+                    offset = len(buf)
+                    while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf[offset:])):
+                        buf += read_master()
                     fresh = match.group().replace(b"\r", b"")
                     assert fresh != answer
                     os.write(master, fresh)
@@ -82,7 +120,16 @@ for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "canc
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 pid = None
-                assert status == 0, (case, status)
+                if status:
+                    while select.select([master], [], [], 0)[0]:
+                        try:
+                            data = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        buf += data
+                    raise AssertionError((case, status, buf))
                 break
             assert time.monotonic() < end, case
             time.sleep(0.01)

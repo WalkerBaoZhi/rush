@@ -66,8 +66,8 @@ impl Control<'_> {
         Ok(())
     }
 
-    fn approval_expired(&self, start: Instant) -> bool {
-        if (self.now)().duration_since(start) >= self.budget.approval {
+    fn approval_expired(&self, elapsed: std::time::Duration) -> bool {
+        if elapsed >= self.budget.approval {
             self.budget.expired.set(true);
         }
         self.stopped().is_some()

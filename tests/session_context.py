@@ -1,5 +1,6 @@
 import ctypes
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -109,10 +110,11 @@ credential="file:{version}"
                 return json.loads(raw)
 
         answer = event(dict(content='finished'), 'stop')
+        basic = ['read_file', 'search_text', 'replace_text', 'run_command']
         for args in [['-a', '修一下'], ['帮我检查状态']]:
             with subprocess.Popen([sys.argv[1], *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))) as p:
-                assert 'tools' not in request(answer)
+                assert [t['function']['name'] for t in request(answer)['tools']] == basic
                 assert p.communicate(timeout=3)[0].strip() == b'finished' and p.returncode == 0
         os.read(fd, 4096)
         name = 'session_context'
@@ -171,17 +173,17 @@ fallback="deny"
                     os.write(run.fd, b'yes\n')
                 if case == 'invalid':
                     first = request(answer)
-                    assert 'tools' not in first, first
+                    assert [t['function']['name'] for t in first['tools']] == basic
                     assert b'finished' in run()
                     os.read(fd, 4096)
                     idle()
                     continue
                 proposal = call
                 if case == 'forged':
-                    args = json.dumps(dict(program='/usr/bin/ls', args=['-1']))
+                    args = json.dumps(dict(program='/usr/bin/ls', args=['-la']))
                     proposal = dict(call, function=dict(name='run_command', arguments=args))
                 first = request(answer if case == 'text' else event(dict(tool_calls=[proposal]), 'tool_calls'))
-                assert [t['function']['name'] for t in first['tools']] == [name, 'change_directory']
+                assert [t['function']['name'] for t in first['tools']] == basic + [name, 'change_directory']
                 assert str(sub) not in json.dumps(first) and 'last_status' not in json.dumps(first)
                 assert first['messages'][1:] == [dict(role='user', content='修一下')]
                 if case in ('approve', 'reject', 'cancel', 'cleared'):
@@ -223,10 +225,147 @@ fallback="deny"
                 name=directory, arguments=json.dumps(dict(path=path))))
             return event(dict(tool_calls=[tool]), 'tool_calls')
 
+        listing = root / 'listing'
+        listing.mkdir()
+        rules = base + f'''
+[permissions]
+mode="auto"
+[permissions.auto]
+workspace="{listing}"
+endpoint="{url}"
+model="fixture"
+allow=["session_context"]
+commands=[["/usr/bin/ls","-1"]]
+send_results=["run_command","session_context"]
+fallback="deny"
+'''
+        cfg.write_text(rules)
+        tasks = ('列一下目录文件', '列出当前目录', '看看这里有什么', 'Please list files here')
+        def proposal(tool, **args):
+            item = dict(call, function=dict(name=tool, arguments=json.dumps(args)))
+            return event(dict(tool_calls=[item]), 'tool_calls')
+
+        ls = proposal('run_command', program='/usr/bin/ls', args=['-1'])
+        def check_listing(task, interactive, expected):
+            first = request(ls)
+            assert first['messages'][1:] == [dict(role='user', content=task)]
+            assert [t['function']['name'] for t in first['tools']] == basic + (
+                [name, directory] if interactive else [])
+            description = first['tools'][3]['function']['description']
+            assert '/usr/bin/ls -1' in description and '/usr/bin/wc -c' in description
+            result = request(answer)['messages'][-1]
+            assert result['role'] == 'tool' and result['tool_call_id'] == 'ctx'
+            if expected is None:
+                assert result['content'] == '[truncated]'
+            else:
+                assert json.loads(result['content']) == dict(exit=0, stdout=expected, stderr=''), result
+
+        def cli(args, **kwargs):
+            return subprocess.Popen([sys.argv[1], *args], cwd=listing, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, **kwargs,
+                                    env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent)))
+
+        filename = '示例 [1] #.txt'
+        with shell('dumb') as run:
+            run()
+            run(b'cd listing\n')
+            for task in tasks:
+                for args in (['-a', task], [task]):
+                    with cli(args) as p:
+                        check_listing(task, False, filename+'\n' if (listing / filename).exists() else '')
+                        out, err = p.communicate(timeout=3)
+                        assert p.returncode == 0 and out == b'finished', err
+                    (listing / filename).touch()
+                os.write(run.fd, ('@'+task+'\n').encode())
+                check_listing(task, True, filename+'\n')
+                assert b'finished' in run()
+            os.write(run.fd, ('@'+tasks[0]+'\n').encode())
+            request(proposal(name))
+            assert request(answer)['messages'][-1]['role'] == 'tool'
+            output = run()
+            assert b'finished' not in output and '未验证'.encode() in output
+
+            assert b'result:1' in run(b'probe $?\n')
+
+        cfg.write_text(base + '[permissions]\nmode="full"\n')
+        def attach_tty():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        master, slave = os.openpty()
+        try:
+            with cli(['-a', tasks[2]], stdin=slave, preexec_fn=attach_tty) as p:
+                buf = b''
+                while not (match := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
+                    assert select.select([master], [], [], 3)[0], buf
+                    buf += os.read(master, 4096)
+                os.write(master, match[0].replace(b'\r', b''))
+                request(proposal('run_command', program='/usr/bin/ls', args=['-la']))
+                result = json.loads(request(answer)['messages'][-1]['content'])
+                assert result['exit'] == 0 and filename in result['stdout'], result
+                out, err = p.communicate(timeout=3)
+                assert (p.returncode, out) == (0, b'finished'), err
+        finally:
+            os.close(master)
+            os.close(slave)
+
+        for flags in (['-l'], [], ['-lh'], ['-1']):
+            command = ['/usr/bin/ls', *flags]
+            cfg.write_text(re.sub(r'commands=.*', 'commands=' + json.dumps([command]), rules))
+            with cli(['-a', tasks[2]]) as p:
+                request(proposal('run_command', program=command[0], args=flags))
+                result = json.loads(request(answer)['messages'][-1]['content'])
+                assert result['exit'] == 0 and filename in result['stdout'], result
+                out, err = p.communicate(timeout=3)
+                assert (p.returncode, out) == (0, b'finished'), (flags, p.returncode, out, err)
+        cfg.write_text(rules)
+
+        for task in (tasks[2], '阅读 "' + filename + '"', '执行 wc -c'):
+            with cli(['-a', task]) as p:
+                request(answer)
+                out, err = p.communicate(timeout=3)
+                assert p.returncode == 1 and not out and '未验证'.encode() in err, err
+
+        def raw_command(raw):
+            item = dict(call, function=dict(name='run_command', arguments=raw))
+            return event(dict(tool_calls=[item]), 'tool_calls')
+
+        for reply in (event(dict(content='invented.txt'), 'stop'),
+                      event(dict(content='run ls yourself'), 'stop'),
+                      raw_command('{"program":'),
+                      raw_command('{"program":"/usr/bin/ls","args":[],"args":["-1"]}'),
+                      proposal('run_command', program='/usr/bin/ls', args=['-1', '.']),
+                      proposal('run_command', program='/bin/sh', args=['-c', 'true']),
+                      proposal('run_command', program='/usr/bin/ls', args=['-1'], stdin_file=filename),
+                      proposal('read_file', path=key), proposal('read_file', path='bad\x1b[2J'),
+                      proposal('unknown'), proposal(name),
+                      proposal('read_file', path=filename), proposal('read_file', path='../probe'),
+                      proposal('run_command', program='/usr/bin/ls', args=['-la'])):
+            with cli(['-a', tasks[2]]) as p:
+                request(reply)
+                out, err = p.communicate(timeout=3)
+                assert key.encode() not in err and b'bad\x1b' not in err
+                assert p.returncode == 1 and not out and (
+                    '未验证'.encode() in err or '拒绝'.encode() in err), err
+        for field, fact in [('commands', '拒绝 命令'), ('send_results', '已执行 命令')]:
+            cfg.write_text(re.sub(field+r'=.*', field+'=[]', rules))
+            with cli([tasks[0]]) as p:
+                request(ls)
+                out, err = p.communicate(timeout=3)
+                assert p.returncode == 1 and not out and fact.encode() in err, err
+                if field == 'send_results':
+                    assert '拒绝 外发'.encode() in err
+        cfg.write_text(rules)
+        for i in range(257):
+            (listing / str(i)).touch()
+        with cli([tasks[1]]) as p:
+            check_listing(tasks[1], False, None)
+            assert p.communicate(timeout=3)[0] == b'finished' and p.returncode == 0
+        cfg.write_text(base)
         for args in [['-a', '帮我进入 sub'], ['帮我进入 sub']]:
             with subprocess.Popen([sys.argv[1], *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))) as p:
-                assert 'tools' not in request(change('sub'))
+                assert [t['function']['name'] for t in request(change('sub'))['tools']] == basic
                 p.communicate(timeout=3)
                 assert p.returncode != 0
         os.read(fd, 4096)
@@ -258,7 +397,7 @@ fallback="deny"
                 os.write(run.fd, task.encode() + (b'\x1b[Z' if ask else b'') + b'\n')
                 first = request(event(dict(content='cd sub'), 'stop') if case == 'text'
                                 else change(case if case in invalid else 'sub'))
-                assert [t['function']['name'] for t in first['tools']] == [name, directory]
+                assert [t['function']['name'] for t in first['tools']] == basic + [name, directory]
                 if ask:
                     for step in range(2):
                         buf = b''

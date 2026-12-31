@@ -238,32 +238,25 @@ fn run_task(
             return Ok(control.stopped().unwrap_or(end));
         }
         let context = context.filter(|c| c.snapshot.is_object());
-        if let Some(scope) = files::Scope::for_task(task, permissions.mode, context.is_some()) {
-            let mut facts = files::Facts::default();
-            let result = match files::run(
-                task,
-                scope,
-                &mut provider,
-                &control,
-                permissions,
-                &mut facts,
-                context.as_ref(),
-            ) {
-                Ok(text) => match write_text(&mut stdout, &text) {
-                    Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
-                    Err(e) => Ok(failure(&control, e)),
-                },
-                Err(end) => Ok(control.stopped().unwrap_or(end)),
-            };
-            if !matches!(result, Ok(End::Complete)) {
-                facts.report();
-            }
-            return result;
+        let mut facts = files::Facts::default();
+        let result = match files::run(
+            task,
+            &mut provider,
+            &control,
+            permissions,
+            &mut facts,
+            context.as_ref(),
+        ) {
+            Ok(text) => match write_text(&mut stdout, &text) {
+                Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),
+                Err(e) => Ok(failure(&control, e)),
+            },
+            Err(end) => Ok(control.stopped().unwrap_or(end)),
+        };
+        if !matches!(result, Ok(End::Complete)) {
+            facts.report();
         }
-        if let Err(end) = control.charge(&control.budget.requests) {
-            return Ok(end);
-        }
-        execute(task, &mut provider, &control, stdout)
+        result
     })();
     signal_hook_registry::unregister(handler);
     // -a 是独立进程，取消后不等待阻塞线程上的系统 DNS 解析。

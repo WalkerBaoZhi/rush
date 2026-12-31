@@ -199,6 +199,7 @@ impl<'a> Chat<'a> {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
         deadline: std::time::Instant,
+        stdout: Option<&mut dyn io::Write>,
     ) -> io::Result<super::wire::Round> {
         let mut body =
             serde_json::json!({"model":self.config.model,"messages":messages,"stream":true});
@@ -207,17 +208,46 @@ impl<'a> Chat<'a> {
         }
         let mut response = self.send(body, Some(deadline))?;
         let mut decoder = super::wire::Decoder::default();
+        // 工具调用可能晚于正文，只有无工具请求允许逐事件写出。
+        let mut stdout = stdout.filter(|_| tools.is_null());
         while let Some(chunk) = self.wait(response.chunk())? {
             if std::time::Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            decoder
-                .push(&chunk)
-                .map_err(|_| io::ErrorKind::InvalidData)?;
+            for line in chunk.split_inclusive(|b| *b == b'\n') {
+                decoder.push(line).map_err(|_| io::ErrorKind::InvalidData)?;
+                if let (Some(out), Some(text)) = (stdout.as_mut(), decoder.streaming_text())
+                    && !text.is_empty()
+                {
+                    if self.contains_key(text) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let end = text.len() - self.key_tail(text);
+                    super::write_text(out, &text[..end])?;
+                    text.drain(..end);
+                }
+            }
+            if (stdout.is_some() || !tools.is_null()) && decoder.text_done() {
+                break;
+            }
         }
+        // 正常结束后由调用方输出剩余尾部，失败时丢弃。
         decoder
             .finish()
             .map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    fn key_tail(&self, pending: &str) -> usize {
+        let key = self
+            .config
+            .api_key
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes();
+        (1..=key.len().min(pending.len()))
+            .rev()
+            .find(|&n| pending.as_bytes().ends_with(&key[..n]))
+            .unwrap_or(0)
     }
 }
 
@@ -272,16 +302,7 @@ impl Chat<'_> {
                                 if self.contains_key(&pending) {
                                     return Some(Err(io::ErrorKind::InvalidData.into()));
                                 }
-                                let key = self
-                                    .config
-                                    .api_key
-                                    .as_deref()
-                                    .unwrap_or_default()
-                                    .as_bytes();
-                                let keep = (1..=key.len().min(pending.len()))
-                                    .rev()
-                                    .find(|&n| pending.as_bytes().ends_with(&key[..n]))
-                                    .unwrap_or(0);
+                                let keep = self.key_tail(&pending);
                                 let tail = pending.split_off(pending.len() - keep);
                                 let output = std::mem::replace(&mut pending, tail);
                                 if !output.is_empty() {

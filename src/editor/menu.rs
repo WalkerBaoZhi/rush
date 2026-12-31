@@ -49,6 +49,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "离线审核与撤销权限",
         "Review or revoke permissions",
     ),
+    ("@@fn", "离线本地函数", "Offline local functions"),
     ("@@models --recent", "最近使用", "Recent models"),
     ("@@models --capabilities", "模型能力", "Model capabilities"),
     (

@@ -127,10 +127,10 @@ actions=["run_command"]
                 assert '当前模型：chosen'.encode() in data and data.count('提供商 second'.encode()) >= 3
                 if case == 'ask':
                     assert cfg.read_text() == original and cfg.stat().st_ino == inode
-                os.write(fd, b'@')
+                os.write(fd, b'@t')
                 until((b'ASK' if case == 'ask' else b'AUTO')+b' MODE - chosen / second')
                 cfg.write_text(cfg.read_text().replace('chosen', 'updated'))
-                os.write(fd, b'task\n')
+                os.write(fd, b'ask\n')
                 until('重试'.encode())
             until(b'1 passed')
             if scenario == 'outside-yes':

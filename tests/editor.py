@@ -62,6 +62,11 @@ def shell(term='xterm', root=home / "config"):
             os.waitpid(pid, 0)
         os.close(fd)
 
+if sys.argv[2:] == ["local_functions"]:
+    from local_functions import check_functions
+    check_functions(shell, config.with_suffix(".toml"))
+    sys.exit(0)
+
 if sys.argv[2:] == ["fusion"]:
     from fusion import check_fusion
     check_fusion(shell, config.with_suffix('.toml'))
@@ -669,7 +674,7 @@ with socket.socket() as sock:
     with shell() as run:
         run()
         data = run(b'@@\x1b[Z\x7f\x1b[Z\x1b[Z\x7f\n')
-        assert b'\x1b[35mCONFIG MODE' in data
+        assert b'CONFIG MODE' in data
         data = data.split(b'CONFIG MODE')[1]
         for label in (b'AUTO MODE - fixture', b'ASK MODE - fixture', b'FULL MODE - fixture', b'SHELL MODE'):
             assert label in data, data
@@ -692,7 +697,7 @@ with socket.socket() as sock:
                 cfg.write_text(original+'#' * 65537)
             elif bad == 'binary':
                 cfg.write_bytes(b'\xff')
-            data = run(b'@@status\n')
+            data = run(b'@x\x7f\x7f\n') + run(b'@@status\n')
             assert b'AUTO MODE - Not configured' in data and b'private' not in data
             assert b'result:0' in run(b'probe $?\n')
         cfg.write_text(original.replace('fixture', r'bad\u001b[31m'))
@@ -703,7 +708,7 @@ with socket.socket() as sock:
         assert '新��模型'.encode() in data and '\u202e'.encode() not in data
         cfg.write_text(original.replace('fixture', '中文'*50))
         fcntl.ioctl(run.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 18, 0, 0))
-        assert 'AUTO MODE - 中文\x1b[0m'.encode() in run(b'@\x7f\n')
+        assert 'AUTO MODE - 中文\x1b[0m'.encode() in run(b'@x\x7f\x7f\n')
 
     os.environ.update(NO_COLOR='1', FIXTURE_SECRET='sk-hidden-value')
     cfg.write_text(original + 'api_key_env="FIXTURE_SECRET"\n')

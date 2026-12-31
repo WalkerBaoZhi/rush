@@ -6,6 +6,8 @@ const COMMANDS: &[&str] = &[
     "@@config",
     "@@permissions",
     "@@help",
+    "@@fn",
+    "@@functions",
     "@@status",
     "@@doctor",
     "@@onboard",
@@ -44,6 +46,9 @@ pub(super) fn candidates(text: &str, session: &Session) -> Vec<String> {
     let mut add = |values: &[&str]| items.extend(values.iter().map(|s| s.to_string()));
     match args {
         [] => add(COMMANDS),
+        ["@@fn" | "@@functions"] => add(&["list", "show", "save", "remove"]),
+        ["@@fn" | "@@functions", "show" | "remove" | "save"] => items = crate::functions::names(),
+        ["@@fn" | "@@functions", "save", n] if !n.is_empty() => add(&["--from-last"]),
         ["@@settings" | "@@config"] => add(&["show", "set", "reset"]),
         ["@@settings" | "@@config", "set"] => add(&crate::agent::settings::KEYS),
         ["@@settings" | "@@config", "set", key] => add(crate::agent::settings::values(key)),
@@ -119,7 +124,7 @@ mod tests {
     fn grammar() {
         let session = Session::default();
         let complete = |s: &str| candidates(s, &session);
-        assert_eq!(complete("@@").len(), 15);
+        assert_eq!(complete("@@").len(), 17);
         assert_eq!(complete("@@per"), ["missions"]);
         assert_eq!(
             complete("@@permissions "),

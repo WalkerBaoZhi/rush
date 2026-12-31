@@ -8,6 +8,7 @@ struct Variable {
     // 待导出变量尚无值，不能把它传成 NAME=。
     value: Option<OsString>,
     exported: bool,
+    parameter: bool,
 }
 
 // 显式克隆用于暂存整组修改和命令前缀。避免派生 Debug 泄露继承值。
@@ -27,6 +28,7 @@ impl Default for Environment {
                     Variable {
                         value: Some(value),
                         exported: true,
+                        parameter: false,
                     },
                 )
             })
@@ -37,6 +39,7 @@ impl Default for Environment {
             Variable {
                 value: None,
                 exported: true,
+                parameter: false,
             },
         );
         Self {
@@ -60,6 +63,28 @@ fn check(name: &OsStr) -> Result<(), &'static str> {
 }
 
 impl Environment {
+    pub(crate) fn parameter(&self, key: &[u8]) -> bool {
+        self.vars
+            .get(OsStr::from_bytes(key))
+            .is_some_and(|v| v.parameter)
+    }
+    pub(super) fn bind(&mut self, key: &str, value: OsString) {
+        self.vars.insert(
+            key.into(),
+            Variable {
+                value: Some(value),
+                exported: false,
+                parameter: true,
+            },
+        );
+    }
+    pub(super) fn restore(&mut self, key: OsString, old: &Self) {
+        if let Some(v) = old.vars.get(&key) {
+            self.vars.insert(key, v.clone());
+        } else {
+            self.vars.remove(&key);
+        }
+    }
     pub(crate) fn get(&self, key: &OsStr) -> Option<OsString> {
         if key == "PWD" {
             return env::current_dir().ok().map(|p| p.into_os_string());

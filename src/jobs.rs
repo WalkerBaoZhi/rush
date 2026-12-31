@@ -273,6 +273,7 @@ impl Jobs {
         &mut self,
         name: &[u8],
         args: &[OsString],
+        local_only: bool,
         out: &mut impl Write,
         err: &mut impl Write,
     ) -> u8 {
@@ -304,6 +305,11 @@ impl Jobs {
             let _ = writeln!(err, "rush: 找不到作业");
             return 1;
         };
+        if local_only && job.internal {
+            self.entries.insert(id, job);
+            let _ = writeln!(err, "rush: 本地函数不能恢复 Agent 或配置作业");
+            return 1;
+        }
         if name == b"fg" {
             return self.foreground(job, Some(id), None, err);
         }

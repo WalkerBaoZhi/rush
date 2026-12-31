@@ -138,7 +138,7 @@ def check_onboard(shell, history):
                     for cmd in (b'@@status\n', b'@@models --current\n'):
                         assert b'chosen' in run(cmd)
                     if enhanced:
-                        assert b'AUTO MODE - chosen' in run(b'@\x7f\n')
+                        assert b'AUTO MODE - chosen' in run(b'@x\x7f\x7f\n')
                     request(auth, chat=True, command=b'@hello\n')
                     output = run()
                     assert key not in output and b'd6-ok' in output

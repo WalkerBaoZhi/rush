@@ -5,6 +5,8 @@ use std::os::unix::ffi::OsStringExt;
 
 #[derive(Default)]
 pub(super) struct Command {
+    pub function: Option<crate::functions::Definition>,
+    pub prefixes: Vec<OsString>,
     pub block: Option<Box<parser::Pipeline>>,
     pub assignment_status: u8,
     pub argv: Vec<OsString>,
@@ -20,6 +22,12 @@ impl Command {
         status: u8,
         original: &Environment,
     ) -> Result<Self, crate::word::glob::Error> {
+        let function = cmd
+            .words
+            .first()
+            .and_then(|w| w.bare())
+            .and_then(crate::functions::lookup);
+        let mut prefixes = Vec::new();
         let mut argv = Vec::<OsString>::new();
         let mut hidden_program = false;
         let mut hidden_args = false;
@@ -50,6 +58,7 @@ impl Command {
             let env = overlay.get_or_insert_with(|| original.clone());
             let bytes = assignment.assignment_value(status, env)?.into_vec();
             let (name, value) = split_assignment(&bytes).ok_or("无效赋值")?;
+            prefixes.push(name.to_owned());
             env.set(name, value, !argv.is_empty())?;
         }
         if let Some((program, args)) = argv.split_first()
@@ -82,6 +91,8 @@ impl Command {
             });
         }
         Ok(Self {
+            function,
+            prefixes,
             block: cmd.block,
             assignment_status: 0,
             argv,
@@ -93,27 +104,29 @@ impl Command {
     }
 
     pub fn builtin(&self) -> bool {
-        matches!(
-            self.argv.first().map(|p| p.as_bytes()),
-            None | Some(
-                b"true"
-                    | b"break"
-                    | b"continue"
-                    | b"false"
-                    | b":"
-                    | b"cd"
-                    | b"pwd"
-                    | b"exit"
-                    | b"jobs"
-                    | b"fg"
-                    | b"bg"
-                    | b"export"
-                    | b"unset"
-                    | b"alias"
-                    | b"unalias"
-            )
-        )
+        self.argv.first().is_none_or(|p| builtin_name(p.as_bytes()))
     }
+}
+
+pub(crate) fn builtin_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"true"
+            | b"break"
+            | b"continue"
+            | b"false"
+            | b":"
+            | b"cd"
+            | b"pwd"
+            | b"exit"
+            | b"jobs"
+            | b"fg"
+            | b"bg"
+            | b"export"
+            | b"unset"
+            | b"alias"
+            | b"unalias"
+    )
 }
 
 pub(super) fn split_assignment(bytes: &[u8]) -> Option<(&OsStr, OsString)> {
@@ -127,7 +140,11 @@ pub(super) fn split_assignment(bytes: &[u8]) -> Option<(&OsStr, OsString)> {
 impl Session {
     // 这里只更新内存。配置和凭据检查延迟到显式入口。
     pub(super) fn commit_environment(&mut self, next: Environment) {
-        // 管道及后台内置在 fork 子进程中运行，不能操作从父会话继承的作业表。
+        // 临时绑定全部恢复后才判断导出环境是否改变，避免误清 Agent 会话。
+        if self.function_depth > 0 {
+            self.environment = next;
+            return;
+        }
         if self.environment.main_pid != std::process::id() {
             if self.capturing || self.nested {
                 self.environment = next;

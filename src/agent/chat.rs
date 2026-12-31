@@ -151,6 +151,9 @@ impl<'a> Chat<'a> {
                 .ok_or(io::ErrorKind::TimedOut)?;
             request = request.timeout(left);
         }
+        if super::stale_job() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         // send 创建超时计时器，必须在运行时内调用。
         let mut response = self.wait(async { request.send().await })?;
         if matches!(response.status().as_u16(), 400 | 422) {

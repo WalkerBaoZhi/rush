@@ -66,8 +66,8 @@ impl Control<'_> {
         Ok(())
     }
 
-    fn approval_expired(&self, start: Instant) -> bool {
-        if (self.now)().duration_since(start) >= self.budget.approval {
+    fn approval_expired(&self, elapsed: std::time::Duration) -> bool {
+        if elapsed >= self.budget.approval {
             self.budget.expired.set(true);
         }
         self.stopped().is_some()
@@ -135,6 +135,13 @@ pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
     foreground(task, mode, None, None, None)
 }
 
+// 只在独立的交互 Agent 子进程中设置，命令行和管道不参与。
+static JOB_CONFIG: std::sync::OnceLock<selection::JobConfig> = std::sync::OnceLock::new();
+
+fn stale_job() -> bool {
+    JOB_CONFIG.get().is_some_and(|config| config.stale())
+}
+
 pub(crate) fn foreground(
     task: &str,
     mode: Option<Mode>,
@@ -142,6 +149,14 @@ pub(crate) fn foreground(
     view: Option<selection::View>,
     context: Option<crate::relocation::Interactive>,
 ) -> io::Result<u8> {
+    if view.is_some() {
+        if let Some(config) = selection::JobConfig::current() {
+            JOB_CONFIG
+                .set(config)
+                .map_err(|_| io::Error::other("重复启动交互任务"))?;
+        }
+        approval::enable_job_control()?;
+    }
     let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
         Err(error) => {
@@ -191,7 +206,7 @@ fn run_task(
         };
         let control = Control {
             budget,
-            cancelled: &|| CANCELLED.load(Ordering::Relaxed),
+            cancelled: &|| CANCELLED.load(Ordering::Relaxed) || stale_job(),
             now: &Instant::now,
             deadline: Some(deadline),
         };

@@ -416,7 +416,7 @@ fn task_budget_charges_before_work_and_prioritizes_cancel() {
         assert_eq!(counter.get(), 0);
     }
     now.set(start + Duration::from_millis(5));
-    assert!(ctl.approval_expired(start));
+    assert!(ctl.approval_expired(now.get().duration_since(start)));
     assert_eq!(ctl.stopped(), Some(End::TimedOut));
     cancel.set(true);
     assert_eq!(ctl.charge(&ctl.budget.tools), Err(End::Cancelled));

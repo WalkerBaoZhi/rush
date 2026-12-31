@@ -816,6 +816,11 @@ fn local_functions() {
 }
 
 #[test]
+fn agent_jobs() {
+    run_session_test("agent_jobs");
+}
+
+#[test]
 fn fusion_acceptance() {
     run_session_test("fusion");
 }

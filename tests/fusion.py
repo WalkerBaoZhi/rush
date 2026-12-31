@@ -61,6 +61,11 @@ def ordinary(shell, server, cfg, slot):
         Path('修一下').unlink()
         direct(['-c', 'true | | false'], 2)
         direct(['/bin/false'], 1)
+        with shell('dumb') as run:
+            run()
+            assert b'Running' in run(b'/bin/sleep 20 &\n')
+            run(b'jobs --cancel\n')
+            status(run, 0)
         direct(['-c', 'probe command'], 0, b'result:command\n')
         direct([], 0, b'result:stdin\n', b'probe stdin\n')
         program('@probe','echo ordinary')
@@ -211,6 +216,8 @@ base_url="http://127.0.0.1:{server.getsockname()[1]}/v1"
 credential="file:{version}"
 ''')
         cfg.chmod(0o600)
+        if sys.argv[2:] == ["agent_jobs"]:
+            return agent_jobs(shell, server, cfg)
         ordinary(shell, server, cfg, slot)
         analysis_pipe(shell, server, cfg)
         project(shell, server)
@@ -274,7 +281,7 @@ allow=["change_directory"]
 send_results=["change_directory"]
 fallback="deny"
 ''')
-    for background in (False, True):
+    for background, back in ((False, False), (False, True), (True, False)):
         with shell('dumb') as run:
             run()
             os.write(run.fd, '@进入 mod_a\n'.encode())
@@ -287,6 +294,8 @@ fallback="deny"
                     run(b'bg\n')
                 else:
                     run(b'cd other\n')
+                    if back:
+                        run(b'cd ..\n')
                     os.write(run.fd, b'fg\n')
                 return DONE
 
@@ -307,7 +316,7 @@ fallback="deny"
                 output = run()
                 assert b'accepted' in output and '过期'.encode() in output
                 status(run, 0)
-            pwd(run, root if background else other)
+            pwd(run, root if background or back else other)
 
 def analysis_pipe(shell, server, cfg):
     master, slave = os.openpty()
@@ -448,3 +457,178 @@ def analysis_pipe(shell, server, cfg):
         status(run,1)
     cfg.write_text(original)
     assert not select.select([server], [], [], 0)[0]
+
+
+def agent_jobs(shell, server, cfg):
+    Path('sub').mkdir()
+    with shell('dumb') as run:
+        run()
+        proc = Path(f'/proc/{run.pid}')
+        modes = termios.tcgetattr(run.fd)
+        count = len(list((proc/'fd').iterdir()))
+
+        def clean():
+            assert b'result:ok' in run(b'probe ok\n')
+            assert not (proc/'task'/str(run.pid)/'children').read_text()
+            assert os.tcgetpgrp(run.fd) == run.pid and termios.tcgetattr(run.fd) == modes
+            assert len(list((proc/'fd').iterdir())) == count
+            assert not select.select([server], [], [], 0)[0]
+
+        def stop():
+            assert b'Stopped @agent' in run(b'\x1a')
+            listing = run(b'jobs\n')
+            assert b'Stopped @agent' in listing and b'/proc' not in listing and b'positive' not in listing
+
+        def background():
+            stop()
+            assert b'Running @agent' in run(b'bg\n')
+            return call('change_directory', path='sub')
+
+        for allow in (False, True):
+            os.write(run.fd, b'@positive &\n')
+            messages, _ = exchange(server, background, run)
+            assert messages[-1]['content'] == 'positive &'
+            for _ in range(100):
+                listing = run(b'jobs\n')
+                assert b'yes ' not in listing and b'approved=' not in listing
+                if b'Stopped @agent' in listing:
+                    assert '前台审批'.encode() in listing
+                    break
+                time.sleep(.01)
+            else:
+                raise AssertionError(listing)
+            assert b'result:ok' in run(b'probe ok\n')
+            os.write(run.fd, b'fg\n')
+            if allow:
+                result(server, run, 'change_directory')
+                assert b'accepted' in run()
+                pwd(run, Path.cwd()/'sub')
+                run(b'cd ..\n')
+            else:
+                def challenge():
+                    data = b''
+                    while not (match := re.search(rb'yes 1 [a-f0-9]{8}', data)):
+                        assert select.select([run.fd], [], [], 3)[0], data
+                        data += os.read(run.fd, 4096)
+                    return match[0]
+                old = challenge()
+                stop()
+                os.write(run.fd, b'fg\n')
+                assert challenge() != old
+                run(old+b'\n')
+                status(run, 1)
+                pwd(run, Path.cwd())
+            clean()
+
+        os.write(run.fd, b'@positive\n')
+
+        def switch():
+            stop()
+            run(b'bg\n')
+            os.write(run.fd, b'@@models --session next\n')
+            with server.accept()[0] as conn:
+                conn.settimeout(3)
+                assert conn.recv(8192).startswith(b'GET /v1/models ')
+                conn.sendall(b'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{"data":[{"id":"next"}]}')
+            assert b'next' in run()
+            assert b'@agent' not in run(b'jobs\n')
+            assert b'next' in run(b'@@models --current\n')
+            run(b'@@models --reset\n')
+            return None
+
+        exchange(server, switch, run)
+        clean()
+        for action in (b'jobs --cancel', b'bg; jobs --cancel', b'fg', b'export NEW=value'):
+            os.write(run.fd, b'@positive\n')
+
+            def cancel():
+                stop()
+                if action == b'fg':
+                    os.write(run.fd, b'fg\n')
+                    for _ in range(100):
+                        if os.tcgetpgrp(run.fd) != run.pid:
+                            break
+                        time.sleep(.01)
+                    run(b'\x03')
+                    status(run, 130)
+                else:
+                    run(action+b'\n')
+                    status(run, 0)
+                return None
+
+            exchange(server, cancel, run)
+            clean()
+        line = run(b'/bin/sleep 20 &\n')
+        number = re.search(rb'\[(\d+)\]', line)[1]
+        for line in (b'true | jobs --cancel', b'probe $(jobs --cancel)'):
+            assert '只能在父会话'.encode() in run(line+b'\n')
+        run(b'jobs --cancel %'+number+b'\n')
+        status(run, 0)
+        run(b'jobs --cancel\n')
+        status(run, 1)
+        run(b'jobs --cancel bad\n')
+        status(run, 2)
+        clean()
+
+    worker = program('worker', '/bin/sleep 20 &\nwait')
+    for interrupt in (False, True):
+        with shell() as run:
+            run()
+            modes = termios.tcgetattr(run.fd)
+            os.write(run.fd, b'@run_command'+SHIFT*2+b'\n')
+            exchange(server, call('run_command', program=str(worker), args=[]), run)
+            agent = os.tcgetpgrp(run.fd)
+
+            def first_child(pid):
+                path = Path(f'/proc/{pid}/task/{pid}/children')
+                for _ in range(150):
+                    children = path.read_text().split()
+                    if children:
+                        return children[0]
+                    time.sleep(.01)
+                raise AssertionError('child did not start')
+
+            child = first_child(agent)
+            grandchild = first_child(child)
+            assert b'Stopped @agent' in run(b'\x1a')
+            for pid in (child, grandchild):
+                for _ in range(100):
+                    if Path(f'/proc/{pid}/stat').read_text().split()[2] == 'T':
+                        break
+                    time.sleep(.01)
+                else:
+                    raise AssertionError('command still running')
+            if interrupt:
+                os.write(run.fd, b'fg\n')
+                for _ in range(100):
+                    if os.tcgetpgrp(run.fd) == agent:
+                        break
+                    time.sleep(.01)
+                run(b'\x03')
+                status(run, 130)
+            else:
+                run(b'bg\n')
+                run(b'jobs --cancel 1\n')
+                status(run, 0)
+            for pid in (agent, child, grandchild):
+                assert not Path(f'/proc/{pid}').exists(), pid
+            assert os.tcgetpgrp(run.fd) == run.pid and termios.tcgetattr(run.fd) == modes
+
+    with shell('dumb') as run:
+        run()
+        os.write(run.fd, b'@positive\n')
+
+        def replace_config():
+            stop()
+            updated = cfg.with_suffix('.new')
+            updated.write_text(cfg.read_text().replace('fixture', 'changed'))
+            updated.chmod(0o600)
+            updated.replace(cfg)
+            run(b'fg\n')
+            status(run, 1)
+            assert b'@agent' not in run(b'jobs\n')
+            assert b'changed' in run(b'@@models --current\n')
+            return None
+
+        exchange(server, replace_config, run)
+        assert not select.select([server], [], [], 0)[0]

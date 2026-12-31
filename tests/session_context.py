@@ -99,6 +99,7 @@ credential="file:{version}"
         def idle():
             assert not select.select([server, fd], [], [], 0)[0]
 
+        forbidden = []
         def request(reply):
             with server.accept()[0] as conn, conn.makefile('rb') as stream:
                 conn.settimeout(2)
@@ -106,6 +107,7 @@ credential="file:{version}"
                 headers = dict(line.lower().split(b': ', 1) for line in iter(stream.readline, b'\r\n'))
                 raw = stream.read(int(headers[b'content-length']))
                 assert key.encode() not in raw and b'prior-session' not in raw
+                assert not any(marker in raw for marker in forbidden), raw
                 conn.sendall(reply() if callable(reply) else reply)
                 return json.loads(raw)
 
@@ -116,9 +118,24 @@ credential="file:{version}"
                                   env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))) as p:
                 assert [t['function']['name'] for t in request(answer)['tools']] == basic
                 assert p.communicate(timeout=3)[0].strip() == b'finished' and p.returncode == 0
+        for task, allowed in [('解释公钥是什么', True), ('解释 private key 是什么', True),
+                              ('解释 password 哈希', True), ('解释 ' + key, False),
+                              ('解释\x1b[2J', False)]:
+            with subprocess.Popen([sys.argv[1], '-a', task], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env=dict(os.environ, XDG_CONFIG_HOME=str(cfg.parent.parent))) as p:
+                connected = server in select.select([server, p.stdout], [], [], 3)[0]
+                if connected and allowed:
+                    assert request(answer)['messages'][-1]['content'] == task
+                if connected and not allowed:
+                    p.kill()
+                    raise AssertionError("blocked task connected to provider")
+                out, err = p.communicate(timeout=3)
+                assert key.encode() not in out + err
+                actual = connected, p.returncode, out.strip()
+                assert actual == ((True, 0, b'finished') if allowed else (False, 1, b'')), (allowed, actual)
         os.read(fd, 4096)
         name = 'session_context'
-        call = dict(index=0, id='ctx', type='function', function=dict(name=name, arguments='{}'))
+        call = dict(index=0, id='ctx', type='function', function=dict(name=name, arguments=json.dumps(dict(scope='history', limit=5))))
         for case in ('filtered', 'assignment', 'cleared', 'invalid', 'approve', 'reject', 'cancel',
                      'text', 'forged', 'auto', 'missing', 'deny', 'secret', key):
             filtering = case in ('filtered', 'assignment')
@@ -133,8 +150,8 @@ credential="file:{version}"
 workspace="{cwd}"
 endpoint="{url}"
 model="fixture"
-allow=["session_context"]
-send_results={json.dumps([] if case == 'missing' else [name])}
+allow=["session_history"]
+send_results={json.dumps([] if case == 'missing' else ['session_history'])}
 deny={json.dumps([name] if case == 'deny' else [])}
 fallback="deny"
 ''')
@@ -191,7 +208,7 @@ fallback="deny"
                     while not (m := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
                         assert select.select([run.fd], [], [], 3)[0], buf
                         buf += os.read(run.fd, 4096)
-                    assert str(cwd).encode() in buf and b'fake-secret' not in buf
+                    assert (case == 'cleared' or str(cwd).encode() in buf) and b'fake-secret' not in buf
                     os.write(run.fd, {'reject': b'\n', 'cancel': b'\x03'}.get(case, m[0].replace(b'\r', b'')))
                 success = filtering or case in ('approve', 'auto', 'cleared')
                 if success:
@@ -203,9 +220,7 @@ fallback="deny"
                         commands = [dict(command='echo ok', cwd=str(root), status=0)]
                     elif case == 'cleared':
                         commands = []
-                    last = 0 if case in ('filtered', 'cleared') else 1
-                    assert json.loads(msg['content']) == dict(
-                        cwd=str(cwd), last_status=last, recent_commands=commands), msg
+                    assert json.loads(msg['content']) == dict(recent_commands=commands), msg
                 success |= case == 'text'
                 output = run()
                 assert termios.tcgetattr(run.fd) == saved
@@ -269,6 +284,9 @@ fallback="deny"
         with shell('dumb') as run:
             run()
             run(b'cd listing\n')
+            forbidden = [b'E2EARLY741', b'E2SECOND742']
+            run(b'echo E2EARLY741\n')
+            run(b'echo E2SECOND742\n')
             for task in tasks:
                 for args in (['-a', task], [task]):
                     with cli(args) as p:
@@ -280,12 +298,118 @@ fallback="deny"
                 check_listing(task, True, filename+'\n')
                 assert b'finished' in run()
             os.write(run.fd, ('@'+tasks[0]+'\n').encode())
-            request(proposal(name))
-            assert request(answer)['messages'][-1]['role'] == 'tool'
+            request(proposal(name, scope='directory'))
+            assert json.loads(request(answer)['messages'][-1]['content']) == dict(cwd=str(listing))
             output = run()
             assert b'finished' not in output and '未验证'.encode() in output
 
             assert b'result:1' in run(b'probe $?\n')
+
+            # A second operation forces the already approved directory to be resent.
+            os.write(run.fd, '@List files here\n'.encode())
+            request(proposal(name, scope='directory'))
+            next_call = dict(call, id='listing', function=dict(
+                name='run_command', arguments='{"program":"/usr/bin/ls","args":["-1"]}'))
+            request(event(dict(tool_calls=[next_call]), 'tool_calls'))
+            resent = request(answer)['messages']
+            assert json.loads(resent[-3]['content']) == dict(cwd=str(listing))
+            assert b'finished' in run()
+
+            for task in tasks:
+                os.write(run.fd, ('@'+task+'\n').encode())
+                request(proposal(name, scope='history', limit=2))
+                assert b'finished' not in run()
+                assert not select.select([server], [], [], 0)[0]
+
+            # An old directory grant must not approve either command scope.
+            for params in (dict(scope='history', limit=2), dict(scope='last')):
+                os.write(run.fd, '@分析近期命令\n'.encode())
+                request(proposal(name, **params))
+                assert b'finished' not in run()
+                assert not select.select([server], [], [], 0)[0]
+
+        with shell('dumb') as run:
+            cfg.write_text(rules.replace('"session_context"', '"session_last","session_history"'))
+            run()
+            run(b'cd listing\n')
+            run(b'echo E2EARLY741\n')
+            run(b'echo E2SECOND742\n')
+            run(b'false\n')
+            os.write(run.fd, '@刚才为什么失败了\n'.encode())
+            request(proposal(name, scope='last'))
+            data = json.loads(request(answer)['messages'][-1]['content'])
+            assert data['last'] == dict(command='false', cwd=str(listing), status=1)
+            assert data['stderr'] is None and data['gap']
+            assert b'finished' in run()
+            os.write(run.fd, '@分析最近两条命令\n'.encode())
+            request(proposal(name, scope='history', limit=2))
+            forbidden.pop()
+            data = json.loads(request(answer)['messages'][-1]['content'])
+            assert [r['command'] for r in data['recent_commands']] == ['echo E2SECOND742', 'false']
+            assert b'finished' in run()
+
+            for term in (b'password', b'private key'):
+                run(b'echo ' + term + b'\n')
+                run(b'false\n')
+                os.write(run.fd, '@分析最近两条命令\n'.encode())
+                request(proposal(name, scope='history', limit=2))
+                data = json.loads(request(answer)["messages"][-1]["content"])
+                assert [r["command"] for r in data["recent_commands"]] == ["false", "false"]
+                assert b"finished" in run()
+
+        forbidden.append(b'E2SECOND742')
+        review_rules = rules.replace('commands=[["/usr/bin/ls","-1"]]', 'commands=[]') + f"""
+[permissions.auto.reviewer]
+endpoint="{url}/judge"
+model="judge"
+policy="Check command"
+actions=["run_command","send_results"]
+"""
+        cfg.write_text(review_rules)
+        with shell('dumb') as run:
+            run()
+            run(b'cd listing\n')
+            run(b'echo E2EARLY741\n')
+            run(b'echo E2SECOND742\n')
+            os.write(run.fd, '@List files here\n'.encode())
+            assert request(ls)['model'] == 'fixture'
+            assert request(event(dict(content='ALLOW'), 'stop'))['model'] == 'judge'
+            assert request(answer)['model'] == 'fixture'
+            assert b'finished' in run()
+
+        # Once history is shared with the primary, a later command must not
+        # be forwarded to the reviewer, even when its normal rule matches.
+        cfg.write_text(review_rules.replace('"session_context"', '"session_last"'))
+        with shell('dumb') as run:
+            run()
+            run(b'cd listing\n')
+            run(b'echo E2EARLY741\n')
+            run(b'echo E2SECOND742\n')
+            os.write(run.fd, '@检查上条命令\n'.encode())
+            request(proposal(name, scope='last'))
+            forbidden.pop()
+            next_call = dict(call, id='cmd', function=dict(
+                name='run_command', arguments='{"program":"/usr/bin/ls","args":["-1"]}'))
+            second = request(event(dict(tool_calls=[next_call]), 'tool_calls'))
+            assert second['model'] == 'fixture' and 'E2SECOND742' in str(second['messages'][-1])
+            forbidden.append(b'E2SECOND742')
+            assert '拒绝 命令'.encode() in run()
+            assert not select.select([server], [], [], 0)[0]
+
+        # Denied send aborts the batch before a different scope or command can run.
+        cfg.write_text(review_rules.replace('allow=["session_context"]',
+                                           'allow=["session_history","session_last"]'))
+        with shell('dumb') as run:
+            run()
+            run(b'cd listing\n')
+            run(b'echo E2SECOND742\n')
+            os.write(run.fd, '@分析最近两条命令\n'.encode())
+            batch = [call, dict(call, index=1, id='last', function=dict(
+                name=name, arguments='{"scope":"last"}')), dict(call, index=2, id='cmd',
+                function=dict(name='run_command', arguments='{"program":"/usr/bin/ls","args":["-1"]}'))]
+            request(event(dict(tool_calls=batch), 'tool_calls'))
+            assert '拒绝 外发'.encode() in run()
+            assert not select.select([server], [], [], 0)[0]
 
         cfg.write_text(base + '[permissions]\nmode="full"\n')
         def attach_tty():

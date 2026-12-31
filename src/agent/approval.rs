@@ -136,6 +136,9 @@ impl Gate {
             ..Self::default()
         }
     }
+    pub(super) fn disable_reviewer(&mut self) {
+        self.permissions.auto.reviewer = None;
+    }
     pub(super) fn full(&self) -> bool {
         self.permissions.mode == Mode::Full
     }
@@ -190,7 +193,7 @@ impl Gate {
             return Policy::Allow;
         }
         if matched
-            && !matches!(self.tool.as_str(),"session_context"|"change_directory") // Context can only go to the approved primary endpoint.
+            && !matches!(self.tool.as_str(),"session_context"|"session_last"|"session_history"|"change_directory") // Context can only go to the approved primary endpoint.
             && let Some(reviewer) = &r.reviewer
             && reviewer.actions.iter().any(|s| s == name)
         {

@@ -125,6 +125,8 @@ impl Permissions {
                 s.as_str(),
                 "change_directory"
                     | "session_context"
+                    | "session_last"
+                    | "session_history"
                     | "read_file"
                     | "search_text"
                     | "replace_text"
@@ -272,6 +274,12 @@ impl Reviewer {
     pub fn review(&self, control: &Control<'_>, preview: &str) -> Option<bool> {
         use super::{chat, config, turns::Turn, wire};
         use serde_json::json;
+        if [preview, self.policy.as_str(), self.model.as_str()]
+            .iter()
+            .any(|s| super::files::sensitive(s) || s.chars().any(super::unsafe_control))
+        {
+            return None;
+        }
         let (base_url, local) = config::endpoint(&self.endpoint)?;
         let key = match &self.api_key_env {
             Some(name) => Some(

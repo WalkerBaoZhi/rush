@@ -30,7 +30,7 @@ def check(case):
 
 
 check("none")
-for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout", "short"):
+for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout", "short", "resume", "expired"):
     pid, master = pty.fork()
     if not pid:
         check(case)
@@ -44,7 +44,28 @@ for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "canc
                 buf += os.read(master, 4096)
             assert b"fake\\nyes 1" in buf
             answer = match.group().replace(b"\r", b"")
-            if case == "accept":
+            if case in ("resume", "expired"):
+                with open(f"/proc/{pid}/task/{pid}/children") as children:
+                    target = int(children.read().strip())
+                os.kill(target, signal.SIGSTOP)
+                for _ in range(100):
+                    with open(f"/proc/{target}/stat") as state:
+                        if state.read().split()[2] == "T":
+                            break
+                    time.sleep(.001)
+                else:
+                    raise AssertionError("not stopped")
+                time.sleep(.45)
+                os.kill(target, signal.SIGCONT)
+                if case == "resume":
+                    buf = b""
+                    while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf)):
+                        assert select.select([master], [], [], max(0, end-time.monotonic()))[0], buf
+                        buf += os.read(master, 4096)
+                    fresh = match.group().replace(b"\r", b"")
+                    assert fresh != answer
+                    os.write(master, fresh)
+            elif case == "accept":
                 os.write(master, answer)
             elif case == "stale":
                 os.write(master, answer.replace(b"yes 1 ", b"yes 2 "))

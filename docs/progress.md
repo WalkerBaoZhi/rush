@@ -2,6 +2,13 @@
 
 更新于 2026-12-31（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## v0.10 P3 Agent 作业管理 · 2026-12-31
+
+- 基线 `882b239` 的真实二进制在隔离 HOME、控制 PTY 和回环假 Provider 下复现三项旧行为。`jobs` 显示 `[1] Stopped /proc/self/exe`，`jobs --cancel` 返回 2，后台目录审批输出 `approved=false` 后直接 Done。暂停父进程回收并读取子进程 /proc 的原始退出状态 256，确认返回 1。
+- 行首任务以 `@agent` 登记。后台审批通过 SIGTTIN 暂停，fg 后重验总期限并换新挑战码。父会话支持 `jobs --cancel [%编号]`。暂停和取消联动受控命令组，导出环境、模型切换和配置失效会清理旧作业。沿用后台丢弃目录请求和前台校验目录代次的机制。
+- 增加 PTY、回环假 Provider、inotify 与 /proc 检查，覆盖切走再切回、旧码重放、函数和子会话拒绝、配置替换、模型切换、受控脚本及其 sleep 后代、终端和 FD 恢复。新增 agent_jobs 用例连续独立运行 5 次通过。审批恢复与总超时使用缩短的测试时限。
+- 沙箱内创建 socket 返回 EPERM，回环测试经环境审批运行。`cargo test --offline --locked --workspace --no-fail-fast` 通过 114 个单元测试和 86 个集成测试，4 个隔离驱动按原设置忽略。rustfmt、离线 Clippy（拒绝警告）、差异检查和 9 项离线审查脚本测试通过。受控命令识别依赖 Linux procfs 和当前串行执行方式，仅覆盖受管进程组。未连接真实模型，未做隔离账户登录测试。记录时待复审、提交、推送和 CI。
+
 ## v0.10 P2 交互前台 Agent 管道 · 2026-12-31
 
 - 基线 `459b359` 以隔离 HOME、PATH=/usr/bin 和控制 PTY 启动真实二进制。`echo err | @分析原因` 报 No such file or directory，随后 `echo result:$?` 输出 `result:127`。

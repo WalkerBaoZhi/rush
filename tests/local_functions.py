@@ -207,14 +207,17 @@ credential="file:{version}"
             script(shell, path)
             review(shell, path)
             assert not select.select([server, fd], [], [], 0)[0]
-            path.write_text('version=1\n[functions.resume]\nparams=[]\ndescription=""\nbody="fg"\n')
+            path.write_text('version=1\n[functions.resume]\nparams=[]\ndescription=""\nbody="fg"\n'
+                            '[functions.restart]\nparams=[]\ndescription=""\nbody="bg"\n'
+                            '[functions.cancel]\nparams=[]\ndescription=""\nbody="jobs --cancel"\n')
             with shell() as run:
                 run()
                 os.write(run.fd, b'@positive\n')
                 def stopped():
                     assert b'Stopped' in run(b'\x1a')
-                    assert '不能恢复'.encode() in run(b'resume\n')
-                    status(run, 1)
+                    for command in (b'resume', b'restart', b'cancel'):
+                        assert '不能恢复'.encode() in run(command+b'\n')
+                        status(run, 1)
                     os.write(run.fd, b'fg\n')
                     return DONE
 

@@ -58,6 +58,7 @@ const HELP: &str = "用法:
 前台支持 !、if/elif/else/fi、for 名称 in 词表、while、until、break/continue。
 fi 或 done 后可整体重定向。管道段和后台块在子会话运行，仅顶层可用 fg/bg。
 单条管道末尾加 & 在后台运行，例如 sleep 30 &。jobs 列出作业。
+jobs --cancel [%编号] 取消普通或 @agent 作业。@任务 用 Ctrl+Z 挂起，后台等待审批时用 fg 重新确认。
 fg [%编号] 转前台，bg [%编号] 在后台继续，默认选择编号最大的活动作业。
 控制终端中 Ctrl+C 中断，Ctrl+Z 挂起。退出 Rush 会终止仍在管理的作业。
 未引用、未转义的词首 # 注释到行末。用分号 ; 顺序执行逻辑链，例如 false; echo $?。
@@ -261,6 +262,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                         | b"@@model --capabilities"
                 ) && session.selection.as_ref().is_some_and(|v| !v.fresh())
                 {
+                    session.jobs.expire_internal();
                     session.selection = None;
                     session.preview = None;
                 }
@@ -398,6 +400,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
 
 const HELP_EN: &str = "@@ / @@help  Local help.
 cmd | @summarize  Read-only foreground analysis, up to 32 KiB or 512 lines, requires terminal approval.
+Ctrl+Z suspends @agent. Use jobs, bg, fg for approval, or jobs --cancel [%id].
 @@fn / @@functions list | show NAME | save NAME [--from-last] | remove NAME  Offline local functions. Tab completes commands in CONFIG MODE.
 @@settings / @@config [show | set KEY VALUE | reset]  Local settings: language, theme, show_model, show_provider, credentials.store
 @@status  Local configuration summary
@@ -419,7 +422,7 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
         b"@@" | b"@@help" if agent::settings::Ui::load().en => writeln!(io::stdout(), "{HELP_EN}")?,
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\ncmd | @总结  前台只读分析，最多 32 KiB、512 行，须逐次确认\n@@fn / @@functions list | show 名称 | save 名称 [--from-last] | remove 名称  离线本地函数\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --recent  本地查看最近使用，选择其他目标将联网验证并保存\n@@models --capabilities  本地查看模型能力，列表可见不代表工具可用\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n@任务 用 Ctrl+Z 挂起，jobs 查看，bg 继续，fg 回前台审批，jobs --cancel [%编号] 取消\ncmd | @总结  前台只读分析，最多 32 KiB、512 行，须逐次确认\n@@fn / @@functions list | show 名称 | save 名称 [--from-last] | remove 名称  离线本地函数\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --recent  本地查看最近使用，选择其他目标将联网验证并保存\n@@models --capabilities  本地查看模型能力，列表可见不代表工具可用\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
         cmd if cmd.starts_with(b"@@permissions") => return Ok(session.permissions(cmd, enhanced)),
         cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),
@@ -472,6 +475,7 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
                 }
                 ["--reset"] => {
                     if session.selection.take().is_some() {
+                        session.jobs.expire_internal();
                         session.remember();
                         println!(
                             "{}",

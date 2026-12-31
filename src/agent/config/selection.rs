@@ -17,6 +17,22 @@ pub(crate) const RETRY: &str = "配置已变更，请核对当前模型后重试
 const INVALID: &str = "会话选择无效";
 const LIMIT: usize = 4096;
 
+// 与 stamp 的元数据部分一致。作业表轮询只做 stat，不打开配置或凭据。
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct JobConfig(u64, u64, i64, i64);
+
+impl JobConfig {
+    pub(crate) fn current() -> Option<Self> {
+        let path = location("XDG_CONFIG_HOME", ".config", "config.toml")?;
+        let m = path.symlink_metadata().ok()?;
+        Some(Self(m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    }
+
+    pub(crate) fn stale(self) -> bool {
+        Some(self) != Self::current()
+    }
+}
+
 fn hash(data: &str) -> String {
     ring::digest::digest(&ring::digest::SHA256, data.as_bytes())
         .as_ref()

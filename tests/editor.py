@@ -67,7 +67,7 @@ if sys.argv[2:] == ["local_functions"]:
     check_functions(shell, config.with_suffix(".toml"))
     sys.exit(0)
 
-if sys.argv[2:] == ["fusion"]:
+if sys.argv[2:] in (["fusion"], ["agent_jobs"]):
     from fusion import check_fusion
     check_fusion(shell, config.with_suffix('.toml'))
     sys.exit(0)

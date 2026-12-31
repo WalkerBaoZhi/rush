@@ -251,6 +251,21 @@ impl Gate {
     }
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// 仅由交互 @ 的独立子进程启用。每次继续都使已展示的挑战失效。
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn enable_job_control() -> std::io::Result<()> {
+    // SAFETY: 信号回调只更新无锁原子计数，子进程随本次任务退出。
+    unsafe {
+        signal_hook_registry::register(nix::libc::SIGCONT, || {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        })?;
+    }
+    GENERATION.store(1, Ordering::Relaxed);
+    Ok(())
+}
+
 fn foreground(tty: &File) -> bool {
     tcgetpgrp(tty) == Ok(getpgrp())
         && tcgetattr(tty).is_ok_and(|t| t.local_flags.contains(LocalFlags::ICANON))
@@ -273,7 +288,6 @@ pub(super) fn challenge(
     preview: &str,
     switch: bool,
 ) -> Option<Answer> {
-    let start = (control.now)();
     let limit = if switch { 16 * 1024 } else { 2048 };
     if preview.len() > limit || control.deadline.is_none() {
         return None;
@@ -284,47 +298,71 @@ pub(super) fn challenge(
         .custom_flags((OFlag::O_NOCTTY | OFlag::O_NONBLOCK).bits())
         .open("/dev/tty")
         .ok()?;
-    let mut random = [0; 4];
-    File::open("/dev/urandom")
-        .ok()?
-        .read_exact(&mut random)
-        .ok()?;
-    let answer = format!("yes {number} {:08x}\n", u32::from_ne_bytes(random));
-    if !foreground(&tty) || control.approval_expired(start) {
-        return None;
-    }
-    let manual = answer.replacen("yes", "ask", 1);
-    if switch {
-        write!(tty,"\n{preview}\n取消请输入 cancel（默认取消）\n仅人工审批请输入 {manual}信任并记住请输入 {answer}").ok()?;
-    } else {
-        write!(
-            tty,
-            "\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}"
-        )
-        .ok()?;
-    }
-    let mut line = [0; 128];
-    loop {
-        if control.approval_expired(start) || !foreground(&tty) {
+    'resume: loop {
+        let epoch = GENERATION.load(Ordering::Relaxed);
+        if control.stopped().is_some() {
             return None;
         }
-        match tty.read(&mut line) {
-            Ok(n) => {
-                if !foreground(&tty) || control.approval_expired(start) {
-                    return None;
+        if tcgetpgrp(&tty).ok()? != getpgrp() {
+            if epoch == 0 {
+                return None;
+            }
+            // 后台时编辑器可能处于 raw 模式，交还前台后才能检查规范模式。
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTTIN).ok()?;
+            continue;
+        }
+        let start = (control.now)();
+        let mut random = [0; 4];
+        File::open("/dev/urandom")
+            .ok()?
+            .read_exact(&mut random)
+            .ok()?;
+        let answer = format!("yes {number} {:08x}\n", u32::from_ne_bytes(random));
+        if GENERATION.load(Ordering::Relaxed) != epoch {
+            continue;
+        }
+        if !foreground(&tty) || control.approval_expired(start) {
+            return None;
+        }
+        let manual = answer.replacen("yes", "ask", 1);
+        if switch {
+            write!(tty,"\n{preview}\n取消请输入 cancel（默认取消）\n仅人工审批请输入 {manual}信任并记住请输入 {answer}").ok()?;
+        } else {
+            write!(
+                tty,
+                "\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}"
+            )
+            .ok()?;
+        }
+        let mut line = [0; 128];
+        loop {
+            if GENERATION.load(Ordering::Relaxed) != epoch {
+                continue 'resume;
+            }
+            if control.approval_expired(start) || !foreground(&tty) {
+                return None;
+            }
+            match tty.read(&mut line) {
+                Ok(n) => {
+                    if GENERATION.load(Ordering::Relaxed) != epoch {
+                        continue 'resume;
+                    }
+                    if !foreground(&tty) || control.approval_expired(start) {
+                        return None;
+                    }
+                    return Some(if line.get(..n) == Some(answer.as_bytes()) {
+                        Answer::Yes
+                    } else if switch && line.get(..n) == Some(manual.as_bytes()) {
+                        Answer::Ask
+                    } else {
+                        Answer::Cancel
+                    });
                 }
-                return Some(if line.get(..n) == Some(answer.as_bytes()) {
-                    Answer::Yes
-                } else if switch && line.get(..n) == Some(manual.as_bytes()) {
-                    Answer::Ask
-                } else {
-                    Answer::Cancel
-                });
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(_) => return None,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Err(_) => return None,
         }
     }
 }
@@ -383,16 +421,28 @@ fn policy_and_one_shot_preview() {
 fn controlling_terminal() {
     use std::{process::Command, time::Instant};
     if let Ok(case) = std::env::var("RUSH_B2_CHILD") {
+        if matches!(case.as_str(), "resume" | "expired") {
+            enable_job_control().unwrap();
+        }
         let start = Instant::now();
         let control = Control {
             budget: super::Budget {
-                approval: Duration::from_millis(if case == "short" { 200 } else { 3000 }),
+                approval: Duration::from_millis(if matches!(case.as_str(), "short" | "resume") {
+                    200
+                } else {
+                    3000
+                }),
                 ..Default::default()
             },
             now: &Instant::now,
             cancelled: &|| case == "cancel" && start.elapsed() >= Duration::from_millis(300),
             deadline: Some(
-                start + Duration::from_millis(if case == "timeout" { 300 } else { 2000 }),
+                start
+                    + Duration::from_millis(if matches!(case.as_str(), "timeout" | "expired") {
+                        300
+                    } else {
+                        2000
+                    }),
             ),
         };
         let mut gate = Gate::default();
@@ -405,9 +455,9 @@ fn controlling_terminal() {
         assert_eq!(
             result,
             match case.as_str() {
-                "accept" => Ok(()),
+                "accept" | "resume" => Ok(()),
                 "cancel" => Err(End::Cancelled),
-                "short" | "timeout" => Err(End::TimedOut),
+                "short" | "timeout" | "expired" => Err(End::TimedOut),
                 _ => Err(End::ToolRejected),
             }
         );

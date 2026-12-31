@@ -86,6 +86,7 @@ impl Session {
         Ok(self.status)
     }
     pub(crate) fn saved_default(&mut self) {
+        self.jobs.expire_internal();
         self.observed = Some(View::current());
         self.preview = None;
         self.selection = None;
@@ -106,6 +107,7 @@ impl Session {
     }
     pub fn refresh_selection(&mut self) -> io::Result<()> {
         if self.selection.as_ref().is_some_and(|v| !v.fresh()) {
+            self.jobs.expire_internal();
             self.selection = None;
             self.preview = None;
             return Err(io::Error::other(RETRY));
@@ -126,6 +128,7 @@ impl Session {
             return Err(io::Error::other("切换未完成"));
         }
         self.selection = plan.validate(reader).map_err(io::Error::other)?;
+        self.jobs.expire_internal();
         self.observed = Some(View::current());
         self.remember();
         self.preview = None;
@@ -570,6 +573,10 @@ impl Session {
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
             let analysis = matches!(&stage, Stage::Command(c) if c.analysis.is_some());
+            let agent = matches!(stage, Stage::Agent(..));
+            if agent {
+                job.agent = crate::agent::selection::JobConfig::current();
+            }
             job.internal |= analysis || !matches!(stage, Stage::Command(_));
             let mut wizard = None;
             let mut query = None;
@@ -672,7 +679,9 @@ impl Session {
             if background && !self.jobs.tty && index == 0 {
                 streams.detach_input()?;
             }
-            if let Some(block) = &cmd.block {
+            if agent {
+                job.name = "@agent".into();
+            } else if let Some(block) = &cmd.block {
                 if !job.name.is_empty() {
                     job.name.push_str(" | ");
                 }
@@ -904,6 +913,17 @@ impl Session {
                 &mut streams.output,
                 &mut streams.error,
             ),
+            b"jobs" if !parent && args.is_empty() => (
+                self.jobs.list(&mut streams.output, &mut streams.error),
+                false,
+            ),
+            b"jobs"
+                if args.first().is_some_and(|a| a == "--cancel")
+                    && (!parent || self.nested || self.capturing) =>
+            {
+                let _ = writeln!(streams.error, "rush: jobs --cancel 只能在父会话中使用");
+                (1, false)
+            }
             b"fg" | b"bg" if !parent || self.nested || self.capturing => {
                 let _ = writeln!(streams.error, "rush: fg/bg 只能在父会话中使用");
                 (1, false)

@@ -13,6 +13,8 @@ pub struct Job {
     pub directory: Option<crate::relocation::Channel>,
     pub group: Option<Pid>,
     pub name: String,
+    analysis: Option<Pid>,
+    upstream: Vec<Pid>,
     pub internal: bool,
     pub capture: bool,
     pub nested: bool,
@@ -27,6 +29,12 @@ impl Job {
     pub fn add(&mut self, pid: Pid) {
         self.live.insert(pid, None);
         self.last = Some(pid);
+    }
+
+    pub fn mark_analysis(&mut self, pid: Pid) {
+        // 父进程按管道顺序登记，此时 live 中只有上游。
+        self.upstream.extend(self.live.keys().copied());
+        self.analysis = Some(pid);
     }
 
     fn stopped(&self) -> Option<Signal> {
@@ -61,6 +69,20 @@ impl Job {
             _ => return true,
         };
         self.live.remove(&pid);
+        if self.analysis == Some(pid) && code != 0 {
+            if code == 130 {
+                self.interrupted = Some(SIGINT);
+            } else if self.last == self.analysis {
+                self.terminate();
+            } else {
+                // 下游与上游共享进程组。只终止仍在运行的上游，由前台循环统一回收。
+                for upstream in &self.upstream {
+                    if self.live.contains_key(upstream) {
+                        let _ = kill(*upstream, SIGKILL);
+                    }
+                }
+            }
+        }
         if self.last == Some(pid) {
             self.status = code;
         }
@@ -204,6 +226,12 @@ impl Jobs {
             while !job.live.is_empty() {
                 if self.tty && crate::terminal::closing() {
                     return Ok(129);
+                }
+                if job.analysis.is_some()
+                    && (job.interrupted.is_some() || job.live.values().any(Option::is_some))
+                {
+                    job.terminate();
+                    return Ok(job.interrupted.map_or(1, |s| 128 + s as u8));
                 }
                 if let Some(sig) = job.stopped() {
                     if self.tty {

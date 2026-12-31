@@ -33,6 +33,7 @@ def script(shell, path):
     add('scope', '/usr/bin/printenv X; export arg=changed; unset X; false', ['arg'])
     add('cdtest', 'cd sub; d2', ['XDG_CONFIG_HOME'])
     add('move', 'cd sub; pwd')
+    add('localpipe', 'probe hi | @missing')
     add('jump', 'break')
     add('delay', '/bin/sleep 20', ['arg'])
     add('forever', 'forever')
@@ -70,6 +71,8 @@ def script(shell, path):
         execute(name, 1, err=b'16')
     with shell('dumb') as run:
         run()
+        run(b'localpipe\n')
+        status(run, 127)
         run(b'arg=outer\n')
         original = termios.tcgetattr(run.fd)
 

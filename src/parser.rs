@@ -20,6 +20,7 @@ pub struct Pipeline {
 
 #[derive(Default, Clone)]
 pub struct SimpleCommand {
+    pub agent_pipe: bool,
     pub block: Option<Box<Pipeline>>,
     pub assignments: Vec<Word>,
     pub words: Vec<Word>,
@@ -121,6 +122,7 @@ pub type Unit = Result<Vec<Pipeline>, &'static str>;
 pub fn read_unit(
     line: &mut Vec<u8>,
     aliases: &crate::alias::Aliases,
+    primary: bool,
 ) -> Result<Unit, Continuation> {
     use crate::word::{DOUBLE, SINGLE};
     if joins_next_line(line) {
@@ -133,6 +135,19 @@ pub fn read_unit(
             Err(Continuation::More(reason))
         }
         unit => Ok(unit.and_then(|mut list| {
+            if primary {
+                for pipeline in &mut list {
+                    for cmd in pipeline.commands.iter_mut().skip(1) {
+                        cmd.agent_pipe =
+                            cmd.words
+                                .first()
+                                .and_then(Word::pipe_name)
+                                .is_some_and(|name| {
+                                    !aliases.names().any(|alias| alias.as_bytes() == name)
+                                });
+                    }
+                }
+            }
             aliases.expand(&mut list)?;
             Ok(list)
         })),

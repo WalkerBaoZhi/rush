@@ -35,6 +35,7 @@ use std::process::ExitCode;
 
 const HELP: &str = "用法:
   rush                  终端进入交互模式，否则逐行读取 stdin
+  rush -l 或 rush --login  登录模式，可接 -c COMMAND。argv[0] 前导 - 同效，不加载 profile 或 rc。
   rush PROGRAM ARG...   多参数原样执行外部程序
   rush -- PROGRAM [ARG...]  强制执行外部程序
   rush TASK             单参数本地判断，同名程序优先，明确自然语言发送给 Agent
@@ -70,6 +71,8 @@ ${#VAR} 按字节计长。最多嵌套 32 层，未选 word 只检查语法。
 命令文本中未引用的 *、?、[a-z] 按路径段匹配，变量值和赋值右侧不作模式。
 每模式最多 4096 项、262144 字节、64 个非空路径段。无匹配、超限或重定向目标非单一字段时整条管道返回 1。
 $(...) 最多 16 层，去掉尾部换行，未引用时拆字段。原始输出单次 4 MiB、每管道累计 8 MiB，超限或含 NUL 返回 1。
+仅支持部分 POSIX 语法。故障时可输入 /bin/sh 回退。
+不支持 $1、$@、$*、$#、省略 in 的 for、原生函数、子 Shell、命令组、case、here-doc、eval、source 和 .。
 暂不支持独立 ** 段、花括号展开、反引号和算术展开。
 遇到不支持的语法，交互模式继续提示，非交互模式停止读取。
 未引用词首和赋值开头支持 ~ 与 ~/。cd - 返回上一目录并打印物理路径。
@@ -96,8 +99,25 @@ alias [名称[=简单命令] ...] 查询或定义会话别名，下一解析单�
 用法或语法错误返回 2，无法执行返回 126，找不到程序返回 127。";
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    match run(&args, agent::start) {
+    let mut argv = env::args_os();
+    let login = argv
+        .next()
+        .is_some_and(|name| name.as_bytes().starts_with(b"-"));
+    let args: Vec<_> = argv.collect();
+    let (login, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "-l" || flag == "--login" => (true, rest),
+        rest => (login, rest),
+    };
+    // 登录入口不能把意外参数路由到 Agent。
+    if login
+        && !args.is_empty()
+        && !matches!(args, [flag, _] if flag == "-c")
+        && !matches!(args, [flag, _, ..] if flag == "--")
+    {
+        eprintln!("rush: 登录用法 rush -l [-c COMMAND]");
+        return ExitCode::from(2);
+    }
+    match run(args, agent::start) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let _ = writeln!(io::stderr(), "rush: 标准输入输出错误: {error}");

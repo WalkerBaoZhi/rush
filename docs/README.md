@@ -6,6 +6,7 @@
 
 | 文档 | 用途 |
 | --- | --- |
+| [1.0.0 离线验收](v10-readiness-verification-2026-12-31.md) | 启动延迟、资源、脚本边界与隔离登录 |
 | [v0.9 融合端到端与真机验收](v09-fusion-verification-2026-12-30.md) | R1–R4 离线融合矩阵与隔离 DeepSeek 真机合成实测（V09-L1–L4） |
 | [C5 与 Shell 决策记录](decisions-c5-shell-2026-12-27.md) | 2026-12-27 D1–D7 取舍，执行见 [分步任务书](../PLAN.MD#11-c5-与-shell-分步任务书) |
 | [C5 真机预算与恢复实测](c5-live-verification-2026-12-27.md) | DeepSeek 七组真机与缺钥对照、C5-8–C5-15 核对、缺测项与逐项预算结论 |

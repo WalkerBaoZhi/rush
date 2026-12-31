@@ -192,6 +192,7 @@ fn for_header(input: &mut Input<'_>) -> Result<Loop, &'static str> {
     loop {
         skip_space(input);
         if let Some(w) = next_word(input)? {
+            w.validate_pattern()?;
             words.push(w)
         } else {
             break;
@@ -403,6 +404,7 @@ fn command(input: &mut Input<'_>, tail: bool) -> Result<SimpleCommand, &'static 
                     }
                     word.validate_program()?;
                 }
+                word.validate_pattern()?;
                 cmd.words.push(word);
                 continue;
             }
@@ -428,6 +430,7 @@ fn redirect(input: &mut Input<'_>, fd: Option<u8>) -> Result<Redirect, &'static 
     let duplicate = !read && !append && input.next_if_eq(&b'&').is_some();
     skip_layout(input);
     let path = next_word(input)?.ok_or("缺少重定向目标或操作符不受支持")?;
+    path.validate_pattern()?;
     if duplicate {
         let source_stderr = match path.bare() {
             Some(b"1") => false,

@@ -209,13 +209,16 @@ impl Word {
     }
 
     pub fn validate_program(&self) -> Result<(), &'static str> {
+        if matches!(self.bare(), Some(b"eval" | b"source" | b".")) {
+            return Err("暂不支持 eval、source 或 .");
+        }
         if self.bare().is_some_and(reserved) {
             return Err("暂不支持复合命令");
         }
         Ok(())
     }
 
-    pub fn validate_pattern(&self) -> Result<(), glob::Error> {
+    pub fn validate_pattern(&self) -> Result<(), &'static str> {
         let mut field = glob::Field::default();
         for part in &self.parts {
             match part {

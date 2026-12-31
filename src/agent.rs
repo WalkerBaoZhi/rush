@@ -1,5 +1,6 @@
 //! 显式 Agent 与只读模型发现。模型事件不能回到 Shell 解析器。
 mod permissions;
+pub(crate) mod pipe;
 pub(crate) use permissions::Mode;
 mod chat;
 pub(crate) mod models;
@@ -65,8 +66,8 @@ impl Control<'_> {
         Ok(())
     }
 
-    fn approval_expired(&self, start: Instant) -> bool {
-        if (self.now)().duration_since(start) >= self.budget.approval {
+    fn approval_expired(&self, elapsed: std::time::Duration) -> bool {
+        if elapsed >= self.budget.approval {
             self.budget.expired.set(true);
         }
         self.stopped().is_some()
@@ -131,7 +132,14 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 pub fn start(task: &str, mode: Option<Mode>) -> io::Result<u8> {
-    foreground(task, mode, None, None)
+    foreground(task, mode, None, None, None)
+}
+
+// 只在独立的交互 Agent 子进程中设置，命令行和管道不参与。
+static JOB_CONFIG: std::sync::OnceLock<selection::JobConfig> = std::sync::OnceLock::new();
+
+fn stale_job() -> bool {
+    JOB_CONFIG.get().is_some_and(|config| config.stale())
 }
 
 pub(crate) fn foreground(
@@ -139,7 +147,16 @@ pub(crate) fn foreground(
     mode: Option<Mode>,
     delivery: Option<credentials::Delivery>,
     view: Option<selection::View>,
+    context: Option<crate::relocation::Interactive>,
 ) -> io::Result<u8> {
+    if view.is_some() {
+        if let Some(config) = selection::JobConfig::current() {
+            JOB_CONFIG
+                .set(config)
+                .map_err(|_| io::Error::other("重复启动交互任务"))?;
+        }
+        approval::enable_job_control()?;
+    }
     let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
         Err(error) => {
@@ -155,10 +172,16 @@ pub(crate) fn foreground(
         };
         config.permissions.consent = None;
     }
-    run_task(task, config, Budget::default())
+    run_task(task, config, Budget::default(), context, None)
 }
 
-fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Result<u8> {
+fn run_task(
+    task: &str,
+    mut config: config::Config,
+    budget: Budget,
+    context: Option<crate::relocation::Interactive>,
+    input: Option<pipe::Input>,
+) -> io::Result<u8> {
     let deadline = Instant::now() + budget.network.total;
     let runtime = runtime()?;
     // Tokio 只在轮询运行时时派发信号。同步审批、文件复核和子进程等待也需要立即看到 Ctrl+C。
@@ -183,7 +206,7 @@ fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Resul
         };
         let control = Control {
             budget,
-            cancelled: &|| CANCELLED.load(Ordering::Relaxed),
+            cancelled: &|| CANCELLED.load(Ordering::Relaxed) || stale_job(),
             now: &Instant::now,
             deadline: Some(deadline),
         };
@@ -197,10 +220,25 @@ fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Resul
         {
             return Ok(End::ToolRejected);
         }
+        if let Some(input) = input {
+            let prompt = input.prompt(task);
+            if permissions.auto.deny.iter().any(|x| x == "send_results")
+                || provider.contains_key(&prompt)
+                || !input.approve(&control, task, &permissions, &model, &provider.endpoint()?)
+            {
+                return Ok(if CANCELLED.load(Ordering::Relaxed) {
+                    End::Cancelled
+                } else {
+                    End::ToolRejected
+                });
+            }
+            return execute(&prompt, &mut provider, &control, stdout);
+        }
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
             return Ok(control.stopped().unwrap_or(end));
         }
-        if let Some(scope) = files::Scope::for_task(task, permissions.mode) {
+        let context = context.filter(|c| c.snapshot.is_object());
+        if let Some(scope) = files::Scope::for_task(task, permissions.mode, context.is_some()) {
             let mut facts = files::Facts::default();
             let result = match files::run(
                 task,
@@ -209,6 +247,7 @@ fn run_task(task: &str, mut config: config::Config, budget: Budget) -> io::Resul
                 &control,
                 permissions,
                 &mut facts,
+                context.as_ref(),
             ) {
                 Ok(text) => match write_text(&mut stdout, &text) {
                     Ok(()) => Ok(control.stopped().unwrap_or(End::Complete)),

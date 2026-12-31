@@ -119,7 +119,7 @@ def check_settings(shell, cfg, history):
                                      (b'show_model false', b''), (b'show_provider true', b'')]:
                 if change:
                     save(b'@@config set '+change)
-                bar = type_line(b'@')
+                bar = type_line(b'@x')
                 assert b'AUTO MODE'+expected+b'\x1b[1A' in bar, bar
                 assert not re.search(rb'\x1b\[[0-9;]*m', bar)
                 run(b'\x03')
@@ -146,13 +146,13 @@ def check_settings(shell, cfg, history):
             doc = tomllib.loads(cfg.read_text())
             assert doc['ui']['theme'] == 'default' and doc['ui']['show_model'] is True
             assert doc['permissions']['trust'] == {trust: trust}
-            assert b'\x1b[34mAUTO MODE - demo / default' in type_line(b'@')
+            assert b'\x1b[34mAUTO MODE - demo / default' in type_line(b'@x')
             run(b'\x03')
         os.environ.update(NO_COLOR='', LC_MESSAGES='EN_US', LANG='zh_CN')
         with shell() as run:
             run()
             assert b'NO_COLOR=forced off' in command(b'@@settings show')
-            assert b'\x1b[34m' not in type_line(b'@')
+            assert b'\x1b[34m' not in type_line(b'@x')
             run(b'\x03')
             assert b'Local help' in command(b'@@', b'Esc')
             run(b'\x1b')

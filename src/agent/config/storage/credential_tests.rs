@@ -187,17 +187,31 @@ fn session_driver() {
         crate::management(b"@@models", &mut shell, false).unwrap(),
         0
     );
-    shell.execute(b"/usr/bin/printenv | /bin/cat", false);
+    shell.execute(crate::parser::parse(b"/usr/bin/printenv | /bin/cat"));
     assert_eq!(shell.status, 0);
-    shell.execute(b"/usr/bin/python3 inspect_fds.py &", false);
-    shell.execute(b"fg", false);
+    shell.execute(crate::parser::parse(b"/usr/bin/python3 inspect_fds.py &"));
+    shell.execute(crate::parser::parse(b"fg"));
     assert_eq!(shell.status, 0);
-    shell.execute(b"/usr/bin/python3 inspect_fds.py", false);
+    shell.execute(crate::parser::parse(b"/usr/bin/python3 inspect_fds.py"));
     assert_eq!(shell.status, 0);
     shell.switch(None).unwrap();
     fs::write(&path, original).unwrap();
     load().disconnect("demo", &mut shell.vault, &ring).unwrap();
     assert!(shell.vault.prepare().unwrap().is_none());
+    // The driver runs in a new session without a controlling terminal.
+    credentials::invalidate();
+    assert_eq!(crate::paths::lookup("D4_ENV").as_deref(), Some("preserved"));
+    assert!(
+        credentials::Source::Env("D4_ENV".into())
+            .resolve(
+                &path,
+                "http://127.0.0.1",
+                "fixture",
+                crate::paths::lookup,
+                None
+            )
+            .is_err()
+    );
 }
 
 #[test]

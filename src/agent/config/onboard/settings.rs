@@ -1,6 +1,5 @@
 //! 设置只使用配置快照，不解析凭据内容。
 use super::*;
-use std::env;
 
 pub(crate) const KEYS: [&str; 5] = [
     "language",
@@ -87,12 +86,12 @@ impl Ui {
         let locale = locale_language(
             ["LC_ALL", "LC_MESSAGES", "LANG"]
                 .into_iter()
-                .filter_map(|k| env::var(k).ok()),
+                .filter_map(crate::paths::lookup),
         );
         Self {
             locale,
             en: language == "en" || (language == "auto" && locale == "en"),
-            color: theme == "default" && env::var_os("NO_COLOR").is_none(),
+            color: theme == "default" && crate::paths::var_os("NO_COLOR").is_none(),
             model: model == "true",
             provider: provider == "true",
             items,
@@ -112,7 +111,7 @@ impl Ui {
             if self.en { "en" } else { "zh-CN" },
             self.locale,
             self.tr("颜色", "color"),
-            if env::var_os("NO_COLOR").is_some() {
+            if crate::paths::var_os("NO_COLOR").is_some() {
                 self.tr("强制禁用", "forced off")
             } else {
                 self.tr("未设置", "unset")

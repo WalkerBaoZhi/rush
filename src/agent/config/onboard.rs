@@ -133,6 +133,23 @@ fn timed_line(
     String::from_utf8(input).map_err(|_| invalid("输入编码无效"))
 }
 
+pub(super) fn authorize(title: &str) -> std::result::Result<(), &'static str> {
+    let denied = "凭据未获授权，已拒绝请求";
+    let mut tty = File::options()
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| denied)?;
+    match timed_line(
+        title,
+        "yes/N",
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        &mut tty,
+    ) {
+        Ok(answer) if answer == "yes" && foreground().is_ok() => Ok(()),
+        _ => Err(denied),
+    }
+}
+
 fn confirm(title: &str) -> Result<()> {
     match line(title, "yes/N") {
         Ok(answer) if answer.eq_ignore_ascii_case("yes") => Ok(()),
@@ -393,6 +410,9 @@ impl Wizard<'_> {
             if existing && selection::View::current().stamp != snapshot.stamp() {
                 return Err(io::Error::other(selection::RETRY));
             }
+            if existing && selection::target(None).is_none_or(|default| default.instance != name) {
+                credentials::invalidate();
+            }
             if let Some(reader) = input {
                 let mut value = credentials::read_value(reader).map_err(io::Error::other)?;
                 cfg.api_key.replace(std::mem::take(&mut value.0));
@@ -400,12 +420,16 @@ impl Wizard<'_> {
                 .resolve(
                     path,
                     &cfg.permissions.raw_endpoint,
-                    |n| std::env::var(n).ok(),
+                    &cfg.model,
+                    crate::paths::lookup,
                     delivery,
                 )
                 .map_err(io::Error::other)?
             {
                 cfg.api_key.replace(value);
+            }
+            if existing && selection::View::current().stamp != snapshot.stamp() {
+                return Err(io::Error::other(selection::RETRY));
             }
             models::discover(cfg, Query::Onboard(output))
         })?;

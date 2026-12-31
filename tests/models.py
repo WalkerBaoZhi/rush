@@ -1,4 +1,5 @@
 """D5 and D7 in the isolated editor PTY fixture."""
+from session_config import accept_local
 import fcntl
 import struct
 import json
@@ -39,7 +40,7 @@ def check_models(shell, cfg, history):
 
         def start(cmd='@@models', path='/models', authenticated=True):
             os.write(run.fd, cmd.encode()+b'\n')
-            conn = sock.accept()[0]
+            conn = accept_local(run, sock)[0]
             conn.settimeout(2)
             with conn.makefile('rb') as stream:
                 assert stream.readline().startswith(f'GET {path} HTTP/'.encode())
@@ -201,7 +202,7 @@ def check_models(shell, cfg, history):
                     info = run(b'@@status\n')
                     assert all(item in info for item in (b'office', b'local-id', b'HTTP (loopback)', b'Ask'))
                     assert host.encode() not in info and b'MISSING' not in info
-                    assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
+                    assert b'AUTO MODE - local-id' in run(b'@x\x7f\x7f\n')
                 for alias in ('@@models', '@@model'):
                     data = run((alias+' --current\n').encode())
                     assert b'local-id' in data, data
@@ -225,7 +226,7 @@ def check_models(shell, cfg, history):
                             out.write(f'credential="{kind}:{version}"\n')
                         assert b'office' in run(b'@@status\n')
                         assert b'local-id' in run(b'@@models --current\n')
-                        assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
+                        assert b'AUTO MODE - local-id' in run(b'@x\x7f\x7f\n')
                         assert not select.select([sock], [], [], 0)[0]
                     slot = cfg.parent / f'credential-office-{version}'
                     slot.touch(mode=0o600)
@@ -234,7 +235,7 @@ def check_models(shell, cfg, history):
                     tab(b"@@login of", b"fice")
                     assert token.encode() not in run(b'@@status\n')
                     assert b'local-id' in run(b'@@models --current\n')
-                    assert b'AUTO MODE - local-id' in run(b'@\x7f\n')
+                    assert b'AUTO MODE - local-id' in run(b'@x\x7f\x7f\n')
                     assert token.encode() not in run(b'@@provider show office\n')
                     for key, code in [(b'\x1b', 0), (b'\x04', 0), (b'\x03', 130)]:
                         menu = run(b'@@providers\n', b'Esc')
@@ -318,7 +319,7 @@ def check_models(shell, cfg, history):
                             assert any(p.read_bytes() == original for p in cfg.parent.glob('config.toml.v1.*.bak'))
                     assert b'vendor/model' in run(b'@@status\n')
                     if term == 'xterm':
-                        assert b'AUTO MODE - vendor/model' in run(b'@\x7f\n')
+                        assert b'AUTO MODE - vendor/model' in run(b'@x\x7f\x7f\n')
                 configure(multi=multi)
                 for arg in ('extra id', '--session', '--reset x', '--unknown', '>marker',
                             '--current extra', '--refresh $D5_KEY', '--session --current',
@@ -458,7 +459,7 @@ def check_models(shell, cfg, history):
             run(b'\n')
             assert history.read_bytes() == before
             status(0)
-            assert b'AUTO MODE - next' in run(b'@\x7f\n')
+            assert b'AUTO MODE - next' in run(b'@x\x7f\x7f\n')
             assert b'other' in run(b'@@status\n')
 
         with shell('dumb') as run:
@@ -714,7 +715,7 @@ actions=["run_command"]
             status(124)
             configure(scheme='https')
             os.write(run.fd, b'@@models\n')
-            with sock.accept()[0] as conn:
+            with accept_local(run, sock)[0] as conn:
                 assert '超时'.encode() in run(timeout=5)
             status(124)
             subprocess.run(['/usr/bin/openssl', 'req', '-new', '-x509', '-nodes',
@@ -726,7 +727,7 @@ actions=["run_command"]
             for command in (b'@@models\n', b'@@doctor --full\n'):
                 configure(scheme='https')
                 os.write(run.fd, command)
-                with sock.accept()[0] as conn:
+                with accept_local(run, sock)[0] as conn:
                     conn.settimeout(2)
                     try:
                         context.wrap_socket(conn, server_side=True)
@@ -740,7 +741,9 @@ actions=["run_command"]
                     refused.bind(('127.0.0.1', 0))
                     configure()
                     cfg.write_text(cfg.read_text().replace(host, '127.0.0.1:%d' % refused.getsockname()[1]))
-                    assert '连接'.encode() in run(command)
+                    challenge = run(command, b'[yes/N] > ')
+                    assert str(refused.getsockname()[1]).encode() in challenge
+                    assert '连接'.encode() in run(b'yes\n')
                 status(1)
             for bad in ('missing', 'broken', 'unsafe'):
                 configure()
@@ -764,12 +767,11 @@ actions=["run_command"]
             reply(start('@@model --session other/next', '/target/models'), found)
             run(b'@@model --reset\n')
             cfg.write_text(cfg.read_text()+rules)
-            recent_menu(b'judge')
-            assert '独立审查器'.encode() in run(b'\n')
+            assert '暂无'.encode() in run(b'@@model --recent\n')
+            assert '独立审查器'.encode() in run(b'@@model --session judge\n')
             status(1)
             assert not select.select([sock], [], [], 0)[0]
-            recent_menu(b'next')
-            send(start('', '/target/models'), found)
+            send(start('@@model --session other/next', '/target/models'), found)
             answer(b'cancel', '信任并记住')
             status(1)
             assert not select.select([sock], [], [], 0)[0]

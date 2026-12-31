@@ -10,13 +10,43 @@ use std::io::{self, Write};
 
 #[derive(Default)]
 pub struct Job {
+    pub directory: Option<crate::relocation::Channel>,
     pub group: Option<Pid>,
     pub name: String,
+    analysis: Option<Pid>,
+    upstream: Vec<Pid>,
+    pub agent: Option<crate::agent::selection::JobConfig>,
+    command: Option<Pid>,
+    pub internal: bool,
+    pub capture: bool,
+    pub nested: bool,
     live: BTreeMap<Pid, Option<Signal>>,
     last: Option<Pid>,
     status: u8,
-    interrupted: bool,
+    interrupted: Option<Signal>,
     modes: Option<Termios>,
+}
+
+// B5 串行启动受控命令，命令独占一个以其 PID 为组号的进程组。
+fn command_group(agent: Pid) -> Option<Pid> {
+    let path = format!("/proc/{agent}/task/{agent}/children");
+    let children = std::fs::read_to_string(path)
+        .map_err(|e| eprintln!("rush: 检查受控命令: {e}"))
+        .ok()?;
+    children
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+        .map(Pid::from_raw)
+}
+
+// fork 后、建立独立进程组前也可能收到 Ctrl+Z。
+fn signal_command(group: Pid, sig: Signal) -> nix::Result<()> {
+    match killpg(group, sig) {
+        Err(Errno::ESRCH) => kill(group, sig),
+        result => result,
+    }
 }
 
 impl Job {
@@ -25,8 +55,14 @@ impl Job {
         self.last = Some(pid);
     }
 
+    pub fn mark_analysis(&mut self, pid: Pid) {
+        // 父进程按管道顺序登记，此时 live 中只有上游。
+        self.upstream.extend(self.live.keys().copied());
+        self.analysis = Some(pid);
+    }
+
     fn stopped(&self) -> Option<Signal> {
-        if self.live.values().all(Option::is_some) {
+        if self.capture || self.live.values().all(Option::is_some) {
             self.live.values().find_map(|s| *s)
         } else {
             None
@@ -41,20 +77,46 @@ impl Job {
         let code = match event {
             Event::Stopped(_, sig) => {
                 *state = Some(sig);
+                if self.agent.is_some() {
+                    // Agent 已停止，不能回收或替换受控命令的组长。
+                    self.command = command_group(pid);
+                    if let Some(group) = self.command
+                        && let Err(e) = signal_command(group, SIGSTOP)
+                    {
+                        eprintln!("rush: 暂停受控命令: {e}");
+                    }
+                }
                 return true;
             }
             Event::Continued(_) => {
                 *state = None;
+                self.command = None;
                 return true;
             }
             Event::Exited(_, code) => code as u8,
             Event::Signaled(_, sig, _) => {
-                self.interrupted |= matches!(sig, SIGINT | SIGQUIT);
+                if sig == SIGINT || (sig == SIGQUIT && self.interrupted.is_none()) {
+                    self.interrupted = Some(sig);
+                }
                 128 + sig as u8
             }
             _ => return true,
         };
         self.live.remove(&pid);
+        if self.analysis == Some(pid) && code != 0 {
+            if code == 130 {
+                self.interrupted = Some(SIGINT);
+            } else if self.last == self.analysis {
+                self.terminate();
+            } else {
+                // 下游与上游共享进程组。只终止仍在运行的上游，由前台循环统一回收。
+                for upstream in &self.upstream {
+                    if self.live.contains_key(upstream) {
+                        let _ = kill(*upstream, SIGKILL);
+                    }
+                }
+            }
+        }
         if self.last == Some(pid) {
             self.status = code;
         }
@@ -62,7 +124,12 @@ impl Job {
     }
 
     fn resume(&mut self) -> nix::Result<()> {
-        killpg(self.group.ok_or(Errno::ESRCH)?, SIGCONT)?;
+        let job_group = self.group.ok_or(Errno::ESRCH)?;
+        if let Some(group) = self.command {
+            signal_command(group, SIGCONT)?;
+            self.command = None;
+        }
+        killpg(job_group, SIGCONT)?;
         for state in self.live.values_mut() {
             *state = None;
         }
@@ -77,12 +144,42 @@ impl Job {
         } else {
             "Running"
         };
-        writeln!(out, "[{id}] {state} {}", self.name)
+        let hint = if self.agent.is_some() && self.stopped() == Some(SIGTTIN) {
+            " (等待前台审批，使用 fg)"
+        } else {
+            ""
+        };
+        writeln!(out, "[{id}] {state} {}{hint}", self.name)
     }
 
     pub fn terminate(&mut self) {
         if self.live.is_empty() {
             return;
+        }
+        // 先冻结运行中的 Agent，避免在枚举命令组和取消之间启动下一条命令。
+        if self.agent.is_some()
+            && self.stopped().is_none()
+            && let Some(pid) = self.last
+            && kill(pid, SIGSTOP).is_ok()
+        {
+            loop {
+                match waitpid(pid, Some(Flag::WUNTRACED)) {
+                    Err(Errno::EINTR) => continue,
+                    Ok(event) => {
+                        self.update(event);
+                    }
+                    Err(e) => eprintln!("rush: 暂停 Agent: {e}"),
+                }
+                break;
+            }
+            if self.live.is_empty() {
+                return;
+            }
+        }
+        if let Some(group) = self.command
+            && let Err(e) = signal_command(group, SIGKILL)
+        {
+            eprintln!("rush: 取消受控命令: {e}");
         }
         if let Some(group) = self.group {
             let _ = killpg(group, SIGKILL);
@@ -99,23 +196,57 @@ impl Job {
             }
         }
         self.live.clear();
+        // Shell 是 subreaper，组长退出后接管同组后代。
+        for group in self.command.take().into_iter().chain(self.group) {
+            while matches!(
+                waitpid(Pid::from_raw(-group.as_raw()), None),
+                Ok(_) | Err(Errno::EINTR)
+            ) {}
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Jobs {
+    pub completed: Option<crate::relocation::Channel>,
     pub tty: bool,
-    pub cancelled: bool,
+    pub interruption: Option<crate::shell::Outcome>,
     next: u32,
     entries: BTreeMap<u32, Job>,
 }
 
 impl Jobs {
+    // 已停止或转入后台的内部作业仍持有 fork 时的配置、授权和私有描述符。
+    pub fn expire_internal(&mut self) {
+        self.refresh();
+        self.entries.retain(|_, job| {
+            if job.internal {
+                job.terminate();
+            }
+            !job.internal
+        });
+    }
+
     fn record(&mut self, event: Event) {
-        self.entries.values_mut().any(|job| job.update(event));
+        for job in self.entries.values_mut() {
+            if job.update(event) {
+                // 后台退出只保留 jobs 状态，不接收目录请求。
+                if job.live.is_empty() {
+                    job.directory = None;
+                }
+                break;
+            }
+        }
     }
 
     pub fn refresh(&mut self) {
+        self.entries.retain(|_, job| {
+            if job.agent.is_some_and(|config| config.stale()) {
+                job.terminate();
+                return false;
+            }
+            true
+        });
         if self.entries.is_empty() {
             return;
         }
@@ -176,13 +307,39 @@ impl Jobs {
             }
             drop(gate);
             while !job.live.is_empty() {
+                if self.tty && crate::terminal::closing() {
+                    return Ok(129);
+                }
+                if job.analysis.is_some()
+                    && (job.interrupted.is_some() || job.live.values().any(Option::is_some))
+                {
+                    job.terminate();
+                    return Ok(job.interrupted.map_or(1, |s| 128 + s as u8));
+                }
                 if let Some(sig) = job.stopped() {
-                    if self.tty {
-                        job.modes = Some(tcgetattr(io::stdin())?);
+                    if self.tty && job.agent.is_none() {
+                        job.modes = Some(tcgetattr(crate::terminal::tty()?)?);
                     }
                     return Ok(128 + sig as u8);
                 }
-                match waitpid(None, Some(Flag::WUNTRACED | Flag::WCONTINUED)) {
+                if job.capture
+                    && let Some(sig) = job.interrupted
+                {
+                    job.terminate();
+                    return Ok(128 + sig as u8);
+                }
+                // 组内执行器恢复后继续等退出，跳过 Ctrl+Z 留下的停止事件。
+                let flags = if self.tty {
+                    Flag::WUNTRACED | Flag::WCONTINUED | Flag::WNOHANG
+                } else if !job.nested || job.capture {
+                    Flag::WUNTRACED | Flag::WCONTINUED
+                } else {
+                    Flag::empty()
+                };
+                match waitpid(None, Some(flags)) {
+                    Ok(Event::StillAlive) => {
+                        std::thread::sleep(std::time::Duration::from_millis(2))
+                    }
                     Ok(event) => {
                         if !job.update(event) {
                             self.record(event);
@@ -192,11 +349,20 @@ impl Jobs {
                     Err(e) => return Err(e),
                 }
             }
-            Ok(job.status)
+            Ok(job.interrupted.map_or(job.status, |sig| 128 + sig as u8))
         })();
         match result {
             Ok(status) => {
-                self.cancelled = job.interrupted || job.stopped().is_some();
+                self.interruption = if crate::terminal::closing() {
+                    Some(crate::shell::Outcome::Interrupted)
+                } else if job.stopped().is_some() {
+                    Some(crate::shell::Outcome::Stopped)
+                } else {
+                    job.interrupted.map(|_| crate::shell::Outcome::Interrupted)
+                };
+                if status == 0 && job.live.is_empty() && self.interruption.is_none() {
+                    self.completed = job.directory.take();
+                }
                 if !job.live.is_empty() {
                     if job.group.is_some() {
                         self.remember(id, job, err);
@@ -214,41 +380,67 @@ impl Jobs {
         }
     }
 
+    pub fn list(&self, out: &mut impl Write, err: &mut impl Write) -> u8 {
+        for (id, job) in &self.entries {
+            if let Err(e) = job.show(*id, &mut *out) {
+                let _ = writeln!(err, "rush: jobs: {e}");
+                return 1;
+            }
+        }
+        0
+    }
+
     pub fn builtin(
         &mut self,
         name: &[u8],
         args: &[OsString],
+        local_only: bool,
         out: &mut impl Write,
         err: &mut impl Write,
     ) -> u8 {
-        self.refresh();
         if name == b"jobs" && args.is_empty() {
-            for (id, job) in &self.entries {
-                if let Err(e) = job.show(*id, &mut *out) {
-                    let _ = writeln!(err, "rush: jobs: {e}");
-                    return 1;
-                }
-            }
+            self.refresh();
+            let status = self.list(out, err);
             self.entries.retain(|_, job| !job.live.is_empty());
-            return 0;
+            return status;
         }
-        self.entries.retain(|_, job| !job.live.is_empty());
-        let id = match args {
-            [] => self.entries.keys().next_back().copied(),
-            [arg] => arg
-                .to_str()
-                .and_then(|s| s.strip_prefix('%').unwrap_or(s).parse().ok()),
-            _ => None,
-        };
-        if name == b"jobs" || args.len() > 1 || (!args.is_empty() && id.is_none()) {
-            let _ = writeln!(err, "rush: 用法: jobs / fg [%编号] / bg [%编号]");
+        let cancel = name == b"jobs" && args.first().is_some_and(|a| a == "--cancel");
+        let args = if cancel { &args[1..] } else { args };
+        let explicit = args.first().and_then(|arg| {
+            let raw = arg.to_str()?;
+            let number = raw.strip_prefix('%').unwrap_or(raw);
+            if cancel && !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            number.parse::<u32>().ok()
+        });
+        if (name == b"jobs" && !cancel)
+            || args.len() > 1
+            || (!args.is_empty() && explicit.is_none())
+        {
+            let _ = writeln!(
+                err,
+                "rush: 用法: jobs [--cancel [%编号]] / fg [%编号] / bg [%编号]"
+            );
             return 2;
         }
+        self.refresh();
+        self.entries.retain(|_, job| !job.live.is_empty());
+        let id = explicit.or_else(|| self.entries.keys().next_back().copied());
         let Some((id, mut job)) = id.and_then(|id| self.entries.remove(&id).map(|job| (id, job)))
         else {
             let _ = writeln!(err, "rush: 找不到作业");
             return 1;
         };
+        if local_only && job.internal {
+            self.entries.insert(id, job);
+            let _ = writeln!(err, "rush: 本地函数不能恢复 Agent 或配置作业");
+            return 1;
+        }
+        if cancel {
+            job.terminate();
+            return 0;
+        }
         if name == b"fg" {
             return self.foreground(job, Some(id), None, err);
         }
@@ -266,14 +458,15 @@ impl Jobs {
 
 impl Drop for Jobs {
     fn drop(&mut self) {
-        self.refresh();
+        self.expire_internal();
         // 先给作业处理挂断和自行清理的机会，挂起的作业需先恢复才能处理信号。
-        for group in self
+        let mut groups: Vec<_> = self
             .entries
             .values()
             .filter(|job| !job.live.is_empty())
             .filter_map(|job| job.group)
-        {
+            .collect();
+        for &group in &groups {
             for signal in [SIGHUP, SIGCONT] {
                 if let Err(e) = killpg(group, signal)
                     && e != Errno::ESRCH
@@ -282,15 +475,20 @@ impl Drop for Jobs {
                 }
             }
         }
-        for _ in 0..10 {
-            if self.entries.values().all(|job| job.live.is_empty()) {
+        for _ in 0..40 {
+            self.refresh();
+            groups.retain(|&g| killpg(g, None) != Err(Errno::ESRCH));
+            if groups.is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
-            self.refresh();
         }
-        for job in self.entries.values_mut() {
-            job.terminate();
+        for group in groups {
+            let _ = killpg(group, SIGKILL);
+            while matches!(
+                waitpid(Pid::from_raw(-group.as_raw()), None),
+                Ok(_) | Err(Errno::EINTR)
+            ) {}
         }
     }
 }

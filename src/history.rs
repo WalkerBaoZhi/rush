@@ -2,7 +2,8 @@ use crate::paths::location;
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -34,6 +35,22 @@ impl Default for Settings {
 }
 
 fn read(path: &Path, max: u64, private: bool) -> io::Result<String> {
+    let parent = match crate::paths::walk(path, false) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("文件名无效"))?;
+    read_pinned(
+        &PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(name),
+        max,
+        private,
+    )
+}
+
+fn read_pinned(path: &Path, max: u64, private: bool) -> io::Result<String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -43,7 +60,11 @@ fn read(path: &Path, max: u64, private: bool) -> io::Result<String> {
         r => r?,
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || (private && meta.mode() & 0o077 != 0) {
+    if !meta.is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+        || (private && (meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1))
+    {
         return Err(io::Error::other("需要普通文件，历史文件权限须为 0600"));
     }
     let mut text = String::new();
@@ -100,9 +121,11 @@ pub struct History {
     disabled: bool,
 }
 
-fn keep(line: &str) -> bool {
+pub(crate) fn keep(line: &str) -> bool {
     if line.is_empty()
         || line.starts_with('@')
+        || line.contains('=')
+        || line.contains("alias")
         || line.len() > MAX_LINE
         || line.starts_with(char::is_whitespace)
         || line.chars().any(|c| c.is_control() && c != '\n')
@@ -132,6 +155,10 @@ fn keep(line: &str) -> bool {
 
 fn load_lines(path: &Path) -> io::Result<Vec<String>> {
     let text = read(path, ((MAX_LINE + 1) * LIMIT) as u64, true)?;
+    Ok(decode(&text))
+}
+
+fn decode(text: &str) -> Vec<String> {
     let mut lines: Vec<_> = text
         .lines()
         .rev()
@@ -141,7 +168,7 @@ fn load_lines(path: &Path) -> io::Result<Vec<String>> {
         .take(LIMIT)
         .collect();
     lines.reverse();
-    Ok(lines)
+    lines
 }
 
 fn push(lines: &mut Vec<String>, line: &str) {
@@ -175,6 +202,10 @@ impl History {
         history
     }
 
+    pub fn detach(&mut self) {
+        self.path = None;
+    }
+
     pub fn record(&mut self, line: &str) {
         if self.disabled || !keep(line) {
             return;
@@ -192,16 +223,12 @@ impl History {
 // 在同一目录加锁后重读，避免两个会话分别用旧副本覆盖对方的记录。
 fn save(path: &Path, line: &str) -> io::Result<()> {
     use nix::fcntl::{Flock, FlockArg};
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("无历史目录"))?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let _lock = Flock::lock(File::open(dir)?, FlockArg::LockExclusiveNonblock)
+    let pinned = crate::paths::walk(path, true)?;
+    let dir = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+    let path = dir.join("history");
+    let _lock = Flock::lock(File::open(&dir)?, FlockArg::LockExclusiveNonblock)
         .map_err(|(_, e)| io::Error::from(e))?;
-    let mut lines = load_lines(path)?;
+    let mut lines = decode(&read_pinned(&path, ((MAX_LINE + 1) * LIMIT) as u64, true)?);
     push(&mut lines, line);
     let temp = dir.join(format!(".history-{}", std::process::id()));
     let mut file = OpenOptions::new()

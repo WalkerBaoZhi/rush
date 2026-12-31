@@ -31,61 +31,77 @@ class Gate(unittest.TestCase):
 
     @patch("review.output")
     def test_single_packet_preserves_git_order(self, run):
-        run.return_value = file_diff("README.md", 35_000) + file_diff("src/main.rs", 40_000)
-        packet, = review.packets("base", "tree", b"goal")
+        run.return_value = file_diff("README.md", 5_000) + file_diff("src/main.rs", 15_000)
+        packet = review.prepare_packet("base", "tree", b"goal")
         self.assertTrue(packet.endswith(run.return_value))
 
     @patch("review.output")
-    def test_limit_includes_prefix(self, run):
-        first = file_diff("src/a.rs", 60_000)
-        run.return_value = first
-        packet, = review.packets("base", "tree", b"goal")
-        size = 120_000 - len(packet) - len(file_diff("src/b.rs", 0))
-        run.return_value = first + file_diff("src/b.rs", size)
-        exact, = review.packets("base", "tree", b"goal")
-        self.assertEqual(len(exact), 120_000)
-        run.return_value = first + file_diff("src/b.rs", size + 1)
-        self.assertEqual(len(list(review.packets("base", "tree", b"goal"))), 2)
+    def test_large_packet(self, run):
+        brief = b"b" * (17 * 1024)
+        diff = file_diff("z", 110000) + file_diff("a", 30000)
+        run.return_value = diff
+        packet = review.prepare_packet("base", "tree", brief)
+        self.assertTrue(packet.endswith(brief + b"\n" + diff))
 
     @patch("review.output")
-    def test_split_priority_and_reproducibility(self, run):
-        readme = file_diff("README.md", 45_000)
-        docs = file_diff("docs/guide.md", 35_000)
-        manifest = file_diff("Cargo.toml", 5_000)
-        script = file_diff("scripts/review.py", 15_000)
-        source = file_diff("src/main.rs", 60_000)
-        test = file_diff("tests/cli.rs", 30_000)
-        run.return_value = manifest + readme + docs + script + source + test
-        parts = list(review.packets("base", "tree", b"goal"))
-        prefix = parts[0].split(b"diff --git ", 1)[0]
-        self.assertEqual(parts, [prefix + manifest + source + script + test,
-                                 prefix + readme + docs])
-        again = list(review.packets("base", "tree", b"goal"))
-        self.assertEqual(again, parts)
-        self.assertEqual(list(map(review.digest, again)), list(map(review.digest, parts)))
+    def test_large_context(self, run):
+        body = b"x" * (17 * 1024) + b"\n"
+        run.side_effect = [b"100644 blob oid", body, b"100644 blob oid", b"end\n"]
+        data = review.context("tree", ["src/file.rs:1-1", "tests/end.rs:1-1"])
+        self.assertIn(body, data)
+        self.assertTrue(data.endswith(b"end\n"))
+
+    @patch("review.git")
+    @patch("review.output")
+    @patch("review.subprocess.run")
+    def test_one_request(self, invoke, output, git):
+        with tempfile.TemporaryDirectory() as folder:
+            brief = Path(folder) / "brief"
+            brief.write_bytes(b"goal")
+            git.side_effect = ["base", "head", "base", "tree"]
+            diff = file_diff("big", 150000)
+            output.return_value = diff
+
+            def send(cmd, timeout):
+                self.assertEqual(cmd[1], "rush-dev-example-1")
+                self.assertTrue(Path(cmd[2]).read_bytes().endswith(diff))
+                self.assertEqual(cmd[3:], ["--send", "a"*64])
+                self.assertGreater(timeout, 1200)
+                return review.subprocess.CompletedProcess(cmd, 1)
+
+            invoke.side_effect = send
+            argv = ["review", "dev", "example", str(brief), "--send", "a"*64]
+            with patch("sys.argv", argv), patch("review.STATE", Path(folder)):
+                self.assertEqual(review.main(), 1)
+            invoke.assert_called_once()
 
     @patch("review.output")
-    def test_oversized_file_isolated(self, run):
-        files = [file_diff("src/a.rs", 100), file_diff("src/b.rs", 125_000),
-                 file_diff("src/c.rs", 100)]
-        run.return_value = b"".join(files)
-        parts = list(review.packets("base", "tree", b"goal"))
-        prefix = parts[0].split(b"diff --git ", 1)[0]
-        self.assertEqual(parts, [prefix + file for file in files])
+    def test_context(self, run):
+        run.side_effect = [b"100644 blob oid", b"one\ntwo\nthree\n"]
+        self.assertTrue(review.context("tree", ["src/file.rs:2-2"]).endswith(b"\ntwo\n"))
+        self.assertEqual(run.call_args.args, ("git", "cat-file", "blob", "tree:src/file.rs"))
+        for unsafe in ["src/../outside.rs:1-1", "/etc/hosts:1-2", "tests/key.txt:2-2"]:
+            with self.assertRaises(ValueError):
+                review.context("tree", [unsafe])
+        for entry in [[b"120000 blob oid"], [b"100644 blob oid", b"one\0two"],
+                      [b"100644 blob oid", b"one\n"]]:
+            run.side_effect = entry
+            with self.assertRaises(ValueError):
+                review.context("tree", ["src/file.rs:1-2"])
 
     @patch("review.output")
     def test_reject_empty_or_binary(self, run):
         for bad in [b"", file_diff("a", 10) + b"Binary files a/b and b/b differ\n"]:
             run.return_value = bad
             with self.assertRaises(ValueError):
-                list(review.packets("base", "tree", b"goal"))
+                review.prepare_packet("base", "tree", b"goal")
 
     @patch("review.git")
     @patch("review.output")
     def test_history_sync(self, run, git):
         git.side_effect = ["tree", "tree", "base", "main", "main", "main"]
         run.side_effect = [b"", b"head base main\n"]
-        packet, = review.packets("base", "tree", b"goal")
+        packet = review.prepare_packet("base", "tree", b"goal")
         self.assertTrue(packet.endswith(b"diff --git history-only\nhead base main\n"))
 
     @patch("review.output")
@@ -96,10 +112,10 @@ class Gate(unittest.TestCase):
         run.return_value = json.dumps(pr)
         for args in [("dev","base","other"), ("dev","old","head"), ("main","base","head")]:
             with self.assertRaises(ValueError):
-                review.publish(7, *args, ["a"*64])
+                review.publish(7, *args, "a"*64)
             self.assertEqual(run.call_count, 1)
             run.reset_mock()
-        review.publish(7,"dev","base","head",["a"*64])
+        review.publish(7,"dev","base","head","a"*64)
         self.assertIn("context=Rush CodeArts / dev", run.call_args.args)
         self.assertIn("repos/WalkerBaoZhi/rush/statuses/head", run.call_args.args)
 

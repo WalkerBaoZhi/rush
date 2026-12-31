@@ -123,7 +123,12 @@ impl Permissions {
         let known = |s: &String| {
             matches!(
                 s.as_str(),
-                "read_file" | "search_text" | "replace_text" | "run_command"
+                "change_directory"
+                    | "session_context"
+                    | "read_file"
+                    | "search_text"
+                    | "replace_text"
+                    | "run_command"
             )
         };
         if r.allow.iter().any(|s| !known(s) || s == "run_command")
@@ -270,8 +275,7 @@ impl Reviewer {
         let (base_url, local) = config::endpoint(&self.endpoint)?;
         let key = match &self.api_key_env {
             Some(name) => Some(
-                std::env::var(name)
-                    .ok()
+                crate::paths::lookup(name)
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))?,
             ),
             None if local => None,
@@ -282,6 +286,23 @@ impl Reviewer {
             .is_some_and(|k| preview.contains(k) || self.policy.contains(k))
         {
             return None;
+        }
+        if config::credentials::changed()
+            && let Some(value) = &key
+        {
+            let before = config::selection::View::current();
+            let target = config::credentials::target(&self.endpoint).ok()?;
+            if self.endpoint.contains(value)
+                || self.model.contains(value)
+                || confirm(
+                    control,
+                    0,
+                    &format!("独立审批模型凭据重新授权（环境变量），仅本次发送至 {target}"),
+                ) != Some(true)
+                || !before.fresh()
+            {
+                return None;
+            }
         }
         let cfg = config::Config {
             model: self.model.clone(),

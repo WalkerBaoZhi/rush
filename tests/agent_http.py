@@ -271,7 +271,171 @@ def measure():
             print("cancel ms", round(1000*(time.monotonic()-start), 2))
 
 
+def router_cases(watch):
+    request = "帮我添加清华的软件源"
+    isolated = dict(env, PATH=str(root), TERM="dumb")
+
+    def quiet():
+        assert not select.select([listener, watch], [], [], 0)[0]
+
+    def respond(task):
+        with listener.accept()[0] as conn:
+            conn.settimeout(3)
+            headers, body = read_request(conn)
+            assert headers[b"authorization"] == b"Bearer fake-secret"
+            assert body["messages"] == [{"role": "user", "content": task}]
+            conn.sendall(HEAD + FIRST + END)
+
+    def cli(args, code, data=b"", task=None, path=str(root)):
+        with subprocess.Popen([RUSH, *args], cwd=root, env=dict(isolated, PATH=path),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                if task:
+                    respond(task)
+                out, err = child.communicate(data, timeout=3)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        assert (child.returncode, out) == (code, "首".encode() if task else b""), (args, out, err)
+        if code == 2:
+            assert b"rush -a" in err and b"rush --" in err
+        elif task:
+            assert b"fixture" in err and b"fake-secret" not in err
+        elif not code:
+            assert not err, err
+        else:
+            assert b"rush" in err
+        if task:
+            os.read(watch, 4096)
+        quiet()
+
+    def prompt(answer, code, arg="中文", send=False):
+        master, slave = pty.openpty()
+        original = termios.tcgetattr(slave)
+
+        def control():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        try:
+            with subprocess.Popen([RUSH, *([arg] if arg else [])], cwd=root, env=isolated,
+                                  stdin=slave, stdout=slave, stderr=slave, preexec_fn=control) as child:
+                try:
+                    buf = b""
+                    until = time.monotonic() + 3
+                    while not buf.endswith(b"> "):
+                        assert time.monotonic() < until and select.select([master], [], [], 3)[0], buf
+                        buf += os.read(master, 4096)
+                    if "\x1b" in arg:
+                        assert b"\x1b" not in buf and b"\\u{1b}" in buf, buf
+                    os.write(master, answer)
+                    if send:
+                        respond(arg)
+                    assert child.wait(timeout=3) == code, (answer, child.returncode)
+                    assert termios.tcgetattr(slave) == original
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+        finally:
+            os.close(master)
+            os.close(slave)
+        if send:
+            os.read(watch, 4096)
+        quiet()
+
+    for name in ("修一下", request):
+        cli(["--", name], 127)
+    for name in ("gti", "gti status", "ls -la", "echo a | wc -l"):
+        cli([name], 127)
+    cli(["gti", "status"], 127)
+    cli([request, "x"], 127)
+    cli(["-c", request], 127)
+    cli([], 127, (request + "\n").encode())
+    prompt((request + "\nexit 0\n").encode(), 0, "")
+    for name in ("中文", "disk usage summary"):
+        cli([name], 2)
+    for answer, code in [(b"p\n", 127), (b" PROGRAM \n", 127), (b"\n", 1),
+                         (b"no\n", 1), (b"\x04", 1), (b"\x03", 130)]:
+        prompt(answer, code)
+    prompt(b"\n", 1, "é\x1b[31m")
+    (root / "gti").symlink_to("/bin/true")
+    cli(["gti"], 127, path="")
+    (root / "gti").unlink()
+    (root / "blocked").touch()
+    cli(["blocked"], 126)
+    for name in ("修一下", "a b", "中文", os.fsdecode(b"x\xff")):
+        file = root / name
+        file.symlink_to("/bin/true")
+        cli([name], 0)
+        cli([file], 0)
+        if name == "修一下":
+            cli([name], 0, path=":/bin")
+        file.unlink()
+    cli([request], 0, task=request)
+    cli(["-a", "检查状态"], 0, task="检查状态")
+    for answer in (b"a\n", b" Agent \n"):
+        prompt(answer, 0, send=True)
+
+
+def shell_isolation():
+    # Linux IN_ACCESS detects reads even if parsing fails before any HTTP call.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    version = "1" * 32
+    slot = config.parent / f"credential-chosen-{version}"
+    slot.touch(mode=0o600)
+    slot.write_text("fake-secret")
+    config.write_text("version=2\n[agent]\nprovider='chosen'\nmodel='fixture'\n"
+                      "[providers.chosen]\nprotocol='openai-chat'\n"
+                      f"base_url='http://{host}/v1/'\ncredential='file:{version}'\n")
+    watch = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    assert watch >= 0
+    try:
+        ids = {libc.inotify_add_watch(watch, os.fsencode(p), 0x21) for p in (config, slot)}
+        assert -1 not in ids and len(ids) == 2
+        router_cases(watch)
+        for name in ("@probe", "@@help"):
+            fake = root / name
+            fake.write_text('#!/bin/sh\nprintf "%s\\0" "$@"\n')
+            fake.chmod(0o700)
+        (root / "one.s5").touch()
+        script = "export OLDPWD; cd .; cd - >back; PATH= true ~ &&\nfalse || : ~/x; export TEST=~/x\n"
+        script += "A=1; export B=2; unset B; C=3 @probe zero >capture\n# ignore @\n@probe one; @@help two &&\n@probe three |\n@@help four\n"
+        script += "true &&\n@probe *.s5; false && @probe missing*; true\n"
+        script += "alias ax=@probe bx=@@help\nax alias &&\nbx local\nunalias -a\n"
+        script += "if true; then\n@probe block\n@@help branch\nfi\n"
+        script += "A=$(@probe inside >inner; @@help local >outer)\n"
+        for args, data, expected in [
+                (["@probe", "*.s5"], b"", b"*.s5\0"),
+                (["@probe", ";", "#", "~", ":"], b"", b";\0#\0~\0:\0"),
+                (["-c", script], b"", b"one\0two\0four\0one.s5\0alias\0local\0block\0branch\0"),
+                ([], script.encode(), b"one\0two\0four\0one.s5\0alias\0local\0block\0branch\0")]:
+            result = subprocess.run([RUSH, *args], cwd=root, env=dict(env, PATH=str(root)),
+                                    input=data, capture_output=True, timeout=3)
+            assert (result.returncode, result.stdout, result.stderr) == (0, expected, b""), result
+        blocks = ("if true; then @probe pipe; fi | /bin/cat\n"
+                  "for x in bg; do @@help $x; done &\n/bin/sleep 0.2")
+        result = subprocess.run([RUSH, "-c", blocks], cwd=root, env=dict(env, PATH=str(root)),
+                                capture_output=True, timeout=3)
+        assert result.returncode == 0 and result.stdout == b"pipe\0bg\0", result
+        assert (root / "inner").read_bytes() == b"inside\0"
+        assert (root / "outer").read_bytes() == b"local\0"
+        assert not select.select([listener, watch], [], [], 0)[0]
+        with task(multi="file") as (proc, conn):
+            conn.sendall(HEAD + FIRST + END)
+            check(proc, 0, "首".encode())
+        import struct
+        assert {wd for wd, _, _, _ in struct.iter_unpack("iIII", os.read(watch, 4096))} == ids
+    finally:
+        os.close(watch)
+
+
 def exercise():
+    missing = subprocess.run([RUSH, "帮我添加清华的软件源"], cwd=root, env=env,
+                             capture_output=True, timeout=3)
+    assert missing.returncode == 1 and not missing.stdout and b"config.toml" in missing.stderr
+    shell_isolation()
     with task() as (proc, conn):
         proc.stdout.close()
         assert proc.wait(timeout=2) == 1

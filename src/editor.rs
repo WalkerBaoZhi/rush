@@ -76,6 +76,7 @@ impl Drop for Editing {
 
 pub struct Editor {
     settings: Settings,
+    pub theme_color: bool,
     pub history: History,
 }
 
@@ -156,9 +157,13 @@ fn indicator(out: &mut impl Write, mode: Prefix, model: &str, color: bool) -> io
 impl Editor {
     pub fn new() -> Self {
         let mut settings = Settings::load();
-        settings.highlight &= env::var_os("NO_COLOR").is_none();
+        settings.highlight &= crate::paths::var_os("NO_COLOR").is_none();
         let history = History::new(&settings);
-        Self { settings, history }
+        Self {
+            settings,
+            history,
+            theme_color: true,
+        }
     }
 
     pub fn read(
@@ -167,13 +172,14 @@ impl Editor {
         session: &mut Session,
         prompt: &str,
     ) -> io::Result<Input> {
-        let ui = crate::agent::settings::Ui::load();
-        let color = self.settings.highlight && ui.color;
+        let shell_color = self.settings.highlight && self.theme_color;
+        let mut color = shell_color;
         let mut editing = Editing::begin()?;
         let mut out = io::stderr().lock();
         let primary = prompt == "rush> ";
         let mut mode = Prefix::Shell;
         let mut model = String::new();
+        let mut previewed = false;
         if primary {
             indicator(&mut out, mode, &model, color)?;
         }
@@ -186,6 +192,9 @@ impl Editor {
         let mut escape = Vec::new();
         let stdin = io::stdin();
         loop {
+            if terminal::closing() {
+                return Ok(Input::Eof);
+            }
             session.jobs.refresh();
             if terminal::interrupted() {
                 writeln!(out, "^C")?;
@@ -249,8 +258,14 @@ impl Editor {
                     }
                     writeln!(out)?;
                     if primary && line == b"@@" {
-                        let choice =
-                            menu::management(reader, &mut out, color, ui.en, &mut session.jobs);
+                        let ui = crate::agent::settings::Ui::load();
+                        let choice = menu::management(
+                            reader,
+                            &mut out,
+                            self.settings.highlight && ui.color,
+                            ui.en,
+                            &mut session.jobs,
+                        );
                         editing.finish()?;
                         return choice;
                     }
@@ -300,9 +315,12 @@ impl Editor {
                 {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         let matches = if primary && mode == Prefix::Config {
+                            if !text.starts_with("@@f") && text.contains(' ') {
+                                session.observe_config();
+                            }
                             completion::candidates(text, session)
                         } else {
-                            candidates(text)
+                            candidates(text, session)
                         };
                         if let [suffix] = matches.as_slice() {
                             line.extend_from_slice(suffix.as_bytes());
@@ -328,10 +346,21 @@ impl Editor {
                 {
                     mode = Prefix::Agent(Mode::Ask);
                 }
-                if previous != mode {
+                // 单个 @ 仍可能变成离线 @@ 命令，不能预读 Agent 配置。
+                let preview_needed = matches!(mode, Prefix::Agent(_))
+                    && !previewed
+                    && (line.len() > 1 || previous == Prefix::Config || backtab);
+                if previous != mode || preview_needed {
                     if !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
-                    } else if !matches!(previous, Prefix::Agent(_)) {
+                        session.preview = None;
+                        previewed = false;
+                        color = mode == Prefix::Shell && shell_color;
+                    } else if preview_needed {
+                        previewed = true;
+                        session.observe_config();
+                        let ui = crate::agent::settings::Ui::load();
+                        color = self.settings.highlight && ui.color;
                         let preview = session.preview_model();
                         model = if !ui.model {
                             String::new()
@@ -351,6 +380,12 @@ impl Editor {
                                 },
                             )
                         };
+                    }
+                    if matches!(mode, Prefix::Agent(_)) && !previewed {
+                        color = false;
+                    }
+                    if backtab && !preview_needed && previewed {
+                        session.observe_config();
                     }
                     indicator(&mut out, mode, &model, color)?;
                 }
@@ -523,27 +558,42 @@ fn empty_redraw_writes_prompt_and_cursor_together() {
     assert_eq!(out.0, [b"\r\x1b[2Krush> \r\x1b[6C"]);
 }
 
-fn candidates(text: &str) -> Vec<String> {
+fn candidates(text: &str, session: &Session) -> Vec<String> {
     let token = text
-        .rsplit([' ', '|', '&', '<', '>'])
+        .rsplit([' ', ';', '|', '&', '<', '>'])
         .next()
         .unwrap_or_default();
     if token.is_empty() || token.contains(['\\', '\'', '"', '$']) {
         return Vec::new();
     }
     let prefix = text.strip_suffix(token).unwrap_or_default().trim_end();
-    let command = (prefix.is_empty() || prefix.ends_with(['|', '&'])) && !token.contains('/');
+    let command = (prefix.is_empty() || prefix.ends_with([';', '|', '&'])) && !token.contains('/');
     let mut options = std::collections::BTreeSet::new();
     let (dir, base) = token.rsplit_once('/').map_or((".", token), |(d, b)| {
         (if d.is_empty() { "/" } else { d }, b)
     });
     let dirs = if command {
-        for name in ["cd", "pwd", "exit", "jobs", "fg", "bg"] {
+        options.extend(
+            crate::functions::names()
+                .into_iter()
+                .filter(|n| n.starts_with(base)),
+        );
+        for name in session
+            .aliases
+            .names()
+            .filter(|n| n.starts_with(base) && !n.chars().any(char::is_control))
+        {
+            options.insert(name.to_owned());
+        }
+        for name in [
+            "cd", "pwd", "exit", "jobs", "fg", "bg", "alias", "unalias", "export", "unset", "true",
+            "false", ":",
+        ] {
             if name.starts_with(base) {
                 options.insert(name.to_string());
             }
         }
-        env::split_paths(&env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into()))
+        env::split_paths(&session.environment.path())
             .map(|dir| {
                 if dir.as_os_str().is_empty() {
                     ".".into()

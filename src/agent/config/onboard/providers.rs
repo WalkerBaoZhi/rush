@@ -151,6 +151,7 @@ impl Wizard<'_> {
                         return Err(RETRY.into());
                     }
                     if self.session.selection.take().is_some() {
+                        self.session.jobs.expire_internal();
                         println!("已清除会话临时覆盖，恢复持久默认 {name}");
                     } else {
                         println!("{name} 已是持久默认提供商");

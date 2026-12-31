@@ -208,6 +208,7 @@ impl Job {
 
 #[derive(Default)]
 pub struct Jobs {
+    pub grants: Vec<String>,
     pub completed: Option<crate::relocation::Channel>,
     pub tty: bool,
     pub interruption: Option<crate::shell::Outcome>,
@@ -217,7 +218,16 @@ pub struct Jobs {
 
 impl Jobs {
     // 已停止或转入后台的内部作业仍持有 fork 时的配置、授权和私有描述符。
+    pub fn invalidate_directory(&mut self) {
+        self.grants.clear();
+        for job in self.entries.values() {
+            if let Some(c) = &job.directory {
+                c.invalidate()
+            }
+        }
+    }
     pub fn expire_internal(&mut self) {
+        self.grants.clear();
         self.refresh();
         self.entries.retain(|_, job| {
             if job.internal {

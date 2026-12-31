@@ -318,6 +318,15 @@ pub(in crate::agent) fn sensitive(text: &str) -> bool {
     .any(|s| lower.contains(s))
 }
 
+fn auth_program(program: &str) -> bool {
+    let denied = |path: &Path| {
+        matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("sudo" | "su" | "doas" | "pkexec" | "passwd" | "login" | "runuser")
+        )
+    };
+    denied(Path::new(program)) || std::fs::canonicalize(program).is_ok_and(|p| denied(&p))
+}
 impl Call {
     #[cfg(test)]
     fn parse(root: &Path, allowed: &[&str], name: &str, raw: &str) -> Result<Self, End> {
@@ -365,13 +374,16 @@ impl Call {
                 args,
                 stdin_file,
             } if Path::new(program).is_absolute()
-                && !program.contains('\0')
-                && !args.iter().any(|a| a.contains('\0'))
-                && (full
-                    || permissions::supported(
+                && !program.contains(char::is_control)
+                && !args.iter().any(|s| s.contains(char::is_control))
+                && (if full {
+                    !auth_program(program)
+                } else {
+                    permissions::supported(
                         program,
                         &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                    )) =>
+                    )
+                }) =>
             {
                 stdin_file.as_mut()
             }
@@ -672,7 +684,7 @@ pub(in crate::agent) fn run(
     permissions: Permissions,
     facts: &mut Facts,
     context: Option<&crate::relocation::Interactive>,
-) -> Result<String, End> {
+) -> Result<(String, Gate), End> {
     let scope = Scope::new(task);
     let listing = requires_listing(task);
     let full = permissions.mode == Mode::Full;
@@ -717,6 +729,7 @@ pub(in crate::agent) fn run(
     ];
 
     let mut gate = Gate::configured(permissions);
+    gate.begin(context)?;
     let mut approved_sources = Vec::new();
     let mut seen = HashSet::new();
     let mut evidence = Evidence::default();
@@ -822,7 +835,7 @@ pub(in crate::agent) fn run(
                 if let (Some(ctx), Some(request)) = (context, &pending) {
                     ctx.channel.send(request).map_err(|_| End::Failed)?;
                 }
-                return Ok(text);
+                return Ok((text, gate));
             }
             Turn::Calls(c) => c,
         };
@@ -880,6 +893,22 @@ pub(in crate::agent) fn run(
                 return Err(End::Unverified);
             }
             evidence.verify(&ws, facts)?;
+            let targets = match &call.tool {
+                Tool::SessionContext(_) => vec![],
+                Tool::ReadFile { path, .. }
+                | Tool::SearchText { path, .. }
+                | Tool::ReplaceText { path, .. }
+                | Tool::ChangeDirectory { path } => vec![path.clone()],
+                Tool::RunCommand {
+                    program,
+                    stdin_file,
+                    ..
+                } => std::iter::once(program.clone())
+                    .chain(stdin_file.clone())
+                    .chain((program == "/usr/bin/ls").then(|| ".".to_owned()))
+                    .collect(),
+            };
+            gate.bind(&call.raw, targets);
             gate.select(match &call.tool {
                 Tool::SessionContext(r) => r.rule(),
                 _ => &call.name,
@@ -986,6 +1015,7 @@ pub(in crate::agent) fn run(
                 |_| Ok(()),
             )
             .inspect_err(|_| {
+                let _ = evidence.verify(&ws, facts);
                 facts.0.push(Fact {
                     action: "外发",
                     target: endpoint.clone(),
@@ -1170,4 +1200,16 @@ fn directory_parameters() {
         assert!(parse(&json!({"path":path}).to_string()).is_err());
     }
     assert!(parse(r#"{"path":"子 目录"}"#).is_ok());
+}
+
+#[test]
+fn full_rejects_authentication_and_invalid_arguments() {
+    for raw in [
+        r#"{"program":"/usr/bin/sudo","args":["-S"]}"#,
+        r#"{"program":"/bin/su","args":[]}"#,
+        r#"{"program":"/bin/echo","args":["\u001b"]}"#,
+        r#"{"program":"/bin/echo","args":[],"args":[]}"#,
+    ] {
+        assert!(Call::parse_for(Path::new("/"), &[], "run_command", raw, true).is_err());
+    }
 }

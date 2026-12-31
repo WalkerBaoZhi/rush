@@ -637,6 +637,7 @@ impl Session {
                 job.directory = Some(parent);
                 Some(crate::relocation::Interactive {
                     snapshot: self.context.clone(),
+                    grants: self.jobs.grants.clone(),
                     channel,
                 })
             } else {
@@ -1016,6 +1017,7 @@ fn block_exit_restores_streams() -> io::Result<()> {
 #[test]
 fn export_invalidates_pending_and_completed_context() {
     let mut session = Session::default();
+    session.jobs.grants.push("fixture".into());
     session.context.begin(b"false");
     session.context.finish(1);
     assert_eq!(
@@ -1027,6 +1029,7 @@ fn export_invalidates_pending_and_completed_context() {
     next.set(OsStr::new("RUSH_TEST_EXPORT_R2"), "updated".into(), true)
         .unwrap();
     session.commit_environment(next);
+    assert!(session.jobs.grants.is_empty());
     session.context.finish(0);
     assert_eq!(
         session.context.history(5, |_| false).unwrap()["recent_commands"],

@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import termios
+import tomllib
 
 
 def event(delta, finish):
@@ -587,3 +588,80 @@ fallback="deny"
                 assert b'isolated' in run(b'inspect_state\n')
                 idle()
         os.close(fd)
+
+        # The parent owns session grants. A remembered scope survives shell exit.
+        cfg.write_text(base)
+        forbidden = []
+        def scope_round(scope=None, repeat=False, conflict=False, full=False):
+            os.write(run.fd, b'@inspect\n')
+            request(proposal(name, scope='directory'))
+            if scope:
+                buf = b''
+                while not (match := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
+                    assert select.select([run.fd], [], [], 3)[0], buf
+                    buf += os.read(run.fd, 4096)
+                assert b'clear-session' in buf and b'forget-workspace' in buf, buf
+                assert "yes 仅本次，task 到任务结束，session 到退出".encode() in buf, buf
+                if not full:
+                    assert b"remember" in buf, buf
+                if full:
+                    assert b'remember' not in buf and '已达上限'.encode() in buf, buf
+                os.write(run.fd, match[0].replace(b'\r', b'').replace(b'yes', scope))
+            if repeat:
+                again = dict(call, id='again', function=dict(name=name, arguments='{"scope": "directory"}'))
+                request(event(dict(tool_calls=[again]), 'tool_calls'))
+            if conflict:
+                def update():
+                    cfg.write_text(base + '# concurrent edit\n')
+                    return answer
+                request(update)
+                output = run()
+                assert any(msg.encode() in output for msg in ('任务已取消', '并发冲突')), output
+                assert cfg.read_text() == base + '# concurrent edit\n'
+                return
+            request(answer)
+            assert b'finished' in run()
+
+        for count in (128, 127):
+            keys = [f'{i:064x}' for i in range(count)]
+            original = base + '[permissions]\ngrants=' + json.dumps(keys) + '\n'
+            cfg.write_text(original)
+            with shell('dumb') as run:
+                run()
+                if count == 128:
+                    scope_round(b'yes', full=True)
+                    assert cfg.read_text() == original
+                else:
+                    scope_round(b'remember')
+                    assert len(tomllib.loads(cfg.read_text())['permissions']['grants']) == 128
+                    assert b"result:0" in run(b"probe $?\n")
+        with shell("dumb") as run:
+            run()
+            scope_round()
+        cfg.write_text(base)
+        with shell('dumb') as run:
+            run()
+            scope_round(b'yes')
+            scope_round(b'task', True)
+            scope_round(b'session')
+            scope_round()
+            run(b'@@permissions clear-session\n')
+            scope_round(b'remember')
+            assert b"result:0" in run(b"probe $?\n")
+            assert 'grants' in cfg.read_text()
+        with shell('dumb') as run:
+            run()
+            scope_round()
+            run(b'@@permissions forget-workspace\n', prompt=b'[yes/N] > ')
+            run(b'yes\n')
+            assert 'grants' not in cfg.read_text()
+            scope_round(b'yes')
+
+            scope_round(b'session')
+            run(b'cd sub\n')
+            run(b'cd -\n')
+            scope_round(b'session')
+            assert b'clear-session' in run(b'@@permissions show\n')
+        with shell('dumb') as run:
+            run()
+            scope_round(b'remember', conflict=True)

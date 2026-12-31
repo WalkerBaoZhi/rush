@@ -1,4 +1,5 @@
 //! B2 前台审批。动作由本地构造，模型不能指定策略或审批号。
+mod grants;
 use super::{
     Control, End, Mode,
     permissions::{Fallback, Permissions},
@@ -123,6 +124,7 @@ impl Action<'_> {
 
 #[derive(Default)]
 pub(super) struct Gate {
+    grants: grants::Grants,
     // 只保留本地编号（位置从 1 开始）、策略和授权结果，不留参数或正文。
     log: Vec<(Policy, bool)>,
     permissions: Permissions,
@@ -148,18 +150,28 @@ impl Gate {
     pub(super) fn denied(&self, tool: &str) -> bool {
         self.permissions.auto.deny.iter().any(|x| x == tool)
     }
-    fn decide(&self, action: Action<'_>, ctl: &Control<'_>) -> Policy {
-        let initial = action.policy();
-        if initial == Policy::Deny
+    fn blocked(&self, action: Action<'_>) -> bool {
+        action.policy() == Policy::Deny
             || self.denied(&self.tool)
             || (matches!(action, Action::Send { .. }) && self.denied("send_results"))
-        {
+    }
+    fn decide(&self, action: Action<'_>, ctl: &Control<'_>) -> Policy {
+        let initial = action.policy();
+        if self.blocked(action) {
             return Policy::Deny;
         }
-        if self.full() {
+        let sensitive_send = matches!(action, Action::Send { .. })
+            && matches!(
+                self.tool.as_str(),
+                "session_context" | "session_last" | "session_history"
+            );
+        if self.full() && !sensitive_send {
             return Policy::Allow;
         }
-        if self.permissions.mode == Mode::Ask {
+        if self.permissions.mode == Mode::Ask || self.full() {
+            if self.granted(action) {
+                return Policy::Allow;
+            }
             return initial;
         }
         let r = &self.permissions.auto;
@@ -189,16 +201,33 @@ impl Gate {
         if self.denied(name) {
             return Policy::Deny;
         }
-        if matched && allowed {
+        if (matched && allowed) || self.granted(action) {
             return Policy::Allow;
         }
-        if matched
-            && !matches!(self.tool.as_str(),"session_context"|"session_last"|"session_history"|"change_directory") // Context can only go to the approved primary endpoint.
+        self.dispatch(
+            action,
+            ctl,
+            name,
+            matched && !sensitive_send && self.tool != "change_directory",
+        )
+    }
+
+    // Only auto reaches this point. The reviewer has no authority to extend
+    // the execution boundary or grant access to session context.
+    fn dispatch(
+        &self,
+        action: Action<'_>,
+        ctl: &Control<'_>,
+        name: &str,
+        reviewable: bool,
+    ) -> Policy {
+        let r = &self.permissions.auto;
+        if reviewable
             && let Some(reviewer) = &r.reviewer
             && reviewer.actions.iter().any(|s| s == name)
         {
             let preview = action.preview();
-            if preview.len() <= 2048
+            if preview.len() <= ACTION_LIMIT
                 && let Some(allow) = reviewer.review(ctl, &preview)
             {
                 return if allow { Policy::Allow } else { Policy::Deny };
@@ -221,6 +250,14 @@ impl Gate {
         if let Some(end) = control.stopped() {
             return Err(end);
         }
+        if !self.active() {
+            return Err(End::ToolRejected);
+        }
+        let snapshot = if self.blocked(action) {
+            None
+        } else {
+            self.key(action)
+        };
         let policy = self.decide(action, control);
         let number = self.log.len() + 1;
         self.log.push((policy, false));
@@ -230,7 +267,10 @@ impl Gate {
         let allowed = match policy {
             Policy::Allow => true,
             Policy::Deny => false,
-            Policy::Ask => ask(number, &action.preview()),
+            Policy::Ask => match snapshot.clone() {
+                Some(key) => self.request(control, number, action, key),
+                None => ask(number, &action.preview()),
+            },
         };
         if let Some(end) = control.stopped() {
             return Err(end);
@@ -245,11 +285,11 @@ impl Gate {
             };
             let _ = writeln!(out, "rush: #{number} {kind} {policy:?} approved={allowed}");
         }
-        if !allowed {
+        if !allowed || !self.active() || snapshot != self.key(action) {
             return Err(End::ToolRejected);
         }
         self.log[number - 1].1 = true;
-        // 不返回可缓存的许可，直接消费本次预览对应的不可变动作。
+        // 复用也只执行本次重新构造的不可变动作。
         execute(action)
     }
 }
@@ -282,10 +322,15 @@ fn foreground(tty: &File) -> nix::Result<bool> {
 // 只读取控制终端。随机挑战防止预输入、跨任务重播和模型猜测下一动作号。
 #[derive(PartialEq)]
 pub(super) enum Answer {
+    Task,
+    Session,
+    Remember,
     Yes,
     Ask,
     Cancel,
 }
+const ACTION_LIMIT: usize = 2048;
+
 pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
     challenge(control, number, preview, false).map(|s| s == Answer::Yes)
 }
@@ -296,7 +341,20 @@ pub(super) fn challenge(
     preview: &str,
     switch: bool,
 ) -> Option<Answer> {
-    let limit = if switch { 16 * 1024 } else { 2048 };
+    scoped_challenge(control, number, preview, switch, false)
+}
+fn scoped_challenge(
+    control: &Control<'_>,
+    number: usize,
+    preview: &str,
+    switch: bool,
+    scoped: bool,
+) -> Option<Answer> {
+    let limit = if switch || scoped {
+        16 * 1024
+    } else {
+        ACTION_LIMIT
+    };
     if preview.len() > limit || control.deadline.is_none() {
         return None;
     }
@@ -366,6 +424,18 @@ pub(super) fn challenge(
             if let Some(n) = received {
                 return Some(if line.get(..n) == Some(answer.as_bytes()) {
                     Answer::Yes
+                } else if scoped
+                    && line.get(..n) == Some(answer.replacen("yes", "task", 1).as_bytes())
+                {
+                    Answer::Task
+                } else if scoped
+                    && line.get(..n) == Some(answer.replacen("yes", "session", 1).as_bytes())
+                {
+                    Answer::Session
+                } else if scoped
+                    && line.get(..n) == Some(answer.replacen("yes", "remember", 1).as_bytes())
+                {
+                    Answer::Remember
                 } else if switch && line.get(..n) == Some(manual.as_bytes()) {
                     Answer::Ask
                 } else {
@@ -584,7 +654,7 @@ fn session_result_requires_explicit_grant() {
     gate.permissions.bound = false;
     assert_eq!(gate.decide(send, &ctl), Policy::Deny);
     gate.permissions.mode = Mode::Full;
-    assert_eq!(gate.decide(send, &ctl), Policy::Allow);
+    assert_eq!(gate.decide(send, &ctl), Policy::Ask);
     for deny in ["session_context", "send_results"] {
         gate.permissions.auto.deny = vec![deny.into()];
         assert_eq!(gate.decide(send, &ctl), Policy::Deny);

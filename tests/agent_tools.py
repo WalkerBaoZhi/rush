@@ -130,6 +130,19 @@ def run(case, root, listener, env):
     answer = event(dict(content='verified', reasoning_content='hidden-answer', tool_calls=[]), 'stop') + DONE
     responses = [calls(read, search), calls(edit), calls(count), answer]
     history = [[('r', '[[1,"helo"]]'), ('s', '[[1,"helo"]]')], [('e', 'replaced')], [('c', '6')]]
+    size = {'preview_limit': 2048, 'preview_over': 2500}.get(case)
+    if size:
+        task = f"阅读{file}，修正拼写"
+        template = f'替换 目录="{root}" 文件="test.in"\n- "helo\\n{{0}}"\n+ "{{1}}\\n{{0}}"\n提交后回读并逐字节核对'
+        pairs, extra = divmod(size - len(template.format('', 'hello').encode()), 2)
+        padding = 'x' * pairs
+        replacement = 'hello' + '!' * extra
+        before += padding.encode()
+        file.write_bytes(before)
+        preview = template.format(padding, replacement).encode()
+        edit[2]['new'] = replacement
+        responses = [calls(read), calls(edit), answer]
+        history = [history[0][:1], history[1]]
     if case == "ok":
         responses[0] = calls(read)
         history[0] = history[0][:1]
@@ -162,6 +175,7 @@ def run(case, root, listener, env):
     elif case in REJECT:
         responses[0] = REJECT[case] + responses[0]
     requests, approvals, status = {
+        'preview_limit': (3, 3, 0), 'preview_over': (2, 1, 1),
         **dict.fromkeys(REJECT, (1, 0, 1)), 'extra_key': (1, 0, 1), 'pinned': (1, 2, 1),
         **dict.fromkeys(('trim', 'deepseek', 'gemini', 'router'), (4, 6, 0)),
         'marker': (2, 1, 1), 'exact': (7, 7, 0), 'exhausted': (7, 7, 1),
@@ -172,7 +186,7 @@ def run(case, root, listener, env):
         'override': (4, 6, 0), 'full': (4, 1, 0), 'remembered': (4, 0, 0),
         'untrusted_full': (4, 1, 0),
         'deny_full': (0, 1, 1), 'full_no_tty': (0, 0, 1), 'invalid': (0, 0, 1),
-        'ok': (4, 5, 0), 'interrupt': (2, 4, 130), 'stale': (3, 5, 1), 'pipe': (3, 5, 1), 'late': (4, 6, 1), 'deny': (1, 1, 1), 'cancel': (1, 1, 130),
+        'ok': (4, 5, 0), 'interrupt': (2, 4, 130), 'stale': (3, 5, 1), 'pipe': (3, 5, 1), 'late': (3, 6, 1), 'deny': (1, 1, 1), 'cancel': (1, 1, 130),
         'replay': (2, 2, 1), 'deny_write': (2, 3, 1), 'deny_command': (3, 5, 1),
         'no_tty': (1, 0, 1), 'early': (1, 0, 1), 'key': (1, 0, 1),
         'sensitive': (1, 0, 1), 'partial': (3, 4, 1), 'truncated': (1, 0, 1), 'extra': (1, 0, 1), 'duplicate': (1, 0, 1),
@@ -265,13 +279,22 @@ def run(case, root, listener, env):
                 'partial': ['已验证 替换', '已替换并回读'],
                 'interrupt': ['已验证 替换', '取消不会回滚', '任务已取消'],
                 'pipe': ['输出管道已关闭', '提议（未执行） 命令', '已验证 替换'],
-                'stale': ['失败 命令', '未验证 替换'],
+                'stale': ['拒绝 命令', '未验证 替换'],
             }
             for label in labels.get(case, []):
                 assert label.encode() in buf.split('动作事实'.encode())[-1], (case, label, buf[-300:])
             assert not list(root.glob('.rush-*'))
             assert reviewed == int(case.startswith("review_")), case
             actual = (step, answered, os.waitstatus_to_exitcode(result))
+            if size:
+                assert (preview in buf.replace(b'\r', b'')) == (size <= 2048), (case, actual, buf.decode()[-450:])
+                if size == 2048:
+                    url = f'http://127.0.0.1:{listener.getsockname()[1]}/v1'
+                    details = (f'接收端 "{url}" 模型 "fixture"\nyes 仅本次，task 到任务结束，'
+                               'remember 到 @@permissions forget-workspace，替换确认行首 yes，保留编号和随机码')
+                    assert preview + b'\n' + details.encode() in buf.replace(b'\r', b'')
+                assert ('替换 目录='.encode() in buf) == (size <= 2048)
+                assert file.read_bytes() == (replacement.encode() + b'\n' + padding.encode() if status == 0 else before)
             assert actual == (requests, approvals, status), (case, actual)
             if case == 'untrusted_full':
                 assert '同名确认文件不可信，本次确认不会持久化，下次仍会询问'.encode() in buf, case
@@ -279,7 +302,8 @@ def run(case, root, listener, env):
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
             expected = {'interrupt': b'hello\n', 'pipe': b'hello\n', 'stale': b'hullo\n', 'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
-            assert file.read_bytes() == (b'hello\n' if status == 0 and case not in ('exact', 'reserved', *SHARED) else expected.get(case, before)), case
+            if not size:
+                assert file.read_bytes() == (b'hello\n' if status == 0 and case not in ('exact', 'reserved', *SHARED) else expected.get(case, before)), case
             assert not select.select([listener], [], [], 0)[0]
         finally:
             if reader is not None:
@@ -300,7 +324,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
         "provider='openai-chat'\nmodel='fixture'\napi_key_env='TEST_KEY'\n"
         f"base_url='http://127.0.0.1:{sock.getsockname()[1]}/v1'\n")
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, TEST_KEY='fixture-key', PATH='/usr/bin:/bin')
-    for case in ('interrupt', 'pipe', 'stale', 'marker', 'exact', 'exhausted', 'pinned', 'trim', 'deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
+    for case in ('preview_over', 'preview_limit', 'interrupt', 'pipe', 'stale', 'marker', 'exact', 'exhausted', 'pinned', 'trim', 'deepseek', 'gemini', 'router', *REJECT, 'extra_key', 'ok', 'early', 'deny', 'cancel', 'deny_write', 'deny_command', 'late', 'no_tty',
                  'key', 'sensitive', 'partial', 'replay', 'duplicate', 'extra', 'escape', 'unlisted', 'executable', 'truncated'):
         run(case, root, sock, env)
 

@@ -140,7 +140,10 @@ impl Snapshot {
         Ok(stamp)
     }
 
-    pub(super) fn stamp(&self) -> String {
+    pub(super) fn new_file(&self) -> bool {
+        self.metadata.is_none()
+    }
+    pub(in crate::agent) fn stamp(&self) -> String {
         self.metadata
             .as_ref()
             .map(|m| super::selection::stamp(&self.original, m))

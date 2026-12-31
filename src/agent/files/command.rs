@@ -181,10 +181,13 @@ fn execute(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: fork 到 exec 之间只发起一次无指针的系统调用。保留 Rust 的
+    // SAFETY: fork 到 exec 之间只发起无指针的系统调用。保留 Rust 的
     // exec 错误管道直至 exec 成功，不分配、不加锁、不调用 Shell。
     unsafe {
         cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::syscall(
                 libc::SYS_close_range,
                 3u32,

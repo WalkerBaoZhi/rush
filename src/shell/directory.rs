@@ -21,6 +21,7 @@ impl Session {
         let Some(channel) = self.jobs.completed.take() else {
             return;
         };
+        channel.collect(self.generation, &mut self.jobs.grants);
         let result = channel
             .receive(self.generation)
             .map_err(String::from)
@@ -75,6 +76,7 @@ impl Session {
         let current = resolve(checked, || fchdir(fd), env::current_dir);
         if current.changed {
             self.generation += 1;
+            self.jobs.invalidate_directory();
             if let Some(old) = old {
                 self.environment.remember_directory(old.into_os_string());
             }

@@ -103,6 +103,10 @@ AUTO MODE - deepseek-flash / deepseek
 
 完整限额、审批挑战与提交点说明见[权限与安全边界](docs/guide.md#权限与安全边界)。
 
+## 离线本地函数
+
+开发版 v0.10 P1 可在主提示符输入 `@@fn save size`，依次填写参数 `file`、说明 `统计字节数`、正文 `/usr/bin/wc -c < "$file"`。核对路径与完整定义后输入 `yes`。随后运行 `size '中文 file'` 或 `rush -c 'size README.md'`。保存和调用均不需要模型或密钥。直接 `rush size` 仍执行外部程序。详见[本地函数](docs/guide.md#本地函数)。
+
 ## 常用命令速查
 
 ### `@@` 管理命令（仅交互主提示符，不入历史）
@@ -110,6 +114,7 @@ AUTO MODE - deepseek-flash / deepseek
 | 命令 | 作用 |
 | --- | --- |
 | `@@` / `@@help` | 打开管理菜单（增强终端）或显示本地帮助 |
+| `@@fn` / `@@functions` | `list` 列表、`show NAME` 查看、`save NAME [--from-last]` 审核保存、`remove NAME` 确认删除 |
 | `@@status` | 离线查看脱敏配置摘要与当前目标六维能力状态 |
 | `@@onboard` | 初始化或编辑提供商，验证模型列表并保存 |
 | `@@models` / `@@model` | 联网刷新并切换模型；支持 `--current`、`--recent`、`--capabilities`、`--session`、`--reset`、`--refresh` |

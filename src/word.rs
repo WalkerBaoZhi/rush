@@ -116,7 +116,10 @@ impl Word {
                             continue;
                         }
                     };
-                    self.parts.push(Part::Data { value, quoted });
+                    self.parts.push(Part::Data {
+                        value,
+                        quoted: quoted || env.parameter(&name),
+                    });
                 }
                 other => self.parts.push(other),
             }
@@ -226,7 +229,9 @@ impl Word {
                 }
                 expanded => {
                     let (value, quoted) = match expanded {
-                        Part::Variable { name, quoted } => (variable(&name, status, env), quoted),
+                        Part::Variable { name, quoted } => {
+                            (variable(&name, status, env), quoted || env.parameter(&name))
+                        }
                         Part::Data { value, quoted } => (value, quoted),
                         _ => return Err("展开错误".into()),
                     };

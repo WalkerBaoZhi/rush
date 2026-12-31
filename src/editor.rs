@@ -179,6 +179,7 @@ impl Editor {
         let primary = prompt == "rush> ";
         let mut mode = Prefix::Shell;
         let mut model = String::new();
+        let mut previewed = false;
         if primary {
             indicator(&mut out, mode, &model, color)?;
         }
@@ -314,7 +315,9 @@ impl Editor {
                 {
                     if let Ok(text) = std::str::from_utf8(&line) {
                         let matches = if primary && mode == Prefix::Config {
-                            session.observe_config();
+                            if !text.starts_with("@@f") && text.contains(' ') {
+                                session.observe_config();
+                            }
                             completion::candidates(text, session)
                         } else {
                             candidates(text, session)
@@ -343,18 +346,19 @@ impl Editor {
                 {
                     mode = Prefix::Agent(Mode::Ask);
                 }
-                if previous != mode {
-                    if mode != Prefix::Shell {
-                        session.observe_config();
-                    }
+                // 单个 @ 仍可能变成离线 @@ 命令，不能预读 Agent 配置。
+                let preview_needed = matches!(mode, Prefix::Agent(_))
+                    && !previewed
+                    && (line.len() > 1 || previous == Prefix::Config || backtab);
+                if previous != mode || preview_needed {
                     if !matches!(mode, Prefix::Agent(_)) {
                         model.clear();
-                        color = if mode == Prefix::Shell {
-                            shell_color
-                        } else {
-                            self.settings.highlight && crate::agent::settings::Ui::load().color
-                        };
-                    } else if !matches!(previous, Prefix::Agent(_)) {
+                        session.preview = None;
+                        previewed = false;
+                        color = mode == Prefix::Shell && shell_color;
+                    } else if preview_needed {
+                        previewed = true;
+                        session.observe_config();
                         let ui = crate::agent::settings::Ui::load();
                         color = self.settings.highlight && ui.color;
                         let preview = session.preview_model();
@@ -376,6 +380,12 @@ impl Editor {
                                 },
                             )
                         };
+                    }
+                    if matches!(mode, Prefix::Agent(_)) && !previewed {
+                        color = false;
+                    }
+                    if backtab && !preview_needed && previewed {
+                        session.observe_config();
                     }
                     indicator(&mut out, mode, &model, color)?;
                 }
@@ -563,6 +573,11 @@ fn candidates(text: &str, session: &Session) -> Vec<String> {
         (if d.is_empty() { "/" } else { d }, b)
     });
     let dirs = if command {
+        options.extend(
+            crate::functions::names()
+                .into_iter()
+                .filter(|n| n.starts_with(base)),
+        );
         for name in session
             .aliases
             .names()

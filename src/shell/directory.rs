@@ -78,7 +78,7 @@ impl Session {
             if let Some(old) = old {
                 self.environment.remember_directory(old.into_os_string());
             }
-            if self.environment.main_pid == std::process::id() {
+            if self.function_depth == 0 && self.environment.main_pid == std::process::id() {
                 crate::paths::install(&self.environment);
             }
         }

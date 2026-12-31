@@ -1,8 +1,10 @@
 mod command;
 mod directory;
 pub(crate) mod environment;
+mod function;
 mod substitution;
 use command::Command;
+pub(crate) use command::builtin_name;
 use environment::Environment;
 mod recent;
 use crate::agent::models::{Listing, Query, valid_id};
@@ -30,6 +32,7 @@ pub enum Outcome {
 pub struct Session {
     generation: u64,
     pub context: crate::context::Context,
+    function_depth: usize,
     depth: usize,
     nested: bool,
     capturing: bool,
@@ -574,7 +577,7 @@ impl Session {
                 job.name = "模型授权复核".into();
             } else if query.is_some() {
                 job.name = "@@models".into();
-            } else if cmd.builtin() && count == 1 && !background {
+            } else if (cmd.builtin() || cmd.function.is_some()) && count == 1 && !background {
                 let (code, exit) = self.run_stage(streams, cmd, true);
                 self.status = code;
                 return Ok(if exit {
@@ -703,8 +706,8 @@ impl Session {
         Ok(Outcome::Continue)
     }
 
-    fn run_stage(&mut self, mut streams: Streams, cmd: Command, parent: bool) -> (u8, bool) {
-        for redirect in cmd.redirects {
+    fn run_stage(&mut self, mut streams: Streams, mut cmd: Command, parent: bool) -> (u8, bool) {
+        for redirect in std::mem::take(&mut cmd.redirects) {
             if let Err(error) = streams.redirect(redirect) {
                 if parent && terminal::interrupted() {
                     self.jobs.interruption = Some(Outcome::Interrupted);
@@ -714,6 +717,14 @@ impl Session {
                 let _ = writeln!(streams.error, "rush: {error}");
                 return (1, false);
             }
+        }
+        if let Some(function) = cmd.function.take() {
+            return self
+                .call_function(function, cmd, streams, parent)
+                .unwrap_or_else(|e| {
+                    eprintln!("rush: 函数: {e}");
+                    (1, false)
+                });
         }
         if let Some(block) = cmd.block {
             if let Err(e) = streams.connect() {
@@ -805,9 +816,13 @@ impl Session {
                 (1, false)
             }
             name @ (b"jobs" | b"fg" | b"bg") => {
-                let code = self
-                    .jobs
-                    .builtin(name, args, &mut streams.output, &mut streams.error);
+                let code = self.jobs.builtin(
+                    name,
+                    args,
+                    self.function_depth > 0,
+                    &mut streams.output,
+                    &mut streams.error,
+                );
                 self.apply_directory(&mut streams.error);
                 (code, false)
             }

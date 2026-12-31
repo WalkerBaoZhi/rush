@@ -121,7 +121,7 @@ pub struct History {
     disabled: bool,
 }
 
-fn keep(line: &str) -> bool {
+pub(crate) fn keep(line: &str) -> bool {
     if line.is_empty()
         || line.starts_with('@')
         || line.contains('=')

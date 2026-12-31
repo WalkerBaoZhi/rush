@@ -811,6 +811,11 @@ fn session_context() {
 }
 
 #[test]
+fn local_functions() {
+    run_session_test("local_functions");
+}
+
+#[test]
 fn fusion_acceptance() {
     run_session_test("fusion");
 }

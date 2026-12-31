@@ -12,6 +12,7 @@ macro_rules! eprintln {
 
 mod editor;
 mod executor;
+mod functions;
 mod history;
 mod jobs;
 mod parser;
@@ -79,6 +80,7 @@ alias [名称[=简单命令] ...] 查询或定义会话别名，下一解析单�
 增强终端 @@ 打开管理菜单（输入过滤，方向键选择，Enter 确认，Esc 返回）。
 增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。
 @@settings / @@config [show | set 键 值 | reset]  本地设置语言、主题、状态栏与凭据存储偏好。
+@@fn / @@functions list | show NAME | save NAME [--from-last] | remove NAME  离线本地函数
 基础终端 @@ 或任意交互终端 @@help 查看本地帮助，@@status 查看脱敏配置。
 @@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认。
 @@doctor 检查连接和模型列表（不推理），@@doctor --full 经 yes 确认后验证推理（可能收费）。
@@ -173,6 +175,7 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
         && io::stderr().is_terminal()
         && env::var_os("TERM").is_some_and(|term| term != "dumb" && !term.is_empty()))
     .then(editor::Editor::new);
+    let mut last = None::<String>;
     let mut pending = Vec::new();
     let mut continuation = Continuation::Complete;
     'repl: while !terminal::closing() {
@@ -240,6 +243,13 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
         };
         match input {
             editor::Input::Config(line) => {
+                if matches!(
+                    line.split(u8::is_ascii_whitespace).next(),
+                    Some(b"@@fn" | b"@@functions")
+                ) {
+                    session.status = functions::manage(&line, last.as_deref());
+                    continue;
+                }
                 session.observe_config();
                 session.prune(None);
                 if matches!(
@@ -278,7 +288,10 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
             editor::Input::Agent(task, mode) => {
                 session.observe_config();
                 // 增强编辑器进入 Agent 时已有预览，切换权限模式或提交时可能使它失效。
-                if editor.is_some() && session.preview.as_ref().is_none_or(|view| !view.fresh()) {
+                if !task.is_empty()
+                    && editor.is_some()
+                    && session.preview.as_ref().is_none_or(|view| !view.fresh())
+                {
                     eprintln!("rush: {}", agent::selection::RETRY);
                     session.status = 1;
                     continue;
@@ -345,6 +358,12 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
                     && !cmd.words.iter().any(word::Word::has_substitution)
             });
         if record {
+            if let Ok(s) = std::str::from_utf8(&pending)
+                && history::keep(s)
+                && functions::safe_body(s)
+            {
+                last = Some(s.to_owned());
+            }
             session.context.begin(&pending)
         }
         let outcome = session.execute(unit);
@@ -371,7 +390,8 @@ fn read_commands(script: Option<&[u8]>) -> io::Result<u8> {
     Ok(session.status)
 }
 
-const HELP_EN: &str = "@@ / @@help  Local help. Tab completes commands in CONFIG MODE.
+const HELP_EN: &str = "@@ / @@help  Local help.
+@@fn / @@functions list | show NAME | save NAME [--from-last] | remove NAME  Offline local functions. Tab completes commands in CONFIG MODE.
 @@settings / @@config [show | set KEY VALUE | reset]  Local settings: language, theme, show_model, show_provider, credentials.store
 @@status  Local configuration summary
 @@permissions [show | mode ask|auto|full | revoke [all|instance] | reset-full]  Manage permissions offline
@@ -392,7 +412,7 @@ fn management(line: &[u8], session: &mut shell::Session, enhanced: bool) -> io::
         b"@@" | b"@@help" if agent::settings::Ui::load().en => writeln!(io::stdout(), "{HELP_EN}")?,
         b"@@" | b"@@help" => writeln!(
             io::stdout(),
-            "@@ / @@help  本地帮助\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --recent  本地查看最近使用，选择其他目标将联网验证并保存\n@@models --capabilities  本地查看模型能力，列表可见不代表工具可用\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
+            "@@ / @@help  本地帮助\n@@fn / @@functions list | show 名称 | save 名称 [--from-last] | remove 名称  离线本地函数\n@@settings / @@config [show | set 键 值 | reset]  本地设置 language、theme、show_model、show_provider、credentials.store\n增强终端 CONFIG MODE 行尾按 Tab 本地补全命令、实例和已缓存模型，不联网。completion=false 可关闭。\n@@connect [实例]（@@login）  添加连接或轮换认证，确认后联网验证\n@@disconnect [实例]（@@logout）  本地解除认证，保留实例\n@@providers  本地浏览（别名 @@provider）\n@@providers show 实例  查看详情\n@@providers use 实例 [模型ID]  联网选模并设为默认\n@@providers remove 实例  确认删除非默认提供商\n@@onboard    初始化或编辑提供商，确认后联网验证并保存\n@@status     查看本地配置摘要（不验证密钥）\n@@permissions [show]  离线审核权限，mode ask|auto|full 切换默认模式，revoke [all|实例] 撤销信任，reset-full 清除完全权限确认\n@@doctor     联网检查连接和模型列表，不推理\n@@doctor --full  另经 yes 确认后发送合成推理请求，可能收费\n@@models     联网查看模型列表（@@model 为别名）\n@@models --recent  本地查看最近使用，选择其他目标将联网验证并保存\n@@models --capabilities  本地查看模型能力，列表可见不代表工具可用\n@@models --current  本地查看当前模型\n@@models --refresh  联网刷新列表，增强终端可选择保存\n@@models ID  持久切换（可用 实例/ID）\n@@models --session ID  会话临时切换\n@@models --reset  本地恢复持久默认"
         )?,
         cmd if cmd.starts_with(b"@@permissions") => return Ok(session.permissions(cmd, enhanced)),
         cmd if cmd.starts_with(b"@@provider") => return Ok(session.providers(cmd, enhanced)),

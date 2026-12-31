@@ -1,5 +1,6 @@
 //! 显式 Agent 与只读模型发现。模型事件不能回到 Shell 解析器。
 mod permissions;
+pub(crate) mod pipe;
 pub(crate) use permissions::Mode;
 mod chat;
 pub(crate) mod models;
@@ -156,7 +157,7 @@ pub(crate) fn foreground(
         };
         config.permissions.consent = None;
     }
-    run_task(task, config, Budget::default(), context)
+    run_task(task, config, Budget::default(), context, None)
 }
 
 fn run_task(
@@ -164,6 +165,7 @@ fn run_task(
     mut config: config::Config,
     budget: Budget,
     context: Option<crate::relocation::Interactive>,
+    input: Option<pipe::Input>,
 ) -> io::Result<u8> {
     let deadline = Instant::now() + budget.network.total;
     let runtime = runtime()?;
@@ -202,6 +204,20 @@ fn run_task(
             || provider.contains_key(&permissions.instance)
         {
             return Ok(End::ToolRejected);
+        }
+        if let Some(input) = input {
+            let prompt = input.prompt(task);
+            if permissions.auto.deny.iter().any(|x| x == "send_results")
+                || provider.contains_key(&prompt)
+                || !input.approve(&control, task, &permissions, &model, &provider.endpoint()?)
+            {
+                return Ok(if CANCELLED.load(Ordering::Relaxed) {
+                    End::Cancelled
+                } else {
+                    End::ToolRejected
+                });
+            }
+            return execute(&prompt, &mut provider, &control, stdout);
         }
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
             return Ok(control.stopped().unwrap_or(end));

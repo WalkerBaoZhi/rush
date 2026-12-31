@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStringExt;
 
 #[derive(Default)]
 pub(super) struct Command {
+    pub analysis: Option<String>,
     pub function: Option<crate::functions::Definition>,
     pub prefixes: Vec<OsString>,
     pub block: Option<Box<parser::Pipeline>>,
@@ -32,6 +33,11 @@ impl Command {
         let mut hidden_program = false;
         let mut hidden_args = false;
         for word in cmd.words {
+            if cmd.agent_pipe && argv.is_empty() {
+                // 任务首词中的问号等标点不能触发文件名展开。
+                argv.push(OsString::from_vec(word.pipe_name().ok_or("无效任务")?));
+                continue;
+            }
             if argv.is_empty() {
                 if word.assigns_special() {
                     return Err("特殊变量不可赋值".into());
@@ -91,6 +97,7 @@ impl Command {
             });
         }
         Ok(Self {
+            analysis: None,
             function,
             prefixes,
             block: cmd.block,

@@ -832,7 +832,8 @@ fn run_session_test(case: &str) {
         ],
         b"",
         &[],
-        "25s",
+        // 管道验收覆盖真实的 60 秒审批超时。
+        if case == "fusion" { "90s" } else { "25s" },
     );
     assert!(
         out.status.success(),

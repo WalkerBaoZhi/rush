@@ -9,6 +9,7 @@
 > - **Independent Shell**: Raw argv execution, quoting, variables, pipelines, redirects, job control (`jobs`/`fg`/`bg`), line editing, history, highlighting, and Tab completion.
 > - **Local CLI routing**: A single natural-language argument can start the Agent. Use `rush -- PROGRAM` to force program execution.
 > - **Explicit Agent & Permissions**: Invoke via `@task` (interactive) or `rush -a TASK` (CLI) with three permission modes (`ask`, `auto`, `full`), independent outbound approval, unified budgets, bounded context trimming, and commit-point recovery reporting.
+> - **Foreground analysis (v0.10 P2)**: At the interactive prompt, use `cmd 2>&1 | @summarize | wc -l`. Rush checks up to 32 KiB and 512 lines, then requires terminal approval before sending. No tools are enabled. See [管道分析](docs/guide.md#前台管道分析).
 > - **Built-in `@@` Config TUI**: Interactive provider onboarding (`@@onboard`), switching (`@@models`), diagnostics (`@@doctor`), permissions (`@@permissions`), settings/i18n (`@@settings`), and session-isolated capability badges.
 >
 > ```sh

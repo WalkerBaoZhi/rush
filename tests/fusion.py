@@ -63,6 +63,21 @@ def ordinary(shell, server, cfg, slot):
         direct(['/bin/false'], 1)
         direct(['-c', 'probe command'], 0, b'result:command\n')
         direct([], 0, b'result:stdin\n', b'probe stdin\n')
+        program('@probe','echo ordinary')
+        direct(['-c','probe hi | @x'],127)
+        direct([],127,stdin=b'probe hi | @x\n')
+        with shell('dumb') as run:
+            run()
+            assert b'ordinary' in run(b'probe hi | @probe\n')
+            run(b'alias ax=@x\n')
+            run(b'X=@x\n')
+            for tail in (b"'@x'",b'"@x"',br'\@x',b'./@x',b'ax', b'$X', b'@@x'):
+                run(b'probe hi | '+tail+b'\n')
+                status(run,127)
+            run(b'if true; then probe hi | @x; fi\n')
+            run(b'probe $(probe hi | @x)\n')
+            run(b'probe hi |\n@x\n')
+        Path('@probe').unlink()
         install_inspector(Path.cwd(), strict=True)
         with shell() as run:
             run()
@@ -197,6 +212,7 @@ credential="file:{version}"
 ''')
         cfg.chmod(0o600)
         ordinary(shell, server, cfg, slot)
+        analysis_pipe(shell, server, cfg)
         project(shell, server)
         recovery(shell, server, cfg)
         suspended(shell, server, cfg)
@@ -292,3 +308,143 @@ fallback="deny"
                 assert b'accepted' in output and '过期'.encode() in output
                 status(run, 0)
             pwd(run, root if background else other)
+
+def analysis_pipe(shell, server, cfg):
+    master, slave = os.openpty()
+    try:
+        os.write(master, b'probe hi | @check\nexit\n')
+        result = subprocess.run([RUSH], stdin=slave, start_new_session=True,
+                                capture_output=True, timeout=3)
+        assert result.returncode == 1, result
+    finally:
+        os.close(master)
+        os.close(slave)
+    program('echo', 'echo "$@"')
+    program('@x', 'exec /bin/cat')
+    cfg.with_suffix('').write_text('history=file\n')
+    with shell() as run:
+        run()
+        run(b'echo hi | @x\n')
+        status(run, 0)
+        os.write(run.fd, b'echo hi | @check\n')
+        preview = b''
+        while not re.search(rb'yes 1 [a-f0-9]{8}\r?\n', preview):
+            preview += run(prompt=b'\n')
+        run(b'no\n')
+        status(run, 1)
+        run(b'/bin/true | @privatepipe\n')
+        status(run, 1)
+    history = Path('state/rush/history').read_bytes()
+    assert b'privatepipe' not in history and b'@check' not in history
+    assert b'echo hi | @x' in history, history
+    cfg.with_suffix('').unlink()
+    # 超过行数限制后仍持有写端，避免只验证 yes 自行收到 SIGPIPE 的情形。
+    program('linger', 'printf "' + 'x\\n' * 513 + '"; exec /bin/sleep 20')
+    program('broken', 'echo failure >&2; exit 9')
+    program('started', ': > launched; echo hi')
+    with shell('dumb') as run:
+        run()
+        saved = termios.tcgetattr(run.fd)
+        proc = Path('/proc') / str(run.pid)
+        initial = len(list((proc/'fd').iterdir()))
+        for tail in (b'@check &', b'@one | @two', b'A=b @check', b'@', b'@\xff'):
+            run(b'started | '+tail+b'\n')
+            status(run, 2)
+            assert not Path('launched').exists()
+        for data in (b'', b' ', b'x\0', b'\xff', b'pass' + b'word=hidden', b'fixture-819',
+                     b'sk-' + b'testsecret1234', b'KEY=' + b'sk-' + b'abcd1234',
+                     b'sk-' + b'proj-abc123', b'pwd' + b'=hidden',
+                     b'dbpwd' + b'=hidden', b'old pwd' + b'=hidden', b'log pwd ' + b'=hidden', b'log sk-' + b'1234567890abcdef'):
+            Path('sample').write_bytes(data)
+            output = run(b'/bin/cat sample | @check\n')
+            assert b'fixture-819' not in output and b'hidden' not in output
+            status(run, 1)
+            assert b'yes 1 ' not in output and not select.select([server], [], [], 0)[0]
+        for word, task in ((b'task-list', b'check'), (b'disk-0', b'check'),
+                           (b'risk-high', b'ask-mode'), (b'oldpwd=/tmp', b'check')):
+            os.write(run.fd, b'echo '+word+b' | @'+task+b'\n')
+            messages, preview = exchange(server, run=run)
+            assert re.search(rb'yes 1 [a-f0-9]{8}\r?\n', preview)
+            content = messages[-1]['content'].encode()
+            assert word in content and task in content
+            assert b'accepted' in run()
+            status(run, 0)
+        run(b"echo hi | @check | /bin/sh -c '/bin/sleep 0.3; /bin/cat'\nno\n")
+        result = run(b'probe $?\n')
+        assert b'result:0\r\n' in result, result
+        run(b'echo hi | @check | /usr/bin/wc -l\nno\n')
+        status(run, 0)
+        run(b'/usr/bin/yes | @check\nno\n')
+        status(run, 1)
+        run(b'linger | @check\nno\n')
+        status(run, 1)
+        run(b"linger | @check | /bin/sh -c '/bin/cat; exit 7'\nno\n")
+        status(run, 7)
+        assert not (proc/'task'/str(run.pid)/'children').read_text()
+        run(b'/bin/true | @check | /usr/bin/wc -l\n')
+        status(run, 0)
+        run(b'probe hi | @check\nno\n')
+        status(run, 1)
+        assert not select.select([server], [], [], 0)[0]
+        start = time.monotonic()
+        timeout = run(b'probe hi | @check\n', timeout=65)
+        assert b'yes 1 ' in timeout and time.monotonic() - start >= 59
+        status(run, 1)
+        assert not select.select([server], [], [], 0)[0]
+        for data, expected, cut in [(b'a'*32768,32768,False),(b'a'*32769,32768,True),
+                                     (b'x\n'*512,1024,False),(None,1024,True)]:
+            Path('sample').write_bytes(data or b'')
+            os.write(run.fd, (b'/bin/cat sample' if data else b'/usr/bin/yes x')+b' | @check\n')
+            messages, preview = exchange(server, run=run)
+            assert ('已截断' if cut else '未截断').encode() in preview
+            assert len(messages[-1]['content'].split('：\n')[-1]) == expected
+            assert b'accepted' in run()
+            status(run, 0)
+        os.write(run.fd,b'broken 2>&1 | @check more | /usr/bin/wc -l\n')
+        messages,_=exchange(server, event(dict(content='reply\n'), 'stop'), run)
+        assert 'failure' in messages[-1]['content']
+        assert b'1\r\n' in run()
+        status(run,0)
+        os.write(run.fd, b'probe hi | @check | /usr/bin/head -c 1\n')
+        exchange(server, event(dict(content='abcdef'), 'stop'), run)
+        assert b'a' in run()
+        status(run, 0)
+        os.write(run.fd,b'probe hi | @check\n')
+        exchange(server,call('run_command',program='started'),run)
+        run()
+        status(run,1)
+        assert not Path('launched').exists()
+        run(b'/usr/bin/yes | @check | /usr/bin/head -n 0\n')
+        status(run,0)
+        os.write(run.fd, b'probe hi | @check | /bin/cat\n')
+
+        def interrupt_pipe():
+            run(b'\x03')
+
+        exchange(server, interrupt_pipe, run)
+        status(run, 130)
+        os.write(run.fd,b'/bin/sleep 20 | @check | /bin/cat\n')
+        for _ in range(100):
+            if os.tcgetpgrp(run.fd)!=run.pid:
+                break
+            time.sleep(.01)
+        run(b'\x03')
+        status(run,130)
+        assert not (proc/'task'/str(run.pid)/'children').read_text()
+        assert len(list((proc/'fd').iterdir()))==initial
+        assert os.tcgetpgrp(run.fd)==run.pid and termios.tcgetattr(run.fd)==saved
+        pwd(run, Path.cwd())
+        run(b'X=parent\n')
+        os.write(run.fd, b'X=child probe ok | @check > reply\n')
+        exchange(server, run=run)
+        run()
+        assert Path('reply').read_bytes() == b'accepted'
+        assert b'result:parent' in run(b'probe $X\n')
+    original=cfg.read_text()
+    cfg.write_text(original+'\n[permissions.auto]\ndeny=["send_results"]\n')
+    with shell('dumb') as run:
+        run()
+        run(b'probe hi | @check\n')
+        status(run,1)
+    cfg.write_text(original)
+    assert not select.select([server], [], [], 0)[0]

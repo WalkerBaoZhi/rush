@@ -41,6 +41,7 @@ pub struct Session {
     pub environment: Environment,
     observed: Option<View>,
     pub history_stale: bool,
+    pub private_pipe: bool,
     records: recent::Records,
     pub status: u8,
     listing: Option<(View, Listing)>,
@@ -468,12 +469,73 @@ impl Session {
         }
     }
 
-    fn pipeline(&mut self, commands: Vec<SimpleCommand>, background: bool) -> io::Result<Outcome> {
+    fn pipeline(
+        &mut self,
+        mut commands: Vec<SimpleCommand>,
+        background: bool,
+    ) -> io::Result<Outcome> {
+        let mut found = false;
+        for cmd in commands.iter_mut().filter(|c| c.agent_pipe) {
+            let Some(raw) = cmd.words.first().and_then(crate::word::Word::pipe_name) else {
+                return Ok(self.expansion_error("无效任务".into()));
+            };
+            let name = OsStr::from_bytes(&raw);
+            if env::split_paths(&self.environment.path()).any(|dir| {
+                let path = dir.join(name);
+                match std::fs::metadata(&path) {
+                    Ok(m) => !m.is_dir(),
+                    Err(e) => {
+                        !matches!(
+                            e.raw_os_error(),
+                            Some(nix::libc::ENOENT | nix::libc::ENOTDIR | nix::libc::ENAMETOOLONG)
+                        ) || path.symlink_metadata().is_ok()
+                    }
+                }
+            }) {
+                cmd.agent_pipe = false;
+                continue;
+            }
+            // 在实际 PATH 分发后标记整行，审批拒绝也不写历史。
+            self.private_pipe = true;
+            if found
+                || background
+                || !cmd.assignments.is_empty()
+                || name.to_str().is_none()
+                || (raw == b"@" && cmd.words.len() == 1)
+                || cmd
+                    .redirects
+                    .iter()
+                    .any(|r| matches!(r, parser::Redirect::Read(_)))
+            {
+                return Ok(self.expansion_error("无效 Agent 管道".into()));
+            }
+            found = true;
+        }
+        if found && !self.jobs.tty {
+            eprintln!("rush: 管道审批需要前台控制终端");
+            self.status = 1;
+            return Ok(Outcome::Continue);
+        }
         let mut stages = Vec::with_capacity(commands.len());
         let mut total = 0;
         for mut command in commands {
+            let analysis = command.agent_pipe;
             let prepared = self.substitute(&mut command, &mut total).and_then(|last| {
                 let mut result = Command::prepare(command, self.status, &self.environment)?;
+                if analysis {
+                    let words = result
+                        .argv
+                        .iter()
+                        .map(|w| w.to_str().ok_or("任务需要 UTF-8"))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let joined = words.join(" ");
+                    let task = joined.strip_prefix('@').ok_or("无效任务")?.trim();
+                    if task.is_empty() {
+                        return Err("空任务".into());
+                    }
+                    result.analysis = Some(task.to_owned());
+                    result.hidden_program = true;
+                }
                 result.assignment_status = last;
                 Ok(result)
             });
@@ -507,13 +569,34 @@ impl Session {
         let mut report = None;
         for (index, stage) in commands.enumerate() {
             // 内部作业只能由管理入口构造，Shell argv 无法触发。
-            job.internal = !matches!(stage, Stage::Command(_));
+            let analysis = matches!(&stage, Stage::Command(c) if c.analysis.is_some());
+            job.internal |= analysis || !matches!(stage, Stage::Command(_));
             let mut wizard = None;
             let mut query = None;
             let mut review = None;
             let mut channel = None;
             let mut delivery = None;
-            if matches!(stage, Stage::Agent(..) | Stage::Models(..)) {
+            if analysis {
+                // 前段仍在启动屏障后等待，准备失败也必须回收。
+                let prepared = (|| -> io::Result<_> {
+                    self.refresh_selection()?;
+                    let view = self.selection.clone().unwrap_or_else(View::current);
+                    if !view.fresh() {
+                        return Err(io::Error::other(RETRY));
+                    }
+                    Ok((self.vault.prepare_for(&view)?, view.pipe()?))
+                })();
+                match prepared {
+                    Ok((key, pipe)) => {
+                        delivery = key;
+                        channel = Some(pipe)
+                    }
+                    Err(e) => {
+                        job.terminate();
+                        return Err(e);
+                    }
+                }
+            } else if matches!(stage, Stage::Agent(..) | Stage::Models(..)) {
                 self.refresh_selection()?;
                 let view = if let Stage::Models(v, list) = &stage {
                     query = Some(*list);
@@ -653,6 +736,13 @@ impl Session {
                             if let Some(query) = query {
                                 return crate::agent::models(delivery, &view, query);
                             }
+                            if let Some(task) = cmd.analysis {
+                                for redirect in cmd.redirects {
+                                    streams.redirect(redirect).map_err(io::Error::other)?;
+                                }
+                                streams.connect()?;
+                                return crate::agent::pipe::run(&task, delivery, &view);
+                            }
                             let args = cmd.argv.get(1..).ok_or(io::ErrorKind::InvalidInput)?;
                             return crate::run(args, |task, mode| {
                                 crate::agent::foreground(task, mode, delivery, Some(view), context)
@@ -670,6 +760,9 @@ impl Session {
                     unsafe { nix::libc::_exit(code.into()) }
                 }
                 Ok(ForkResult::Parent { child }) => {
+                    if analysis {
+                        job.mark_analysis(child);
+                    }
                     job.add(child);
                     if grouped {
                         let group = *job.group.get_or_insert(child);

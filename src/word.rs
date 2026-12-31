@@ -126,6 +126,21 @@ impl Word {
         }
     }
 
+    // 只接受源码起始的裸 @。后面的静态引用仍可用于包含空格的任务。
+    pub fn pipe_name(&self) -> Option<Vec<u8>> {
+        if !matches!(self.parts.first(),Some(Part::Bare(b)) if b.starts_with(b"@")) {
+            return None;
+        }
+        let mut name = Vec::new();
+        for part in &self.parts {
+            match part {
+                Part::Bare(b) | Part::Literal(b) => name.extend_from_slice(b),
+                _ => return None,
+            }
+        }
+        (!name.starts_with(b"@@") && !name.contains(&b'/')).then_some(name)
+    }
+
     pub fn bare(&self) -> Option<&[u8]> {
         match self.parts.as_slice() {
             [Part::Bare(text)] => Some(text),

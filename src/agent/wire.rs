@@ -104,6 +104,7 @@ pub(super) const TOTAL: usize = 2 * 1024 * 1024;
 
 #[derive(Default, Clone)]
 pub(super) struct Round {
+    pub(super) has_body: bool,
     text: String,
     calls: BTreeMap<usize, (String, String, String)>,
     pub(super) reasoning: Option<String>,
@@ -172,6 +173,13 @@ impl Decoder {
         Ok(())
     }
 
+    pub(super) fn streaming_text(&mut self) -> Option<&mut String> {
+        self.round.calls.is_empty().then_some(&mut self.round.text)
+    }
+    pub(super) fn text_done(&self) -> bool {
+        self.done && self.round.calls.is_empty()
+    }
+
     pub(super) fn finish(self) -> Result<Round, End> {
         if !self.done || !self.frames.complete() {
             return Err(End::Incomplete);
@@ -202,6 +210,8 @@ impl Decoder {
         }
         let round = &mut self.round;
         if let Some(text) = part.content {
+            // 流式发送后 text 只保留待检查的凭据前缀。
+            round.has_body |= !text.trim().is_empty();
             append(&mut round.text, &text, 512 * 1024)?;
         }
         if let Some(text) = part.reasoning_content {

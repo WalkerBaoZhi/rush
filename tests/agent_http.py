@@ -15,7 +15,9 @@ import sys
 import tempfile
 
 RUSH = os.path.abspath(sys.argv[1])
-TASK = "  测试 $HOME | touch marker  "
+TASK = "  测试 v1.1 $HOME | touch marker  "
+TEXT = "解释管道"
+BASIC_TOOLS = {"read_file", "search_text", "replace_text", "run_command"}
 HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=UTF-8\r\nConnection: close\r\n\r\n"
 
 
@@ -40,7 +42,7 @@ def read_request(conn):
 
 
 @contextmanager
-def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subprocess.PIPE, multi=False):
+def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subprocess.PIPE, multi=False, prompt=TASK, allow=False):
     header = ("version=2\n[agent]\nprovider='chosen'\nmodel='fixture'\n"
               "[providers.alt]\nprotocol='openai-chat'\nbase_url='http://127.0.0.1'\n"
               "api_key_env='UNSET'\n[providers.chosen]\nprotocol='openai-chat'\n"
@@ -55,8 +57,21 @@ def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subproce
         slot.write_text(child_env.pop('TEST_KEY'))
         header = header.replace("api_key_env='UNSET'", reference)
     config.write_text(header + f"base_url='{scheme}://{host}{path}'\n{reference}\n")
-    expected = "deadline" if command else TASK
-    proc = subprocess.Popen(command or [RUSH, "-a", TASK], cwd=root, env=child_env,
+    if allow:
+        with config.open("a") as file:
+            file.write(f"""
+[permissions]
+mode="auto"
+[permissions.auto]
+workspace="{root}"
+endpoint="http://{host}/v1/"
+model="fixture"
+commands=[["/usr/bin/ls","-1"]]
+send_results=["run_command"]
+fallback="deny"
+""")
+    expected = "deadline" if command else prompt
+    proc = subprocess.Popen(command or [RUSH, "-a", prompt], cwd=root, env=child_env,
                             stdin=subprocess.DEVNULL, stdout=stdout,
                             stderr=subprocess.STDOUT if merged else subprocess.PIPE)
     try:
@@ -65,10 +80,9 @@ def task(path="/v1/", scheme="http", command=None, merged=False, stdout=subproce
             if scheme == "http":
                 headers, body = read_request(conn)
                 assert headers[b"authorization"] == b"Bearer fake-secret"
-                assert body == {
-                    "model": "fixture", "stream": True,
-                    "messages": [{"role": "user", "content": expected}]
-                }
+                assert body["model"] == "fixture" and body["stream"]
+                assert body["messages"][-1] == {"role":"user","content":expected}
+                assert {t["function"]["name"] for t in body["tools"]} == BASIC_TOOLS
             yield proc, conn
         assert not select.select([listener], [], [], 0)[0], "unexpected replay"
     finally:
@@ -94,7 +108,7 @@ def test_command(mode):
 
 
 def full_pipe(mode):
-    with task(command=test_command(mode), merged=mode == "merged") as (proc, conn):
+    with task(prompt=TEXT, command=test_command(mode), merged=mode == "merged") as (proc, conn):
         # 缩小管道，保留读端。等待可读字节达到容量，不以固定延时推断背压。
         fd = proc.stdout.fileno()
         if mode in ("deadline", "merged"):
@@ -110,6 +124,11 @@ def full_pipe(mode):
             time.sleep(0.005)
         if mode == "resume":
             check(proc, 0, "".join(parts).encode())
+            return
+        if mode == "broken":
+            proc.stdout.close()
+            assert proc.wait(timeout=3) == 1
+            assert "输出管道已关闭".encode() in proc.stderr.read()
             return
         if mode != "deadline":
             proc.send_signal(signal.SIGINT)
@@ -144,7 +163,7 @@ def stalled_output(kind, mode):
             return flags, termios.tcgetattr(writer) if kind == "pty" else None
 
         original = state()
-        with task(command=test_command(mode), stdout=writer) as (proc, conn):
+        with task(prompt=TEXT, command=test_command(mode), stdout=writer) as (proc, conn):
             if mode == "deadline":
                 # 子进程测试框架的标题在收到请求时已经写出。
                 while select.select([reader], [], [], 0)[0]:
@@ -182,7 +201,7 @@ def stalled_output(kind, mode):
 
 
 def closed_stderr(mode):
-    with task(command=test_command(mode)) as (proc, conn):
+    with task(prompt=TEXT, command=test_command(mode)) as (proc, conn):
         # 已收到完整 POST，初始端点提示已写出。在任务结束前关闭唯一读端。
         proc.stderr.close()
         if mode == "cancel":
@@ -211,17 +230,20 @@ def controlling_terminal():
     try:
         read_until(b"rush> ")
         original = termios.tcgetattr(tty)
-        os.write(tty, b"./agent -a task\n")
+        os.write(tty, ("./agent -a " + TEXT + "\n").encode())
         with listener.accept()[0] as conn:
             conn.settimeout(3)
             read_request(conn)
             conn.sendall(HEAD + FIRST)
-            read_until("首".encode())
+            # PTY 同时携带命令回显和诊断，在恢复提示符时一起检查正文。
             assert os.tcgetpgrp(tty) != pid
             assert os.listdir(f"/proc/{pid}/task") == [str(pid)]
             os.write(tty, b"\x03")
-            read_until(b"rush> ")
-            assert conn.recv(1) == b"", "agent connection still open after Ctrl+C"
+            assert "首".encode() not in read_until(b"rush> ")
+            try:
+                assert conn.recv(1) == b"", "agent connection still open after Ctrl+C"
+            except ConnectionResetError:
+                pass  # 取消时若仍有未读响应，内核可发送 RST。
             assert os.tcgetpgrp(tty) == pid and termios.tcgetattr(tty) == original
         assert os.listdir(f"/proc/{pid}/task") == [str(pid)]
         os.write(tty, b"/bin/echo $? restored\n")
@@ -247,23 +269,21 @@ def measure():
     block = event(dict(content="a"*8192))
     for _ in range(3):
         start = time.monotonic()
-        with task() as (proc, conn):
+        with task(prompt=TEXT) as (proc, conn):
             conn.sendall(HEAD)
             stamps = []
-            for _ in range(128):
+            for _ in range(64):
                 conn.sendall(block)
-                assert select.select([proc.stdout], [], [], 2)[0]
-                assert proc.stdout.read(1) == b"a"
+                assert not select.select([proc.stdout], [], [], 0)[0]
                 stamps.append(time.monotonic())
-                assert proc.stdout.read(8191) == b"a"*8191
             peak = next(line.strip() for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines()
                         if line.startswith("VmHWM"))
             conn.sendall(END)
-            check(proc, 0)
+            check(proc, 0, b"a" * (512 * 1024))
             gaps = [b-a for a,b in zip(stamps, stamps[1:])]
-            print(len(block), 128*len(block)+len(END), peak, "first/max gap ms",
+            print(len(block), 64*len(block)+len(END), peak, "send first/max gap ms",
                   round(1000*(stamps[0]-start), 2), round(1000*max(gaps), 2))
-        with task() as (proc, conn):
+        with task(prompt=TEXT) as (proc, conn):
             start = time.monotonic()
             proc.send_signal(signal.SIGINT)
             check(proc, 130)
@@ -283,7 +303,8 @@ def router_cases(watch):
             conn.settimeout(3)
             headers, body = read_request(conn)
             assert headers[b"authorization"] == b"Bearer fake-secret"
-            assert body["messages"] == [{"role": "user", "content": task}]
+            assert body["messages"][-1:] == [{"role": "user", "content": task}]
+            assert {t["function"]["name"] for t in body["tools"]} == BASIC_TOOLS
             conn.sendall(HEAD + FIRST + END)
 
     def cli(args, code, data=b"", task=None, path=str(root)):
@@ -431,12 +452,48 @@ def shell_isolation():
         os.close(watch)
 
 
+def answer_cases():
+    failures = []
+    for prompt, content in [("列出当前目录", ""), ("解释管道", ""), ("解释管道", " \t\n")]:
+        with task(prompt=prompt) as (proc, conn):
+            conn.sendall(HEAD + event(dict(content=content)) + END)
+            out, err = proc.communicate(timeout=3)
+            if (proc.returncode != 1 or out or "未通过本地验证".encode() not in err
+                    or b"fake-secret" in err):
+                failures.append((prompt, content, proc.returncode, out, err))
+
+    for allow in (True, False):
+        with task(prompt="解释管道", allow=allow, multi=True) as (proc, conn):
+            call = dict(index=0, id="x", type="function", function=dict(
+                name="run_command", arguments=json.dumps(dict(program="/usr/bin/ls", args=["-1"]))))
+            conn.sendall(HEAD + event(dict(content="已处理")))
+            conn.sendall(event(dict(tool_calls=[call]), "tool_calls") + b"data: [DONE]\n\n")
+            conn.shutdown(socket.SHUT_WR)
+            if allow:
+                with listener.accept()[0] as follow:
+                    follow.settimeout(3)
+                    assert read_request(follow)[1]["messages"][-1]["role"] == "tool"
+                    follow.sendall(HEAD + event(dict(content="finished")) + END)
+            out, err = proc.communicate(timeout=3)
+            if (proc.returncode, out) != ((0, b"finished") if allow else (1, b"")):
+                failures.append((allow, proc.returncode, out, err))
+            if not allow:
+                assert "拒绝".encode() in err, err
+    assert not failures, failures
+
+
 def exercise():
     missing = subprocess.run([RUSH, "帮我添加清华的软件源"], cwd=root, env=env,
                              capture_output=True, timeout=3)
     assert missing.returncode == 1 and not missing.stdout and b"config.toml" in missing.stderr
     shell_isolation()
-    with task() as (proc, conn):
+    answer_cases()
+    block = event(dict(content="a" * 8192))
+    for extra in (b"", event(dict(content="b"))):
+        with task(prompt=TEXT) as (proc, conn):
+            conn.sendall(HEAD + block * 64 + extra + END)
+            check(proc, 1 if extra else 0, b"" if extra else b"a" * (512 * 1024))
+    with task(prompt=TEXT) as (proc, conn):
         proc.stdout.close()
         assert proc.wait(timeout=2) == 1
         assert conn.recv(1) == b""
@@ -463,21 +520,26 @@ def exercise():
     with task(multi="file") as (proc, conn):
         conn.sendall(HEAD + FIRST + END)
         check(proc, 0, "首".encode())
-    with task(multi="file") as (proc, conn):
+    with task(multi="file", prompt=TEXT) as (proc, conn):
         conn.sendall(HEAD + event(dict(content="fake-")) + event(dict(content="secret")) + END)
         check(proc, 1)
     with task(multi=True) as (proc, conn):
         conn.sendall(HEAD + FIRST + END)
         check(proc, 0, "首".encode())
 
-    with task("/v1/chat/completions/") as (proc, conn):
+    with task("/v1/chat/completions/", prompt=TEXT) as (proc, conn):
         split = FIRST.index("首".encode()) + 1
         conn.sendall(HEAD + b": ping\r\n\r\n" + FIRST[:split])
         conn.sendall(FIRST[split:])
-        assert select.select([proc.stdout], [], [], 3)[0]
-        assert os.read(proc.stdout.fileno(), 3) == "首".encode()
+        assert not select.select([proc.stdout], [], [], 0.1)[0]
         conn.sendall(event(dict(content="段\x1b")) + END)
-        check(proc, 0, "段\\u{1b}".encode())
+        check(proc, 0, "首段\\u{1b}".encode())
+
+    for tail, code, expected in [(END, 0, b"fake-"), (b"", 1, b"")]:
+        with task(prompt=TEXT) as (proc, conn):
+            conn.sendall(HEAD + event(dict(content="fake-")) + tail)
+            conn.shutdown(socket.SHUT_WR)
+            check(proc, code, expected)
 
     for status in [307, 401, 429, 503]:
         with task() as (proc, conn):
@@ -487,26 +549,26 @@ def exercise():
 
     tool = event({"tool_calls": [{"index": 0, "function": {"arguments": "{\"cmd\":"}}]})
     tool += event({"tool_calls": [{"index": 0, "function": {"arguments": "\"touch marker\"}"}}]})
-    with task() as (proc, conn):
+    with task(prompt=TEXT) as (proc, conn):
         conn.sendall(HEAD + b"\xef\xbb\xbf" + tool + END)
         check(proc, 1)
     for tail in [b"", b"data: private\n\n", b"data: [DONE]\n\n", tool + END,
                  event({}, "stop"), event({}, "length") + END]:
-        with task() as (proc, conn):
+        with task(prompt=TEXT) as (proc, conn):
             conn.sendall(HEAD + FIRST + tail)
             conn.shutdown(socket.SHUT_WR)
-            check(proc, 1, "首".encode())
+            check(proc, 1)
 
     for phase in ["tls", "headers", "body"]:
-        with task(scheme="https" if phase == "tls" else "http") as (proc, conn):
+        with task(prompt=TEXT, scheme="https" if phase == "tls" else "http") as (proc, conn):
             if phase == "tls":
                 assert conn.recv(4096)
             if phase == "body":
                 conn.sendall(HEAD + FIRST)
-                assert select.select([proc.stdout], [], [], 3)[0]
+                assert not select.select([proc.stdout], [], [], 0.1)[0]
             assert len(list(Path("/proc", str(proc.pid), "task").iterdir())) == 1
             proc.send_signal(signal.SIGINT)
-            check(proc, 130, "首".encode() if phase == "body" else b"")
+            check(proc, 130)
             assert conn.recv(1) == b""
     subprocess.run([RUSH, "/bin/true"], cwd=root, env=env, timeout=3, check=True)
 
@@ -537,6 +599,7 @@ with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
         exercise()
         controlling_terminal()
         full_pipe("resume")
+        full_pipe("broken")
         full_pipe("cancel")
         full_pipe("merged")
         for kind in ("socket", "pty"):

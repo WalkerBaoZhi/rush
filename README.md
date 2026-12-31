@@ -1,6 +1,6 @@
 # Rush
 
-[![Version: 0.8.0](https://img.shields.io/badge/version-0.8.0-blue.svg)](CHANGELOG.md)
+[![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-blue.svg)](CHANGELOG.md)
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](docs/guide.md#从源码构建与测试)
 
@@ -34,6 +34,14 @@ Rush 是用 Rust 编写的独立 Linux Shell，让传统 Unix 命令与受控的
 - **三种隔离权限模式**：支持 `ask`（默认逐项确认）、`auto`（精确规则 + 可选独立审查器）、`full`（显式风险确认后放行）；本地执行与结果外发独立授权。
 - **内建 `@@` 管理与配置 TUI**：支持 DeepSeek 预设与自定义 OpenAI Chat Completions 兼容端点，提供多提供商管理、多后端凭据（环境变量 / 系统密钥环 / `0600` 文件 / 会话临时值）、离线状态查看、连接诊断、权限审核、最近使用与六维模型能力展示（中英文跟随 Locale）。
 - **可控预算与可信报告**：统一管理总时长/网络/审批/命令/请求/工具预算与 `128 KiB` 有界上下文裁剪；写入按提交点报告状态，异常结束或输出管道关闭（`EPIPE`）时向 `stderr` 输出脱敏的六类动作事实清单。
+
+## 登录与脚本边界
+
+`rush -l`、`rush --login` 或带前导减号的 argv[0]（如 `-rush`）从终端进入交互模式，重定向时读取 stdin。登录不自动加载 /etc/profile、~/.profile 或 ~/.bashrc。需要的环境变量由调用方提供。可用 `rush -l -c 'echo ok'` 验证命令入口。SSH 风格的 `rush -c COMMAND` 只执行 Shell 文本，无提示符或模型请求。登录参数还允许 `-- PROGRAM [ARG...]`，例如 `rush -- -l` 强制执行名为 -l 的程序。
+
+支持引号与转义、变量和受控参数展开、重定向、管道、短路、分号、注释、作业控制、有限 glob、别名、命令替换、if、带 in 的 for、while、until、复合作业及离线本地函数。仅覆盖部分 POSIX 语法。位置参数（`$1`、`$@`、`$*`、`$#`）、省略 in 的 for、原生函数、子 Shell、命令组、case、here-doc、算术展开、反引号、独立 `**`、花括号展开、eval、source 和点命令均不支持。
+
+配置异常时可直接输入 `/bin/sh`，用 `exit` 返回。启动前设置 `TERM=dumb` 可关闭增强编辑。保留原登录 Shell 和备用终端。真实账户登录与远程 sshd 仍待复核，见[离线验收报告](docs/v10-readiness-verification-2026-12-31.md)。
 
 ## 快速开始
 

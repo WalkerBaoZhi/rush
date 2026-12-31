@@ -2304,3 +2304,49 @@ fn invalid_parameter_is_atomic() {
         );
     }
 }
+
+#[test]
+fn login_and_script_boundaries() {
+    let s = Sandbox::new();
+    s.program("-l", "echo external");
+    check(s.run(&["--", "-l"], b""), 0, b"external\n", "");
+    for flag in ["-l", "--login"] {
+        check(s.run(&[flag], b"exit 7\n"), 7, b"", "");
+        check(
+            s.run(&[flag, "-c", "pwd >/dev/null; exit 9"], b""),
+            9,
+            b"",
+            "",
+        );
+        for bad in ["-c", "-z", "task"] {
+            check(s.run(&[flag, bad], b""), 2, b"", "rush");
+        }
+    }
+    for syntax in [
+        "echo $1",
+        "echo $@",
+        "echo $*",
+        "echo $#",
+        "for x; do :; done",
+        "f(){ :; }",
+        "(:)",
+        "{ :; }",
+        "case x in x) :;; esac",
+        "cat <<EOF",
+        "echo $((1))",
+        "echo `true`",
+        "echo **",
+        "echo {a,b}",
+        "eval true",
+        "source x",
+        ". x",
+    ] {
+        check(
+            s.run(&["-l", "-c", &format!(": >marker; {syntax}")], b""),
+            2,
+            b"",
+            "rush",
+        );
+        assert!(!s.0.join("marker").exists(), "{syntax}");
+    }
+}

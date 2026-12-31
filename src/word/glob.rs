@@ -36,7 +36,7 @@ type Byte = (u8, Origin);
 #[derive(Default)]
 pub(super) struct Field(Vec<Byte>);
 impl Field {
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
         let mut braces = Vec::new();
         for (i, &byte) in self.0.iter().enumerate() {
             match byte {
@@ -55,7 +55,7 @@ impl Field {
                     if let Some((start, choice, nested)) = braces.pop()
                         && (choice || !nested && sequence(&self.0[start + 1..i]))
                     {
-                        return Err("暂不支持花括号展开".into());
+                        return Err("暂不支持花括号展开");
                     }
                 }
                 _ => {}
@@ -66,7 +66,7 @@ impl Field {
             .split(|b| b.0 == b'/')
             .any(|part| part == [(b'*', Bare); 2])
         {
-            return Err("暂不支持递归 **".into());
+            return Err("暂不支持递归 **");
         }
         Ok(())
     }

@@ -636,7 +636,7 @@ impl Session {
             {
                 job.directory = Some(parent);
                 Some(crate::relocation::Interactive {
-                    snapshot: self.context.snapshot(self.status),
+                    snapshot: self.context.clone(),
                     channel,
                 })
             } else {
@@ -1019,7 +1019,7 @@ fn export_invalidates_pending_and_completed_context() {
     session.context.begin(b"false");
     session.context.finish(1);
     assert_eq!(
-        session.context.snapshot(1)["recent_commands"][0]["status"],
+        session.context.history(5, |_| false).unwrap()["recent_commands"][0]["status"],
         1
     );
     session.context.begin(b"true");
@@ -1029,7 +1029,7 @@ fn export_invalidates_pending_and_completed_context() {
     session.commit_environment(next);
     session.context.finish(0);
     assert_eq!(
-        session.context.snapshot(0)["recent_commands"],
+        session.context.history(5, |_| false).unwrap()["recent_commands"],
         serde_json::json!([])
     );
 }

@@ -217,6 +217,11 @@ fn run_task(
             || provider.contains_key(&model)
             || provider.contains_key(&permissions.raw_endpoint)
             || provider.contains_key(&permissions.instance)
+            || permissions.auto.reviewer.as_ref().is_some_and(|r| {
+                [&r.model, &r.endpoint, &r.policy]
+                    .iter()
+                    .any(|s| provider.contains_key(s))
+            })
         {
             return Ok(End::ToolRejected);
         }
@@ -237,7 +242,8 @@ fn run_task(
         if let Err(end) = permissions.enter(&control, &provider.endpoint()?, &model) {
             return Ok(control.stopped().unwrap_or(end));
         }
-        let context = context.filter(|c| c.snapshot.is_object());
+        let context =
+            context.filter(|_| std::env::current_dir().is_ok_and(|p| p.to_str().is_some()));
         let mut facts = files::Facts::default();
         let result = match files::run(
             task,

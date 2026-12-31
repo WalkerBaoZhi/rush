@@ -3,7 +3,7 @@
 mod command;
 mod live;
 mod replace;
-pub(super) use live::{Facts, run};
+pub(super) use live::{Facts, run, sensitive};
 #[cfg(test)]
 mod task;
 

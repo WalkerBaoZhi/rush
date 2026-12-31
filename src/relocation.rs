@@ -38,7 +38,7 @@ pub struct Channel {
     socket: UnixDatagram,
 }
 pub struct Interactive {
-    pub snapshot: serde_json::Value,
+    pub snapshot: crate::context::Context,
     pub channel: Channel,
 }
 

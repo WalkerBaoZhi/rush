@@ -159,12 +159,11 @@ fi""")
         assert b'BUILD_ERROR' in run(b'./build_check\n')
         task = '修一下 ./mod_a/src.txt'
         os.write(run.fd, ('@'+task).encode()+SHIFT+b'\n')
-        first, _ = exchange(server, call('session_context'), run)
+        first, _ = exchange(server, call('session_context', scope='last'), run)
         assert first[1:] == [dict(role='user', content=task)]
         assert all(x not in first[0]['content'] for x in (str(root), 'last_status', 'build_check'))
         context, _ = result(server, run, 'session_context', call('read_file', path=FILE))
-        assert json.loads(context) == dict(cwd=str(root), last_status=1, recent_commands=[
-            dict(command='./build_check', cwd=str(root), status=1)])
+        assert json.loads(context)['last'] == dict(command='./build_check', cwd=str(root), status=1)
         read, _ = result(server, run, 'read_file', call('replace_text', path=FILE, old='helo', new='hello'))
         assert json.loads(read) == [[1, 'helo']]
         edit, prompts = result(server, run, 'replace_text',

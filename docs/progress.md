@@ -2,6 +2,15 @@
 
 更新于 2027-01-01（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## v1.1 E6 命令沙箱 · 2027-01-01
+
+- 基线 cc41d68 上 `cargo test --offline --locked command` 通过 8 个单测和 4 个集成测试。no_fallback_for_unknown_programs_or_arguments 证明清单外 wc 参数在审批前被拒，原 execute 直接 Command::new(program)，无命名空间。
+- [E6](../PLAN.MD#e6-linux-与-wsl2-通用命令沙箱) 已在本地接入 ask、auto。WSL2 Debian、Bubblewrap 0.12.0 下强制真实隔离，合成项目验证 ls -la、Git 版本和普通仓库 status --short、Python、Make 调 GCC 编译运行、无依赖 Cargo test --offline、Node 输出和 npm --offline --version。未安装 Clang，未测真实包安装、独立 Linux 主机及远程模型。
+- [测试](../src/agent/files/command/tests.rs)覆盖工作区外写、模拟密钥和 Rush 配置、Git 元数据与 hooks、宿主回环监听和 TEST-NET 地址连接失败、另起会话的 sleep 不再持有管道、超时、取消回调、截断与强制降级。未对运行中沙箱直接注入 PTY Ctrl+C。下一步补充并发挂载竞态与资源配额评估。
+- 内层 NETLINK_ROUTE 和 socket 遇到 EPERM，首轮受影响用例为 agent::tests::stalled_handshake_headers_and_total_time_are_bounded, agent::tests::full_pipe_deadline, agent::config::storage::credential_tests::private_pipe, agent::files::task::mock_endpoint, agent::tests::tls_requires_a_trusted_certificate, agent_tool_approvals_and_evidence, agent_loopback, doctor, agent_jobs, fusion_acceptance, offline_acceptance, onboard_wizard, local_functions, permissions, session_config, settings, session_context, interactive_editor。外层 `RUSH_REQUIRE_BWRAP=1 cargo test --offline --locked --workspace --no-fail-fast` 通过 126 单测、87 集成，4 个驱动 ignored。fmt、离线 Clippy -D warnings、审查脚本 9 项离线测试、diff 检查通过。仅当前 worktree，未提交、推送、创建 PR 或云审。
+- 第 1 轮 CodeArts 分诊：R1（拒绝 `/work` 等单层根路径）为有意安全边界（避免误挂 `/home`/`/etc`/`/usr`/`/tmp`），判为误报；R2（`--new-session` 导致超时/取消残留）经 WSL2 实测反证（`--unshare-all --die-with-parent` 下 `killpg` 杀死 `bwrap` 后内层 PID 1 与会话立即随命名空间销毁，心跳 `before=5 after_kill=5 after_wait=5`），判为误报；R3（medium，`/usr/local` 未只读挂载且工具描述未说明不含完整 `/etc`）确认并修复：只读挂载 `/usr/local/{bin,lib,share}` 并更新 `PATH` 与工具描述。
+- 第 2 轮 CodeArts 分诊：R1（medium，`no_fallback_for_unknown_programs_or_arguments` 设置 `sandbox::DISABLED` 后未复位）确认并以 RAII `Drop` 守卫修复（即使单线程复用测试线程也不会泄漏到 `real_workspace_sandbox`）。
+
 ## v1.1 E5 前台审批 · 2027-01-01
 
 - 基线 `bdd8b67` 的离线回环套件通过，124 个单元测试、87 个集成测试，另有 4 个隔离驱动标记 ignored。旧 [PTY 驱动](../tests/approval.py)要求匹配 `yes 1` 加八位十六进制随机数。工具、管道、信任和启动 full 沿用这个格式，权限管理的 mode full 另生成一份。其他配置确认原本只需 yes。

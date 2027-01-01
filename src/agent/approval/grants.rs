@@ -267,6 +267,7 @@ fn exact_grant_matrix() {
     gate.select("run_command");
     gate.bind("command", vec!["/usr/bin/wc".into()]);
     let cmd = Action::Command {
+        isolation: "test",
         root: ".",
         program: "/usr/bin/wc",
         args: &["-c"],
@@ -279,6 +280,7 @@ fn exact_grant_matrix() {
         ("/usr/bin/python3", &["-c"][..]),
     ] {
         assert!(!gate.granted(Action::Command {
+            isolation: "test",
             root: ".",
             program,
             args,

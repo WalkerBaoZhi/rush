@@ -60,6 +60,8 @@ test -x /bin/sh && test -x /usr/bin/openssl  # 回环 TLS 测试临时签发证�
 /usr/bin/python3 -c 'import os, socket, tomllib; os.close(os.memfd_create("b6")); s = socket.socket(); s.bind(("127.0.0.1", 0)); s.close()'
 test -x /usr/bin/timeout && test -x /usr/bin/printenv && test -x /usr/bin/mkfifo
 cargo test --workspace
+# E6 本机强制真实隔离，环境见 docs/guide.md 命令沙箱
+RUSH_REQUIRE_BWRAP=1 cargo test --offline --locked real_workspace_sandbox -- --nocapture
 
 # Git 仓库，交付前
 git diff --check

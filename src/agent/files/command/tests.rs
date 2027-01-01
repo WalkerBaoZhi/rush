@@ -74,9 +74,37 @@ fn only_approved_wc_reads_revalidated_stdin() {
 
 #[test]
 fn no_fallback_for_unknown_programs_or_arguments() {
+    struct ResetDisabled(bool);
+    impl Drop for ResetDisabled {
+        fn drop(&mut self) {
+            sandbox::DISABLED.set(self.0);
+        }
+    }
+    let _reset = ResetDisabled(sandbox::DISABLED.replace(true));
     let temp = Temp::new();
     let ws = temp.workspace(&["../x", ".env"]);
+    check_output(
+        run_command(
+            &ws,
+            &mut Gate::default(),
+            &control(),
+            wc(None),
+            |_, preview| preview.contains("受限清单降级"),
+        )
+        .unwrap(),
+        b"0\n",
+    );
     for request in [
+        Request {
+            program: "/usr/bin/touch",
+            args: &["marker"],
+            stdin_file: None,
+        },
+        Request {
+            program: "/usr/bin/sudo",
+            args: &["true"],
+            stdin_file: None,
+        },
         Request {
             program: "/bin/sh",
             args: &["-c", "touch marker"],
@@ -300,4 +328,128 @@ signal.pause()
         waitpid(None, Some(WaitPidFlag::WNOHANG)),
         Err(Errno::ECHILD)
     );
+}
+
+#[test]
+fn real_workspace_sandbox() {
+    let t = Temp::new();
+    let ws = t.workspace(&[]);
+    let ctl = control();
+    let Some(plan) = sandbox::probe(&t.0, &ws.root, &ctl, false) else {
+        assert!(
+            std::env::var_os("RUSH_REQUIRE_BWRAP").is_none(),
+            "sandbox unavailable"
+        );
+        eprintln!("skipping real bwrap");
+        return;
+    };
+    assert!(!plan.is_empty());
+    for dir in [".git/hooks", ".ssh", ".config/rush"] {
+        fs::create_dir_all(t.0.join(dir)).unwrap();
+        fs::write(t.0.join(dir).join("secret"), "private").unwrap();
+    }
+    for d in [".git/objects", ".git/refs"] {
+        fs::create_dir(t.0.join(d)).unwrap();
+    }
+    fs::write(t.0.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let outside = Temp::new();
+    let strict = std::env::var_os("RUSH_REQUIRE_BWRAP").is_some();
+    let listener = strict.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let port = listener
+        .as_ref()
+        .map_or(0, |l| l.local_addr().unwrap().port());
+    let script = format!(
+        r#"import socket,os,subprocess,pathlib
+P=pathlib.Path
+assert os.getcwd()=='/work'
+for p in ['.ssh/secret','.config/rush/secret','.git/hooks/secret','/etc/passwd']:
+ assert not P(p).exists()
+for p in ['{}/escape','.git/config','.git/hooks/secret','/usr/bin/escape']:
+ try: P(p).write_text('bad')
+ except OSError: pass
+ else: raise AssertionError(p)
+for host in ['127.0.0.1','192.0.2.1']:
+ try: socket.create_connection((host,{port}),0.2)
+ except OSError: pass
+ else: raise AssertionError(host)
+P('/tmp/cache/test').touch()
+P('ok').touch()
+subprocess.Popen(['/bin/sleep','60'],start_new_session=True)
+"#,
+        outside.0.display()
+    );
+    fs::write(t.0.join("test.py"), script).unwrap();
+    fs::write(
+        t.0.join("Makefile"),
+        "all:\n\tgcc test.c -o example\n\t./example\n",
+    )
+    .unwrap();
+    fs::write(t.0.join("test.c"), "int main(void){return 0;}").unwrap();
+    fs::write(
+        t.0.join("Cargo.toml"),
+        "[package]\nname='example'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::create_dir(t.0.join("src")).unwrap();
+    fs::write(t.0.join("src/main.rs"), "fn main(){}").unwrap();
+    for (program, args) in [
+        ("/usr/bin/python3", &["test.py"][..]),
+        ("/usr/bin/ls", &["-la"]),
+        ("/usr/bin/git", &["--version"]),
+        ("/usr/bin/git", &["status", "--short"]),
+        ("/usr/bin/make", &[]),
+        ("/opt/rust/bin/cargo", &["test", "--offline"]),
+        ("/opt/node/bin/node", &["-e", "console.log(42)"]),
+        ("/opt/node/bin/npm", &["--offline", "--version"]),
+    ] {
+        if !strict && program != "/usr/bin/ls" {
+            continue;
+        }
+        let r = run_command(
+            &ws,
+            &mut Gate::default(),
+            &ctl,
+            Request {
+                program,
+                args,
+                stdin_file: None,
+            },
+            |_, p| {
+                assert!(p.contains("隔离执行"));
+                true
+            },
+        )
+        .unwrap();
+        assert!(
+            r.status.success() && r.stopped.is_none(),
+            "{program} {:?} {}",
+            r.stopped,
+            String::from_utf8_lossy(&r.stderr.head)
+        );
+        if args.first() == Some(&"status") {
+            assert!(String::from_utf8_lossy(&r.stdout.head).contains("test.py"));
+        }
+        if program.ends_with("python3") {
+            assert!(t.0.join("ok").exists() && r.stdout.eof && r.stderr.eof)
+        }
+    }
+
+    if strict {
+        let ready = t.0.join("ready");
+        for stop in [End::TimedOut, End::Cancelled] {
+            let mut ctl = control();
+            let cancelled = || stop == End::Cancelled && ready.exists();
+            ctl.cancelled = &cancelled;
+            ctl.budget.command = Duration::from_millis(500);
+            let r=run_command(&ws,&mut Gate::default(),&ctl,Request{
+                program:"/usr/bin/python3",args:&["-c","import time;open('ready','w').close();print('x'*8192,flush=True);time.sleep(30)"],stdin_file:None
+            },|_,_|true).unwrap();
+            assert_eq!(r.stopped.as_ref(), Some(&stop));
+            assert!(r.stdout.eof && r.stderr.eof);
+            if stop == End::TimedOut {
+                assert!(r.stdout.omitted > 0)
+            }
+            fs::remove_file(&ready).unwrap();
+        }
+    }
 }

@@ -172,7 +172,7 @@ fn tools(full: bool) -> Value {
         "Run an absolute program with a separate args array. For directory listings prefer /usr/bin/ls with args [\"-1\"] and no stdin_file. For byte counts use program /usr/bin/wc, args [\"-c\"]. Use stdin_file for input, never append it to args.",
     );
     if !full {
-        description.push_str(" Only these exact commands are supported:\n");
+        description.push_str(" Offline sandbox at /work mounts read-only /usr and /usr/local toolchains (without full /etc), plus Rust in /opt/rust/bin and Node in /opt/node/bin when installed. Without isolation only these exact commands are supported:\n");
         description.push_str(permissions::COMMANDS);
     }
     let function = |name: &str, description: &str, properties: Value, required: Value| {
@@ -318,7 +318,7 @@ pub(in crate::agent) fn sensitive(text: &str) -> bool {
     .any(|s| lower.contains(s))
 }
 
-fn auth_program(program: &str) -> bool {
+pub(super) fn auth_program(program: &str) -> bool {
     let denied = |path: &Path| {
         matches!(
             path.file_name().and_then(|n| n.to_str()),
@@ -379,7 +379,7 @@ impl Call {
                 && (if full {
                     !auth_program(program)
                 } else {
-                    permissions::supported(
+                    command::sandbox::valid(
                         program,
                         &args.iter().map(String::as_str).collect::<Vec<_>>(),
                     )
@@ -1120,7 +1120,7 @@ mod tests {
             ("run_command", r#"{"program":"wc","args":["-c"]}"#),
             (
                 "run_command",
-                r#"{"program":"/usr/bin/wc","args":["-c","x"]}"#,
+                r#"{"program":"/usr/bin/wc","args":["-c","\u0000"]}"#,
             ),
             (
                 "run_command",

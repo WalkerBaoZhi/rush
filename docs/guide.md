@@ -56,7 +56,7 @@ body = "/usr/bin/wc -c < \"$file\""
 
 ## 会话上下文
 
-E1 起，主提示符 `@任务`、`rush -a TASK` 和已路由到 Agent 的单参数入口统一声明 `read_file`、`search_text`、`replace_text` 和 `run_command`。例如 `rush -a '看看这里有什么'` 可调用 `/usr/bin/ls -1`。ask 和 auto 只接受[命令清单](../src/agent/commands.txt)中的程序及完整参数，拒绝 `ls -la`。文件及标准输入文件须在任务中点名并通过工作区检查，替换前须先读取。执行与结果外发分开授权。
+E1 起，主提示符 `@任务`、`rush -a TASK` 和已路由到 Agent 的单参数入口统一声明 `read_file`、`search_text`、`replace_text` 和 `run_command`。例如 `rush -a '看看这里有什么'` 可调用 `/usr/bin/ls -1`。ask 和 auto 在隔离可用时支持 `ls -la` 等命令，见[命令沙箱](#命令沙箱)。文件及标准输入文件须在任务中点名并通过工作区检查，替换前须先读取。执行与结果外发分开授权。
 
 携带工具时，每轮 SSE 正文最多 512 KiB。整轮结束、没有工具调用、正文非空且非全空白、凭据检查和本地完成核验通过后，才向 stdout 输出一次最终答案。工具轮的中间正文始终丢弃。空回答、全空白回答或工具被拒绝时 stdout 为空，返回 1。P2 前台 Agent 管道保持无工具纯文本实时流式输出。
 
@@ -405,3 +405,13 @@ cargo test --locked --workspace
 ```
 
 集成测试依赖 Linux `procfs`、伪终端（PTY）、Python 3.11+、OpenSSL、回环随机端口、`/bin/sh`、`openat2`、`flistxattr`、`close_range(CLOEXEC)`、`waitid`、`memfd_create` 与 GNU coreutils，详见 [AGENTS.md §4](../AGENTS.md#4-按环境选择命令)。
+
+## 命令沙箱
+
+仅在可信项目目录使用 Agent。ask、auto 的命令可读取并改写整个项目，包括未点名文件。核对审批中的隔离状态、宿主目录、程序和参数。普通 Shell 和 full 保持原路径。命令工具使用绝对程序路径和独立参数数组，拒绝直接提权和身份切换。受限模式还拒绝常见 Shell 入口。执行与结果外发分别审批。
+
+- Linux 或 WSL2 需 `/usr/bin/bwrap`（实测 0.12.0）、可用的用户、挂载、PID、网络等命名空间及 `--disable-userns`。失败时输出降级提示，只可执行[精确清单](../src/agent/commands.txt)。降级命令没有命名空间隔离。缺少 bwrap 的 CI 仍测试清单与拒绝分支。
+- 当前目录映射为 `/work`。每条命令有独立 tmpfs、临时 HOME、Cargo 和构建缓存，结束即丢弃。可在工作区保留构建产物。系统工具和库只读。rustup 与 nvm 分别选择安装目录名字典序最后的真实子目录，映射到 `/opt/rust` 和 `/opt/node`。不复用账号配置、私有包缓存或宿主网络。
+- 隐藏现有 .git、.hg、.svn、.ssh、.config、.local、.env 等路径。仅 `/usr/bin/git status` 无参数或带单一 `--short`、`--porcelain` 可只读查看普通仓库的 HEAD、index、refs、objects、packed-refs，仍隐藏配置及 hooks。gitfile 链接工作树、子模块和自定义配置未支持。
+- 不要把含其他密钥、宿主挂载或并发不可信写入的目录当工作区。按文件名遮蔽无法识别任意凭据，检查与挂载之间仍有竞态。已有硬链接、特殊文件、跨设备目录、超过十万项等会触发保守降级。工作区改动不会自动回滚。
+- 本机完整验收用 `RUSH_REQUIRE_BWRAP=1 cargo test --offline --locked real_workspace_sandbox -- --nocapture`，需要回环 socket、Python、Git、Make、GCC、rustup 和 nvm 工具链。未设置变量时真实隔离用例只做可用时的 ls 冒烟。

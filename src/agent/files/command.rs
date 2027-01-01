@@ -1,4 +1,5 @@
 //! B5 受限命令。只有 run_command 接受工具请求，不进入 Shell、Jobs 或模型历史。
+pub(super) mod sandbox;
 use super::{Action, Control, End, Gate, Workspace, permitted, replace::Snapshot};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::{
@@ -97,9 +98,7 @@ pub(super) fn run_command(
         stdin_file,
     } = request;
     let full = gate.full();
-    if !std::path::Path::new(program).is_absolute()
-        || (!full && !crate::agent::permissions::supported(program, args))
-    {
+    if !std::path::Path::new(program).is_absolute() || (!full && !sandbox::valid(program, args)) {
         return Err(Failure::Denied);
     }
     if let Some(end) = control.stopped() {
@@ -109,6 +108,30 @@ pub(super) fn run_command(
     let command_root = if full { &directory } else { &ws.root };
     let cwd = format!("/proc/self/fd/{}", command_root.as_raw_fd());
     let root = fs::read_link(&cwd).map_err(|_| Failure::Denied)?;
+    let git_status = program == "/usr/bin/git"
+        && matches!(
+            args,
+            ["status"] | ["status", "--short"] | ["status", "--porcelain"]
+        );
+    let plan = if full {
+        None
+    } else {
+        sandbox::probe(&root, command_root, control, git_status)
+    };
+    if let Some(end) = control.stopped() {
+        return Err(Failure::Stopped(end));
+    }
+    let isolation = if full {
+        "full"
+    } else if plan.is_some() {
+        "隔离执行 /work 可读写，断网，注入工具路径和临时缓存"
+    } else {
+        eprintln!("rush: 工作区沙箱不可用，降级到受限清单");
+        if !crate::agent::permissions::supported(program, args) {
+            return Err(Failure::Denied);
+        }
+        "受限清单降级（无隔离）"
+    };
     let input = match stdin_file {
         Some(path) if permitted(path) && (ws.full || ws.readable.contains(&path)) => Some((
             path,
@@ -118,6 +141,7 @@ pub(super) fn run_command(
         None => None,
     };
     let action = Action::Command {
+        isolation,
         root: root.to_str().ok_or(Failure::Denied)?,
         program,
         args,
@@ -134,6 +158,18 @@ pub(super) fn run_command(
         if fs::read_link(&cwd).map_err(|_| Failure::Changed)? != root {
             return Err(Failure::Changed);
         }
+        let mut argv = Vec::new();
+        let (program, args) = if let Some(plan) = &plan {
+            if sandbox::mounts(&root, git_status).as_ref() != Some(plan) {
+                return Err(Failure::Changed);
+            }
+            argv.extend(plan.iter().map(String::as_str));
+            argv.push(program);
+            argv.extend_from_slice(args);
+            (sandbox::BWRAP, argv.as_slice())
+        } else {
+            (program, args)
+        };
         execute(
             program,
             args,
@@ -206,7 +242,9 @@ fn execute(
     let start = (control.now)();
     let mut child = cmd.spawn().map_err(|e| Failure::Spawn(e.kind()))?;
     #[cfg(test)]
-    STARTS.set(STARTS.get() + 1);
+    if program != sandbox::BWRAP || !args.ends_with(&["--", "/usr/bin/true"]) {
+        STARTS.set(STARTS.get() + 1);
+    }
     let group = Pid::from_raw(child.id() as i32);
     let result = monitor(&mut child, group, control, start, limit);
     // 在最后一次发信号后才回收组长，防止 PID 被重用。只等待自己启动的进程。

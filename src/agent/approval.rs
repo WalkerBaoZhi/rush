@@ -23,6 +23,7 @@ pub(super) enum Action<'a> {
         to: &'a str,
     },
     Command {
+        isolation: &'a str,
         root: &'a str,
         program: &'a str,
         args: &'a [&'a str],
@@ -78,12 +79,13 @@ impl Action<'_> {
                 quote(to)
             ),
             Self::Command {
+                isolation,
                 root,
                 program,
                 args,
                 input,
             } => format!(
-                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 环境=空 标准输入只读，结果外发需另行授权",
+                "执行 程序={} 参数=[{}] 目录={} 标准输入={} 宿主环境=空 沙箱={isolation} 标准输入只读，结果外发需另行授权",
                 quote(program),
                 args.iter()
                     .map(|arg| quote(arg))

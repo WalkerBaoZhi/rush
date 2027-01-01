@@ -501,11 +501,13 @@ pub(super) fn ask(
         || "无".into(),
         |v| {
             format!(
-                "端点 {} 模型 {} 动作 {} 策略 {}",
+                "端点 {} 模型 {} 动作 {} 策略 {} 扩展材料与元数据核查 {} 继承凭据 {}",
                 preview_field(&v.endpoint),
                 preview_field(&v.model),
                 preview_field(&v.actions),
-                preview_field(&v.policy)
+                preview_field(&v.policy),
+                v.extended,
+                v.inherit
             )
         },
     );

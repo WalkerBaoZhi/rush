@@ -638,11 +638,13 @@ actions=["run_command"]
                     pair()
                     text = cfg.read_text()+rules
                     cfg.write_text(text)
-                    assert '独立审查器'.encode() in run(b'@@model judge\n')
+                    send(start('@@model judge'), b'{"data":[{"id":"judge"}]}')
+                    answer(b'cancel', '信任并记住')
                     status(1)
                     assert not select.select([sock], [], [], 0)[0]
                     if cmd.startswith('@@providers'):
-                        run(b'@@providers use other judge\n')
+                        send(start('@@providers use other judge', '/target/models'), b'{"data":[{"id":"judge"}]}')
+                        answer(b'cancel', '信任并记住')
                         status(1)
                         assert not select.select([sock], [], [], 0)[0]
                     send(start(cmd, '/target/models'), found)
@@ -768,7 +770,8 @@ actions=["run_command"]
             run(b'@@model --reset\n')
             cfg.write_text(cfg.read_text()+rules)
             assert '暂无'.encode() in run(b'@@model --recent\n')
-            assert '独立审查器'.encode() in run(b'@@model --session judge\n')
+            send(start('@@model --session judge'), b'{"data":[{"id":"judge"}]}')
+            answer(b'cancel', '信任并记住')
             status(1)
             assert not select.select([sock], [], [], 0)[0]
             send(start('@@model --session other/next', '/target/models'), found)

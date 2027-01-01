@@ -146,8 +146,10 @@ fn report(s: &Snapshot, view: Option<&selection::View>, out: &mut impl Write) ->
         if let Some(v) = &r.reviewer {
             writeln!(
                 out,
-                "独立审查器：已配置，动作 {:?}，端点、模型与策略已隐藏",
-                v.actions
+                "独立审查器：已配置，动作 {:?}，扩展材料与元数据核查 {}，继承凭据 {}，端点、模型与策略已隐藏",
+                v.actions,
+                yes(v.extended),
+                yes(v.inherit)
             )?;
         } else {
             writeln!(out, "独立审查器：无")?;

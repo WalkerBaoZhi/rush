@@ -129,6 +129,7 @@ pub(super) struct Gate {
     log: Vec<(Policy, bool)>,
     permissions: Permissions,
     tool: String,
+    completed: Vec<(String, bool)>,
 }
 
 impl Gate {
@@ -227,10 +228,27 @@ impl Gate {
             && reviewer.actions.iter().any(|s| s == name)
         {
             let preview = action.preview();
-            if preview.len() <= ACTION_LIMIT
-                && let Some(allow) = reviewer.review(ctl, &preview)
-            {
-                return if allow { Policy::Allow } else { Policy::Deny };
+            let target = match action {
+                Action::Replace { path, .. } => Some(path),
+                Action::Command { input, .. } => input,
+                _ => None,
+            };
+            let decision = if preview.len() <= ACTION_LIMIT {
+                reviewer.review(
+                    ctl,
+                    &preview,
+                    target,
+                    &self.completed,
+                    matches!(action, Action::Send { .. }),
+                )
+            } else {
+                super::reviewer::Decision::Fault
+            };
+            use super::reviewer::Decision;
+            match decision.report() {
+                Decision::Allow => return Policy::Allow,
+                Decision::Deny => return Policy::Deny,
+                Decision::Ask | Decision::Fault => {}
             }
         }
         if r.fallback == Fallback::Deny {
@@ -290,7 +308,24 @@ impl Gate {
         }
         self.log[number - 1].1 = true;
         // 复用也只执行本次重新构造的不可变动作。
-        execute(action)
+        let result = execute(action);
+        if self
+            .permissions
+            .auto
+            .reviewer
+            .as_ref()
+            .is_some_and(|v| v.extended)
+            && !self.tool.starts_with("session_")
+            && self.tool != "change_directory"
+        {
+            let kind = if matches!(action, Action::Send { .. }) {
+                "send_results"
+            } else {
+                &self.tool
+            };
+            self.completed.push((kind.to_owned(), result.is_ok()));
+        }
+        result
     }
 }
 

@@ -149,7 +149,7 @@ fn d9_driver() {
         assert!(!shell.selection.unwrap().ask);
         return;
     }
-    assert!(Switch::new(Some(("second".into(), "judge".into())), None).is_err());
+    assert!(Switch::new(Some(("second".into(), "judge".into())), None).is_ok());
     let plan = Switch::new(target.clone(), None).unwrap();
     assert!(plan.validate(plan.candidate.pipe().unwrap()).is_err());
     if case == "forged" {

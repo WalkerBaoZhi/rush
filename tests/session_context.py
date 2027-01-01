@@ -206,7 +206,7 @@ fallback="deny"
                 assert first['messages'][1:] == [dict(role='user', content='修一下')]
                 if case in ('approve', 'reject', 'cancel', 'cleared'):
                     buf = b''
-                    while not (m := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
+                    while not (m := re.search(rb'yes\r?\n', buf)):
                         assert select.select([run.fd], [], [], 3)[0], buf
                         buf += os.read(run.fd, 4096)
                     assert (case == 'cleared' or str(cwd).encode() in buf) and b'fake-secret' not in buf
@@ -421,7 +421,7 @@ actions=["run_command","send_results"]
         try:
             with cli(['-a', tasks[2]], stdin=slave, preexec_fn=attach_tty) as p:
                 buf = b''
-                while not (match := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
+                while not (match := re.search(rb'yes\r?\n', buf)):
                     assert select.select([master], [], [], 3)[0], buf
                     buf += os.read(master, 4096)
                 os.write(master, match[0].replace(b'\r', b''))
@@ -526,7 +526,7 @@ fallback="deny"
                 if ask:
                     for step in range(2):
                         buf = b''
-                        while not (m := re.search(rb'yes %d [a-f0-9]{8}\r?\n' % (step + 1), buf)):
+                        while not (m := re.search(rb'yes\r?\n', buf)):
                             assert select.select([run.fd], [], [], 3)[0], buf
                             buf += os.read(run.fd, 4096)
                         if not step:
@@ -597,7 +597,7 @@ fallback="deny"
             request(proposal(name, scope='directory'))
             if scope:
                 buf = b''
-                while not (match := re.search(rb'yes \d+ [a-f0-9]{8}\r?\n', buf)):
+                while not (match := re.search(rb'yes\r?\n', buf)):
                     assert select.select([run.fd], [], [], 3)[0], buf
                     buf += os.read(run.fd, 4096)
                 assert b'clear-session' in buf and b'forget-workspace' in buf, buf

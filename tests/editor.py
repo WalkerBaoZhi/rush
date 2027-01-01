@@ -517,7 +517,7 @@ with socket.socket() as sock:
         os.write(run.fd, b'\n')
         data = b''
         until = time.monotonic() + 3
-        while b'yes 0 ' not in data:
+        while b'yes\r\n' not in data:
             assert select.select([run.fd], [], [], max(0, until-time.monotonic()))[0], data
             data += os.read(run.fd, 4096)
         assert b'SHELL MODE' in run(b'\n')
@@ -588,7 +588,7 @@ with socket.socket() as sock:
             if sock in ready:
                 break
             buf += os.read(run.fd, 8192)
-            match = re.search('默认拒绝，确认请输入 '.encode()+rb'(yes [0-9]+ [0-9a-f]{8}\r?\n)', buf)
+            match = re.search('默认拒绝，确认请输入 '.encode()+rb'(yes\r?\n)', buf)
             if match:
                 os.write(run.fd, match.group(1).replace(b'\r', b''))
                 buf = b''

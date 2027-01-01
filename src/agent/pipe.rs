@@ -80,7 +80,7 @@ impl Input {
         endpoint: &str,
     ) -> bool {
         let preview = format!(
-            "外发管道数据 提供商={:?} 端点={endpoint:?} 模型={model:?} 任务={task:?} 输入={} 字节 {} 行 {} 预览={:?}",
+            "外发管道数据（仅本次，发送全部保留内容供模型分析） 提供商={:?} 端点={endpoint:?} 模型={model:?} 任务={task:?} 输入={} 字节 {} 行 {} 预览={:?}",
             p.instance,
             self.text.len(),
             self.lines,
@@ -91,7 +91,7 @@ impl Input {
             },
             &self.text[..self.text.floor_char_boundary(192)]
         );
-        approval::confirm(control, 1, &preview) == Some(true)
+        approval::confirm_checked(control, 1, &preview, || p.fresh()) == Some(true)
     }
 }
 
@@ -157,6 +157,7 @@ pub(crate) fn run(
     if sensitive(task) {
         return Ok(1);
     }
+    approval::enable_job_control()?;
     let Ok(config) = config::load(delivery, Some(view)) else {
         eprintln!("rush: 管道模型不可用");
         return Ok(1);

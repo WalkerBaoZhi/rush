@@ -577,7 +577,7 @@ def check_models(shell, cfg, history):
 
             def answer(choice, reason):
                 data = b''
-                while not (match := re.search(rb'yes 0 [a-f0-9]{8}', data)):
+                while not (match := re.search(rb'yes(?=\r?\n)', data)):
                     assert select.select([run.fd], [], [], 2)[0], data
                     data += os.read(run.fd, 4096)
                 assert reason.encode() in data and token.encode() not in data

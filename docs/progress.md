@@ -2,6 +2,16 @@
 
 更新于 2027-01-01（北京时间）。**第一阶段通过首轮验收。A5、B1–B6、三种权限模式、Agent 配置 TUI（D0–D22）与 C5 单时段 DeepSeek 真机实测已完成。**
 
+## v1.1 E5 前台审批 · 2027-01-01
+
+- 基线 `bdd8b67` 的离线回环套件通过，124 个单元测试、87 个集成测试，另有 4 个隔离驱动标记 ignored。旧 [PTY 驱动](../tests/approval.py)要求匹配 `yes 1` 加八位十六进制随机数。工具、管道、信任和启动 full 沿用这个格式，权限管理的 mode full 另生成一份。其他配置确认原本只需 yes。
+- [E5](../PLAN.MD#e5-无需抄码的前台审批) 的[菜单](../src/agent/approval/menu.rs)统一读取前台控制终端，清理预输入，默认取消。增强终端支持方向键和 Esc。配置类确认限时 30 秒，任务内审批保留任务预算。最近命令与历史外发不再提供额外复用许可。保留原配置绑定的 full 标记与 reset-full 撤销方式。
+- 隔离 PTY 覆盖独立 stdin、预输入、连发、EOF、取消、超时、停止后原选择失效、bg/fg、终端属性和前台组。[工具](../tests/agent_tools.py)、[管道](../tests/fusion.py)、[信任](../tests/selection.py)、[权限](../tests/permissions.py)及[会话](../tests/session_context.py)覆盖回环请求、并发修改和普通命令边界。编辑器集成套件外层超时由 25 秒调为 45 秒，产品单次审批时限独立。
+- 沙箱创建 socket 返回 EPERM，涉及 agent_loopback、agent_tool_approvals_and_evidence、fusion_acceptance 等，获准后仅用本地假服务复跑。中间一次 epipe_stops_before_next_event 得到 ToolRejected，后续通过，未确认偶发原因。
+- 最终 cargo test --offline --locked --workspace --no-fail-fast 通过，124 个单元测试、87 个集成测试，4 个驱动 ignored。rustfmt、离线锁定 Clippy 全目标 -D warnings、python3 scripts/test_review.py（9 项）和 git diff --check 通过。
+- 第 1 轮 CodeArts 返修（R1，medium）：`authorize` 复用 `menu::choose(None)` 将凭据授权超时从 60 秒缩短为 30 秒。已改为传入带 60 秒期限的 `Control`（`authorize_keeps_sixty_second_deadline` 回归验证 45 秒未过期、60 秒过期），`confirm` 与默认模式切换保持 30 秒不变。
+- 限制与后续验证：40 毫秒静默窗口和输入清空用于拦截连发，无法识别提示出现后刻意延时模拟的逐次按键。未连接真实模型，未做实体终端或登录 Shell 验收。当前仅 worktree 修改，按要求未提交、未推送、未开 PR、未调用 CodeArts。
+
 ## v1.1 E4 独立 AI 审查 · 2027-01-01
 
 - 在 `feat/v11-e4-ai-reviewer` 的 `b17dea6` 基线运行回环 PTY。旧同模型配置在零请求时退出 1。将旧 `review_unknown` 分别替换为低风险 JSON allow 和 metadata 核查请求，均只收到一次审查请求，按 deny 回退退出 1。

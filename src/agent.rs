@@ -150,14 +150,14 @@ pub(crate) fn foreground(
     view: Option<selection::View>,
     context: Option<crate::relocation::Interactive>,
 ) -> io::Result<u8> {
-    if view.is_some() {
-        if let Some(config) = selection::JobConfig::current() {
-            JOB_CONFIG
-                .set(config)
-                .map_err(|_| io::Error::other("重复启动交互任务"))?;
-        }
-        approval::enable_job_control()?;
+    if view.is_some()
+        && let Some(config) = selection::JobConfig::current()
+    {
+        JOB_CONFIG
+            .set(config)
+            .map_err(|_| io::Error::other("重复启动交互任务"))?;
     }
+    approval::enable_job_control()?;
     let mut config = match config::load(delivery, view.as_ref()) {
         Ok(config) => config,
         Err(error) => {

@@ -4,13 +4,9 @@ use crate::agent::{
     Event, Provider, chat,
     models::{self, Failure},
 };
-use crate::editor::Editing;
+
 use nix::unistd::{getpgrp, tcgetpgrp};
-use std::{
-    fs::OpenOptions,
-    io::{self, Read, Write},
-    time::Instant,
-};
+use std::{io, time::Instant};
 
 fn checked(
     view: &selection::View,
@@ -27,6 +23,7 @@ fn checked(
         return Err("端点或模型 ID 无效".into());
     }
     println!("本地配置与安全检查通过（openai-chat）");
+    cfg.permissions.stamp = view.stamp.clone();
     let auth = source.label();
     if let Some(value) = source
         .resolve(
@@ -160,34 +157,22 @@ fn confirm(cfg: &Config, auth: &str) -> io::Result<bool> {
         Ok(())
     };
     check()?;
-    let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let url = chat::endpoint_url(cfg, chat::Endpoint::Chat)?;
-    let mut editing = Editing::question()?;
-    write!(
-        tty,
-        "提供商 {} / openai-chat\n端点 {}\n模型 {:?}，认证 {auth}\n将发送极简合成推理请求，可能产生少量费用，不上传仓库文件、环境变量、命令历史或私有数据。输入 yes 确认 [yes/N] > ",
+    let title = format!(
+        "提供商 {} / openai-chat\n端点 {}\n模型 {:?}，认证 {auth}\n将发送极简合成推理请求，可能产生少量费用，不上传仓库文件、环境变量、命令历史或私有数据。",
         cfg.permissions.instance,
         url.as_str().escape_debug(),
         cfg.model
-    )?;
-    let mut answer = b"yes".iter();
-    let mut valid = true;
-    loop {
-        check()?;
-        let mut byte = [0];
-        if tty.read(&mut byte)? == 0 || matches!(byte[0], 4 | 27) {
-            valid = false;
-            break;
-        }
-        if matches!(byte[0], 10 | 13) {
-            break;
-        }
-        valid &= answer.next() == Some(&byte[0]);
-    }
-    writeln!(tty)?;
-    editing.finish()?;
+    );
+    let answer = crate::agent::approval::menu::choose(
+        &title,
+        &["cancel", "yes"],
+        "[yes/N] > ",
+        None,
+        || cfg.permissions.fresh(),
+    );
     check()?;
-    Ok(valid && answer.next().is_none())
+    Ok(answer == Some("yes") && cfg.permissions.fresh())
 }
 
 pub(in crate::agent) fn probe(provider: &mut impl Provider) -> io::Result<()> {

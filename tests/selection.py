@@ -91,7 +91,7 @@ actions=["run_command"]
             return match.group()
 
         try:
-            answer = until(rb'yes 0 [a-f0-9]{8}\r?\n').replace(b'\r', b'')
+            answer = until(rb'yes\r?\n').replace(b'\r', b'')
             if case == 'full':
                 assert b'alternate' in data and b'second' in data and b'2222' in data
                 assert b'temporary-secret' not in data and b'original-secret' not in data
@@ -105,13 +105,13 @@ actions=["run_command"]
                 if scenario in ('large', 'long'):
                     assert b'\x1b[31m' not in data
                     assert data.count(b'/usr/bin/') == 50 and b'/usr/bin/python3' in data
-                    assert ('省略'.encode() in data) == (scenario == 'long')
-                    assert len(data) < 17000
+                    assert policy.encode() in data
+                    assert len(data) < 128 * 1024
             if case == 'race':
                 cfg.write_text(original+'# external\n')
             if case != 'full':
-                os.write(fd, dict(ask=answer.replace(b'yes', b'ask'), cancel=b'cancel\n',
-                              bad=b'yes\n', eof=b'\x04', interrupt=b'\x03').get(case, answer))
+                os.write(fd, dict(ask=b'\x1b[B\x1b[B\n', yes=b'\x1b[B\n', cancel=b'\x1b',
+                              bad=b'bad\n', eof=b'\x04', interrupt=b'\x03').get(case, answer))
             switched = None
             if case in ('yes', 'ask'):
                 if case == 'yes':

@@ -139,17 +139,16 @@ def exercise(case, expected, endpoint=None):
                     buf += chunk
                     assert len(buf) < 65536
                     text = buf.decode(errors="replace").replace("\r", "")
-                    matches = re.findall(r"动作 #(\d+) (.*?)\n默认拒绝，确认请输入 yes (\d+) ([\da-f]{8})\n",
+                    matches = re.findall(r"动作 #(\d+) (.*?)\n默认拒绝，确认请输入 yes\n",
                                          text, re.S)
                     if len(matches) > answered:
-                        number, prompt, action, code = matches[-1]
-                        assert number == action
+                        number, prompt = matches[-1]
                         root = Path(re.search(r"^root (.+)$", text, re.M)[1])
                         allowed = approval(prompt, root, endpoint, case)
                         if case == "cancel":
                             os.write(master, b"\x03")
                         else:
-                            os.write(master, f"yes {action} {code}\n".encode() if allowed else b"\n")
+                            os.write(master, b"y\n" if allowed else b"\n")
                         answered += 1
             _, status = os.waitpid(pid, 0)
             pid = None

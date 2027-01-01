@@ -227,18 +227,12 @@ impl Wizard<'_> {
             println!("{}", tr("设置未变化", "Settings unchanged"));
             return Ok(());
         }
-        let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;
         let title = format!(
             "{}\n{}",
             diff.join("\n"),
             tr("保存设置？", "Save settings?")
         );
-        match timed_line(&title, "yes/N", None, &mut tty) {
-            Ok(answer) if answer == "yes" => (),
-            Ok(_) => return Ok(()),
-            Err(Stop::Error(e)) if e.kind() == io::ErrorKind::InvalidInput => return Ok(()),
-            Err(e) => return Err(e),
-        }
+        confirm(&title)?;
         foreground()?;
         s.save()?;
         let previous = self.session.selection.take();

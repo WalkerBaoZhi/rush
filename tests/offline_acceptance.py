@@ -320,7 +320,14 @@ actions=["run_command"]
                 assert '仅人工审批' in command(b'@@models --current')
                 idle()
             cfg.write_text((base+rules).replace('model="judge"', 'model="demo"'))
-            assert '独立审查器' in command(b'@@models --session beta/demo')
+            os.write(run.fd, b'@@models --session beta/demo\n')
+            reply(1)
+            data = b''
+            while not re.search(rb'yes 0 [a-f0-9]{8}', data):
+                assert select.select([run.fd], [], [], 2)[0], data
+                data += os.read(run.fd, 4096)
+            assert '信任并记住' in clean(data)
+            clean(run(b'cancel\n'))
             status(1)
             clean(history.read_bytes())
 

@@ -50,7 +50,11 @@ REJECT = {
 SHARED = ('review_shared', 'review_spent')
 
 
-def serve(listener, step, responses, task, history, case):
+EXTENDED = ('review_metadata', 'review_file', 'review_repeat', 'review_critical', 'review_high',
+            'review_bad', 'review_write', 'review_500', 'review_disconnect', 'review_ask', 'review_timeout', 'review_interrupt', 'review_fallback', 'review_tool')
+SUCCESS = ('review_metadata', 'review_file')
+
+def serve(listener, step, responses, task, history, case, pid):
     with listener.accept()[0] as conn, conn.makefile('rb') as stream:
         conn.settimeout(3)
         assert stream.readline() == b'POST /v1/chat/completions HTTP/1.1\r\n'
@@ -66,12 +70,54 @@ def serve(listener, step, responses, task, history, case):
         if 'temperature' in body:
             conn.sendall(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
             raise AssertionError('unexpected temperature')
-        if body['model'] == 'independent':
-            assert b'hidden-' not in raw
-            assert case.startswith('review_') and 'tools' not in body and step == (5 if case in SHARED else 3)
-            assert b'authorization' not in headers and len(body['messages']) == 2
-            assert '/usr/bin/wc' in body['messages'][1]['content'] and task.encode() not in raw
-            verdict = 'ALLOW' if case in SHARED else {'review_allow': 'ALLOW', 'review_deny': 'DENY', 'review_unknown': 'unclear'}[case]
+        if 'tools' not in body and case.startswith('review_'):
+            assert b'hidden-' not in raw and b'reasoning_' not in raw
+            assert step == (5 if case in SHARED else 3)
+            messages = body['messages']
+            assert '/usr/bin/wc' in messages[1]['content']
+            if case in EXTENDED:
+                assert body['model'] == 'fixture' and headers[b'authorization'] == b'Bea' + b'rer fixture-key'
+                data = json.loads(messages[1]['content'])
+                assert data['untrusted_goal_and_constraints'] == task
+                assert ['replace_text', True] in data['completed_action_success']
+                assert len(messages) in (2, 4)
+                if len(messages) == 4:
+                    assert json.loads(messages[-1]['content'])['untrusted_target_bytes'] == 6
+                if case in ('review_timeout', 'review_interrupt'):
+                    start = time.monotonic()
+                    if case == 'review_interrupt':
+                        os.kill(pid, signal.SIGINT)
+                    conn.settimeout(18 if case == 'review_timeout' else 2)
+                    assert conn.recv(1) == b''
+                    if case == 'review_timeout':
+                        assert 14 < time.monotonic() - start < 18
+                    return False
+                if case == 'review_tool':
+                    conn.sendall(HEADER + calls(('bad', 'replace_text', dict(path='test.in', old='hello', new='bad'))))
+                    return False
+                if case == 'review_500':
+                    conn.sendall(b'HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n')
+                    return False
+                if case == 'review_disconnect':
+                    return False
+                risk = {'review_critical':'critical', 'review_high':'high'}.get(case, 'medium')
+                verdict = json.dumps(dict(risk=risk, authorization='goal_clear', decision='ask' if case == 'review_ask' else 'allow',
+                                          reason='hidden-review', alternative='read_only'))
+                if case == 'review_repeat' or (case == 'review_metadata' and len(messages) == 2):
+                    verdict = '{"check":"metadata"}'
+                if case == 'review_write':
+                    verdict = '{"check":"run_command"}'
+                if case == 'review_fallback':
+                    verdict = '{'
+                if case == 'review_bad':
+                    verdict = 'ALLOW'
+            else:
+                assert len(messages) == 2 and task.encode() not in raw and b'authorization' not in headers
+                assert body['model'] == ('fixture' if case == 'review_same' else 'independent')
+                verdict = 'ALLOW' if case in SHARED else {
+                    'review_same': '{"risk":"low","authorization":"goal_clear","decision":"allow","reason":"bounded"}',
+                    'review_allow': 'ALLOW', 'review_deny': 'DENY', 'review_unknown': 'unclear',
+                    'review_legacy_ask': 'ASK'}[case]
             conn.sendall(HEADER + event(dict(content=verdict), 'stop') + DONE)
             return False
         assert headers[b'authorization'] == b'Bearer fixture-key'
@@ -96,7 +142,7 @@ def serve(listener, step, responses, task, history, case):
             expected = {}
             if case == 'trim' and first:
                 expected['reasoning_content'] = 'x'*72000
-            if first and case in ('deepseek', 'review_allow'):
+            if first and case in ('deepseek', 'review_allow', 'review_metadata'):
                 expected['reasoning_content'] = 'hidden-' + '思'*6000
             if first and case == 'router':
                 expected['reasoning_details'] = DETAILS
@@ -146,7 +192,7 @@ def run(case, root, listener, env):
     if case == "ok":
         responses[0] = calls(read)
         history[0] = history[0][:1]
-    if case in ('deepseek', 'review_allow'):
+    if case in ('deepseek', 'review_allow', 'review_metadata'):
         responses[0] = (event(dict(reasoning_content='hidden-'))
                         + event(dict(reasoning_content='思', tool_calls=[]))*6000 + responses[0])
     if case == 'marker':
@@ -181,7 +227,10 @@ def run(case, root, listener, env):
         'marker': (2, 1, 1), 'exact': (7, 7, 0), 'exhausted': (7, 7, 1),
         'reserved': (7, 1, 0), 'review_shared': (6, 0, 0), 'review_spent': (6, 0, 1),
         'review_allow': (4, 0, 0), 'review_deny': (3, 0, 1), 'review_unknown': (3, 0, 1),
-        'same_model': (0, 0, 1), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
+        'review_same': (4, 0, 0), 'review_legacy_ask': (3, 0, 1),
+        'blocked_material': (3, 0, 1),
+        **{c: (4, 0, 0) if c in SUCCESS else (3, 0, 1) for c in EXTENDED},
+        'review_fallback': (4, 1, 0), 'review_interrupt': (3, 0, 130), 'auto': (4, 0, 0), 'auto_local': (4, 4, 0), 'auto_deny': (1, 0, 1),
         'wrong_model': (1, 0, 1), 'wrong_workspace': (1, 0, 1), 'wrong_endpoint': (1, 0, 1),
         'override': (4, 6, 0), 'full': (4, 1, 0), 'remembered': (4, 0, 0),
         'untrusted_full': (4, 1, 0),
@@ -232,11 +281,11 @@ def run(case, root, listener, env):
             buf = b''
             step = answered = reviewed = 0
             while True:
-                assert time.monotonic() - start < 6, (case, step, answered)
+                assert time.monotonic() - start < (22 if case == "review_timeout" else 6), (case, step, answered)
                 ready = select.select([tty, listener], [], [], .1)[0]
                 if listener in ready:
                     assert step + reviewed < 7, case
-                    if serve(listener, step, responses, task, history, case):
+                    if serve(listener, step, responses, task, history, case, pid):
                         step += 1
                     else:
                         reviewed += 1
@@ -284,7 +333,17 @@ def run(case, root, listener, env):
             for label in labels.get(case, []):
                 assert label.encode() in buf.split('动作事实'.encode())[-1], (case, label, buf[-300:])
             assert not list(root.glob('.rush-*'))
-            assert reviewed == int(case.startswith("review_")), case
+            assert reviewed == int(case.startswith("review_")) + int(case in ("review_metadata", "review_repeat")), case
+            if case in ('blocked_material','review_tool'):
+                assert '独立审查 拒绝'.encode() in buf
+            if case in ('review_ask','review_high','review_legacy_ask'):
+                assert '需人工决定'.encode() in buf
+            if case in EXTENDED:
+                assert '共同误判'.encode() in buf
+                if case in SUCCESS:
+                    assert '改用只读操作'.encode() in buf
+                if case in ('review_bad','review_500','review_disconnect','review_timeout'):
+                    assert '技术故障'.encode() in buf
             actual = (step, answered, os.waitstatus_to_exitcode(result))
             if size:
                 assert (preview in buf.replace(b'\r', b'')) == (size <= 2048), (case, actual, buf.decode()[-450:])
@@ -302,6 +361,8 @@ def run(case, root, listener, env):
             output.seek(0)
             assert output.read() == (b'verified' if status == 0 else b''), case
             expected = {'interrupt': b'hello\n', 'pipe': b'hello\n', 'stale': b'hullo\n', 'review_deny': b'hello\n', 'review_unknown': b'hello\n', 'partial': b'hello\n', 'ok': b'hello\n', 'late': b'hullo\n', 'deny_command': b'hello\n'}
+            if case in EXTENDED or case in ('blocked_material','review_legacy_ask'):
+                expected[case] = b'hello\n'
             if not size:
                 assert file.read_bytes() == (b'hello\n' if status == 0 and case not in ('exact', 'reserved', *SHARED) else expected.get(case, before)), case
             assert not select.select([listener], [], [], 0)[0]
@@ -363,13 +424,42 @@ actions=["run_command"]
 policy="Only byte counting"
 """
     config.write_text(base + reviewer)
-    for case in ('review_allow', 'review_deny', 'review_unknown', *SHARED):
+    for case in ('review_allow', 'review_deny', 'review_unknown', 'review_legacy_ask', *SHARED):
         run(case, root, sock, env)
     # Five reads + wc leave only the final request. Expect one manual fallback.
     config.write_text(base + reviewer.replace('fallback="deny"', 'fallback="ask"'))
     run('reserved', root, sock, env)
     config.write_text(base + reviewer.replace('independent', 'fixture'))
-    run('same_model', root, sock, env)
+    run('review_same', root, sock, env)
+    extended = reviewer.split('[permissions.auto.reviewer]')[0] + """
+[permissions.auto.reviewer]
+extended=true
+actions=["run_command"]
+policy="Only byte counting"
+"""
+    config.write_text(base + extended)
+    for case in EXTENDED:
+        if case not in ('review_file', 'review_fallback'):
+            run(case, root, sock, env)
+    config.write_text(base + extended.replace('fallback="deny"', 'fallback="ask"'))
+    run('review_fallback', root, sock, env)
+    config.write_text(base + extended.replace('Only byte counting', 'Bea' + 'rer synthetic'))
+    run('blocked_material', root, sock, env)
+    version = '1'*32
+    slot = config.parent / f'credential-chosen-{version}'
+    slot.touch(mode=0o600)
+    slot.write_text(env['TEST_KEY'])
+    config.write_text(f"""version=2
+[agent]
+provider="chosen"
+model="fixture"
+[providers.chosen]
+protocol="openai-chat"
+base_url="{endpoint}"
+credential="file:{version}"
+""" + extended)
+    run('review_file', root, sock, {k:v for k,v in env.items() if k != 'TEST_KEY'})
+    slot.unlink()
     full = base + '[permissions]\nmode="full"\n'
     config.write_text(full)
     for case in ('full_no_tty', 'deny_full', 'full', 'remembered'):

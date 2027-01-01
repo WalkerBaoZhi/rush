@@ -540,11 +540,7 @@ actions=["run_command"]
                 begin()
                 request()
                 run(prompt=prompt)
-                if decision == b'self':
-                    assert '独立审查器'.encode() in run(b'1\n')
-                    status(1)
-                    continue
-                os.write(run.fd, b'2\n')
+                os.write(run.fd, b'1\n' if decision == b'self' else b'2\n')
                 data = b''
                 while not (match := re.search(rb'yes 0 ([0-9a-f]{8})\r\n', data)):
                     assert select.select([run.fd], [], [], 2)[0], data
@@ -554,7 +550,7 @@ actions=["run_command"]
                     status(0)
                     assert cfg.read_text() == original
                     continue
-                if decision == b'cancel':
+                if decision in (b'self', b'cancel'):
                     run(b'cancel\n')
                     assert cfg.read_text() == original
                     continue

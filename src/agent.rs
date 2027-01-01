@@ -1,6 +1,7 @@
 //! 显式 Agent 与只读模型发现。模型事件不能回到 Shell 解析器。
 mod permissions;
 pub(crate) mod pipe;
+mod reviewer;
 pub(crate) use permissions::Mode;
 mod chat;
 pub(crate) mod models;
@@ -194,7 +195,14 @@ fn run_task(
         })?
     };
     let result = (|| {
-        let permissions = std::mem::take(&mut config.permissions);
+        let mut permissions = std::mem::take(&mut config.permissions);
+        if let Some(v) = &mut permissions.auto.reviewer {
+            // 已经通过主目标的 S3 校验。独立端点仅用此值做泄露检查。
+            v.primary_key.clone_from(&config.api_key);
+            if v.extended {
+                v.goal = task.into();
+            }
+        }
         let model = config.model.clone();
         let Ok(mut provider) = chat::Chat::new(
             &runtime,

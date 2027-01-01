@@ -152,7 +152,7 @@ api_key_env="D18_B"
                             clean(run(key))
                             status(code)
                     for line in (b'@@settings set theme plain', b'@@permissions mode full'):
-                        command(line, b'[] > ' if b'permissions' in line else b'[yes/N] > ')
+                        command(line, b'[yes/N] > ')
                         clean(run(key))
                         status(code)
                 if term == 'xterm':
@@ -283,7 +283,7 @@ actions=["run_command"]
                 os.write(run.fd, b'@@models --session beta/demo\n')
                 reply(1)
                 data = b''
-                while not (match := re.search(rb'yes 0 [a-f0-9]{8}', data)):
+                while not (match := re.search(rb'yes(?=\r?\n)', data)):
                     assert select.select([run.fd], [], [], 2)[0]
                     data += os.read(run.fd, 4096)
                 assert '信任并记住' in clean(data)
@@ -323,7 +323,7 @@ actions=["run_command"]
             os.write(run.fd, b'@@models --session beta/demo\n')
             reply(1)
             data = b''
-            while not re.search(rb'yes 0 [a-f0-9]{8}', data):
+            while not re.search(rb'yes(?=\r?\n)', data):
                 assert select.select([run.fd], [], [], 2)[0], data
                 data += os.read(run.fd, 4096)
             assert '信任并记住' in clean(data)

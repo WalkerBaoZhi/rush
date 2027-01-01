@@ -237,8 +237,8 @@ fn confirm(cfg: &Config, reason: &str) -> bool {
         deadline: Some(Instant::now() + Duration::from_secs(60)),
     };
     let preview = format!(
-        "{reason}，无法在线校验模型是否存在，仍切换到 {} / {:?}？",
-        cfg.permissions.instance, cfg.model
+        "{reason}，无法在线校验模型是否存在，仍切换到 {} / {:?} / {:?}？",
+        cfg.permissions.instance, cfg.permissions.raw_endpoint, cfg.model
     );
     approval::confirm(&ctl, 0, &preview) == Some(true)
 }

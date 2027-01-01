@@ -125,7 +125,10 @@ impl Wizard<'_> {
             let current = default.permissions.instance == name;
             if list.partial || list.ids.is_empty() {
                 eprintln!("模型列表为空或不完整，无法完整验证");
-                confirm("确认继续更新认证并保留默认模型？")?;
+                confirm(&format!(
+                    "确认继续更新认证并保留默认模型？{name} / {:?}",
+                    default.model
+                ))?;
             } else if current && !list.ids.contains(&default.model) {
                 eprintln!("原默认模型不在列表中，请重新选择");
                 let model = self.model(list)?;
@@ -144,7 +147,10 @@ impl Wizard<'_> {
         if cfg.permissions.instance == name {
             self.review(draft, &cfg, &source)?;
         }
-        confirm("确认保存配置？")?;
+        confirm(&format!(
+            "保存 {name} 的认证并撤销其旧信任。默认 {} / {:?}。确认保存配置？",
+            cfg.permissions.instance, cfg.model
+        ))?;
         foreground()?;
         let warning = snapshot.publish_draft(
             &name,
@@ -197,7 +203,10 @@ impl Wizard<'_> {
             Source::Env(_) => eprintln!("仅移除引用，回环实例将无认证访问，宿主环境变量保持不变"),
             _ => eprintln!("将删除受管凭据并保留失效引用，需 @@connect 重新绑定"),
         }
-        confirm("确认解除认证？")?;
+        confirm(&format!(
+            "确认解除认证？{name} / {uri:?} / {}",
+            source.label()
+        ))?;
         foreground()?;
         let warning = snapshot.disconnect(name, &mut self.session.vault, &System)?;
         self.finish_connection(snapshot, name, warning, matches!(source, Source::Env(_)))?;

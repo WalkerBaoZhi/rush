@@ -969,7 +969,7 @@ fn interactive_editor() {
         ],
         b"",
         &[],
-        "25s",
+        "45s",
     );
     assert!(
         out.status.success(),

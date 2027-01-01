@@ -1,5 +1,5 @@
 //! 权限快照只由用户配置和显式 CLI 构造。模型不能选择模式或修改规则。
-use super::{Control, End, approval::confirm, output};
+use super::{Control, End, approval::confirm_checked, output};
 use serde::Deserialize;
 use std::{
     io::Write,
@@ -232,6 +232,11 @@ impl Permissions {
                 || r.reviewer.is_some())
     }
 
+    pub(super) fn fresh(&self) -> bool {
+        self.stamp.is_empty()
+            || super::config::storage::Snapshot::load().is_ok_and(|s| s.stamp() == self.stamp)
+    }
+
     pub fn enter(&self, control: &Control<'_>, endpoint: &str, model: &str) -> Result<(), End> {
         let mode = match self.mode {
             Mode::Ask => "ask 待我审批",
@@ -267,7 +272,7 @@ impl Permissions {
             model,
             endpoint,
             if self.consent.is_some() {
-                "本次确认将对当前配置持续生效。"
+                "本次确认将对当前配置持续生效，可用 @@permissions reset-full 撤销。"
             } else {
                 "仅本任务生效。"
             }
@@ -282,7 +287,7 @@ impl Permissions {
             .map_err(|_| End::Failed)?;
             return Ok(());
         }
-        if confirm(control, 0, &warning) != Some(true) {
+        if confirm_checked(control, 0, &warning, || self.fresh()) != Some(true) {
             return Err(control.stopped().unwrap_or(End::ToolRejected));
         }
         if let Some(path) = &self.consent {

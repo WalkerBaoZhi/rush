@@ -1,4 +1,4 @@
-//! 草稿和受保护的待发布凭据留在父会话。联网、授权挑战分别交给前台作业。
+//! 草稿和受保护的待发布凭据留在父会话。联网、授权确认分别交给前台作业。
 use super::{
     credentials::{self, Keyring, Page, Source, System},
     select, selection,
@@ -62,14 +62,7 @@ fn foreground() -> Result<()> {
 }
 
 fn line(title: &str, default: &str) -> Result<String> {
-    timed_line(title, default, None, &mut io::stderr().lock())
-}
-fn timed_line(
-    title: &str,
-    default: &str,
-    deadline: Option<std::time::Instant>,
-    out: &mut impl Write,
-) -> Result<String> {
+    let out = &mut io::stderr().lock();
     let invalid =
         |message: &'static str| Stop::Error(io::Error::new(io::ErrorKind::InvalidInput, message));
     foreground()?;
@@ -79,9 +72,6 @@ fn timed_line(
     let mut input = Vec::new();
     loop {
         foreground()?;
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Err("确认超时".into());
-        }
         match poll(&mut [PollFd::new(tty.as_fd(), PollFlags::POLLIN)], 80u16) {
             Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
             Err(e) => return Err(io::Error::from(e).into()),
@@ -133,29 +123,54 @@ fn timed_line(
     String::from_utf8(input).map_err(|_| invalid("输入编码无效"))
 }
 
-pub(super) fn authorize(title: &str) -> std::result::Result<(), &'static str> {
-    let denied = "凭据未获授权，已拒绝请求";
-    let mut tty = File::options()
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| denied)?;
-    match timed_line(
-        title,
-        "yes/N",
-        Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
-        &mut tty,
-    ) {
-        Ok(answer) if answer == "yes" && foreground().is_ok() => Ok(()),
-        _ => Err(denied),
+fn authorize_control(now: std::time::Instant) -> crate::agent::Control<'static> {
+    crate::agent::Control {
+        budget: crate::agent::Budget::default(),
+        cancelled: &terminal::interrupt_pending,
+        now: &std::time::Instant::now,
+        deadline: Some(now + std::time::Duration::from_secs(60)),
     }
 }
 
+pub(super) fn authorize(title: &str) -> std::result::Result<(), &'static str> {
+    let denied = "凭据未获授权，已拒绝请求";
+    foreground().map_err(|_| denied)?;
+    let ctl = authorize_control(std::time::Instant::now());
+    let answer = crate::agent::approval::menu::choose(
+        title,
+        &["cancel", "yes"],
+        "[yes/N] > ",
+        Some(&ctl),
+        || true,
+    );
+    foreground().map_err(|_| denied)?;
+    if answer == Some("yes") {
+        Ok(())
+    } else {
+        Err(denied)
+    }
+}
+
+#[test]
+fn authorize_keeps_sixty_second_deadline() {
+    use std::time::{Duration, Instant};
+    let ctl = authorize_control(Instant::now());
+    assert!(!ctl.approval_expired(Duration::from_secs(45)));
+    assert!(ctl.approval_expired(Duration::from_secs(60)));
+}
+
+fn choice<'a>(title: &str, choices: &[&'a str]) -> Result<&'a str> {
+    foreground()?;
+    let answer = crate::agent::approval::menu::choose(title, choices, "[yes/N] > ", None, || true);
+    foreground()?;
+    Ok(answer.unwrap_or("cancel"))
+}
+
 fn confirm(title: &str) -> Result<()> {
-    match line(title, "yes/N") {
-        Ok(answer) if answer.eq_ignore_ascii_case("yes") => Ok(()),
-        Ok(_) => Err(Stop::Status(0)),
-        Err(Stop::Error(e)) if e.kind() == io::ErrorKind::InvalidInput => Err(Stop::Status(0)),
-        Err(e) => Err(e),
+    if choice(title, &["cancel", "yes"])? == "yes" {
+        Ok(())
+    } else {
+        Err(Stop::Status(0))
     }
 }
 
@@ -378,8 +393,10 @@ impl Wizard<'_> {
         let (mut cfg, source) = super::resolve(name, provider, Some("pending"), None)?;
         if self.onboarding {
             let target = chat::endpoint_url(&cfg, chat::Endpoint::Models)?;
-            eprintln!("提供商 {name}，认证 {}，目标 GET {target}", source.label());
-            confirm("确认向上述目标发送请求和所选凭据？")?;
+            confirm(&format!(
+                "提供商 {name}，认证 {}，目标 GET {target}\n确认向上述目标发送请求和所选凭据？",
+                source.label()
+            ))?;
         } else if selection::View::current().stamp != snapshot.stamp() {
             return Err(selection::RETRY.into());
         }
@@ -407,7 +424,7 @@ impl Wizard<'_> {
         let path = &snapshot.path;
         let existing = !self.onboarding;
         let status = self.session.wizard_job(move || {
-            if existing && selection::View::current().stamp != snapshot.stamp() {
+            if selection::View::current().stamp != snapshot.stamp() {
                 return Err(io::Error::other(selection::RETRY));
             }
             if existing && selection::target(None).is_none_or(|default| default.instance != name) {
@@ -428,7 +445,7 @@ impl Wizard<'_> {
             {
                 cfg.api_key.replace(value);
             }
-            if existing && selection::View::current().stamp != snapshot.stamp() {
+            if selection::View::current().stamp != snapshot.stamp() {
                 return Err(io::Error::other(selection::RETRY));
             }
             models::discover(cfg, Query::Onboard(output))
@@ -457,7 +474,7 @@ impl Wizard<'_> {
         if !models::valid_id(&id) {
             return Err("模型 ID 无效".into());
         }
-        confirm("确认使用未验证的模型 ID？")?;
+        confirm(&format!("确认使用未验证的模型 ID？{id:?}"))?;
         Ok(id)
     }
 
@@ -481,7 +498,7 @@ impl Wizard<'_> {
             .into(),
         );
         let (cfg, source) = select(draft)?;
-        eprintln!(
+        let summary = format!(
             "目标 {:?}，v1 原文备份 {}\n提供商 {} / openai-chat\n端点 {}\n认证 {}\n默认模型 {}",
             snapshot.path,
             if snapshot.legacy {
@@ -496,9 +513,11 @@ impl Wizard<'_> {
         );
         self.review(draft, &cfg, &source)?;
         if fresh {
-            let choice = line(
-                "确认保存配置？auto（推荐，受限工具，未授权时转人工）输入 yes 或 auto；ask（受限工具，人工审批）输入 ask；full（账户权限，另需风险确认）输入 full",
-                "yes/N",
+            let choice = choice(
+                &format!(
+                    "{summary}\n确认保存配置？auto（推荐，受限工具，未授权时转人工）输入 yes 或 auto；ask（受限工具，人工审批）输入 ask；full（账户权限，另需风险确认）输入 full"
+                ),
+                &["cancel", "yes", "ask", "full", "auto"],
             )?;
             let mode = match choice.to_ascii_lowercase().as_str() {
                 "yes" | "auto" => "auto",
@@ -506,12 +525,15 @@ impl Wizard<'_> {
                 "full" => "full",
                 _ => return Err(Stop::Status(0)),
             };
+            if mode == "full" {
+                permissions::full_challenge(&cfg)?;
+            }
             draft.insert(
                 "permissions".into(),
                 Table::from_iter([("mode".into(), Value::from(mode))]).into(),
             );
         } else {
-            confirm("确认保存配置？")?;
+            confirm(&format!("{summary}\n确认保存配置？"))?;
         }
         foreground()?;
         let warning = snapshot.publish_draft(
@@ -536,11 +558,6 @@ impl Wizard<'_> {
     fn review(&mut self, draft: &mut Table, cfg: &super::Config, source: &Source) -> Result<()> {
         if cfg.permissions.needs_review() {
             let code = self.session.wizard_job(|| {
-                // 复核沿用规范模式和随机挑战。Esc 也结束本行，父作业守卫恢复终端。
-                use nix::sys::termios::{self, SetArg, SpecialCharacterIndices};
-                let mut mode = termios::tcgetattr(io::stdin())?;
-                mode.control_chars[SpecialCharacterIndices::VEOL as usize] = 27;
-                termios::tcsetattr(io::stdin(), SetArg::TCSAFLUSH, &mode)?;
                 Ok(
                     match selection::ask(draft, cfg, source).map_err(io::Error::other)? {
                         Some(Answer::Yes) => 0,

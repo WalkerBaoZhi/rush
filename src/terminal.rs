@@ -48,6 +48,10 @@ fn restricted_subreaper() {
     assert_eq!(tolerate(Err(EIO)), Err(EIO));
 }
 
+pub fn interrupt_pending() -> bool {
+    closing() || INTERRUPTED.load(Ordering::Relaxed)
+}
+
 pub fn interrupted() -> bool {
     closing() || INTERRUPTED.swap(false, Ordering::Relaxed)
 }

@@ -55,7 +55,10 @@ impl Gate {
     }
     pub(super) fn key(&self, action: Action<'_>) -> Option<String> {
         let g = &self.grants;
-        if g.raw.is_empty() || matches!(action, Action::LocalRead | Action::Blocked) {
+        if g.raw.is_empty()
+            || matches!(self.tool.as_str(), "session_last" | "session_history")
+            || matches!(action, Action::LocalRead | Action::Blocked)
+        {
             return None;
         }
         let cwd = std::env::current_dir().ok()?;
@@ -102,12 +105,8 @@ impl Gate {
                 || g.session.as_ref().is_some_and(|v| v.contains(&k))
                 || g.pending.contains(&k)
                 || self.permissions.grants.contains(&k))
-                && self.fresh()
+                && self.permissions.fresh()
         })
-    }
-    fn fresh(&self) -> bool {
-        self.permissions.stamp.is_empty()
-            || Snapshot::load().is_ok_and(|s| s.stamp() == self.permissions.stamp)
     }
     pub(super) fn request(
         &mut self,
@@ -133,7 +132,7 @@ impl Gate {
             )
             .is_some();
         let preview = format!(
-            "{action}\n接收端 {:?} 模型 {:?}\nyes 仅本次，task 到任务结束{}{}，替换确认行首 yes，保留编号和随机码",
+            "{action}\n接收端 {:?} 模型 {:?}\nyes 仅本次，task 到任务结束{}{}，取消任务停止任务内复用",
             self.permissions.raw_endpoint,
             self.permissions.recipient,
             if session {
@@ -149,8 +148,13 @@ impl Gate {
                 ""
             }
         );
-        let answer = scoped_challenge(ctl, n, &preview, false, true);
-        if ctl.stopped().is_some() || !self.fresh() || self.key(a).as_ref() != Some(&key) {
+        let answer = scoped_challenge(ctl, n, &preview, false, Some((session, persistent)), || {
+            self.permissions.fresh() && self.key(a).as_ref() == Some(&key)
+        });
+        if ctl.stopped().is_some()
+            || !self.permissions.fresh()
+            || self.key(a).as_ref() != Some(&key)
+        {
             return false;
         }
         let dest = match answer {
@@ -232,6 +236,17 @@ fn exact_grant_matrix() {
         endpoint: "https://example.invalid",
         source: "history",
         delta: "row",
+        resend: "",
+    };
+    assert!(gate.key(send).is_none());
+    gate.select("session_last");
+    assert!(gate.key(send).is_none());
+    gate.select("session_context");
+    gate.bind("directory", vec![]);
+    let send = Action::Send {
+        endpoint: "https://example.invalid",
+        source: "directory",
+        delta: "cwd",
         resend: "",
     };
     let key = gate.key(send).unwrap();

@@ -1,4 +1,4 @@
-"""生产 -a 的回环回归。用 PTY 回答本次挑战，stdout 与审批终端分离。"""
+"""生产 -a 的回环回归。用 PTY 回答本次审批，stdout 与审批终端分离。"""
 import errno
 import json
 import os
@@ -272,6 +272,8 @@ def run(case, root, listener, env):
                 os.close(reader)
             os.dup2(writer if writer is not None else output.fileno(), 1)
             flags = ['--permissions', 'ask'] if case == 'override' else []
+            if case in ("ok", "deny_write", "full", "deny_full") and env.get("TERM") != "dumb":
+                env["TERM"] = "xterm"
             os.execve(RUSH, [RUSH, *flags, '-a', task], env)
         try:
             if writer is not None:
@@ -300,7 +302,7 @@ def run(case, root, listener, env):
                 if not chunk:
                     break
                 buf += chunk
-                matches = re.findall('默认拒绝，确认请输入 '.encode() + rb'(yes [0-9]+ [0-9a-f]{8}\r?\n)', buf)
+                matches = re.findall('默认拒绝，确认请输入 '.encode() + rb'(yes\r?\n)', buf)
                 if len(matches) > answered:
                     seen = time.monotonic()
                     answered += 1
@@ -314,7 +316,10 @@ def run(case, root, listener, env):
                     if case == 'late' and answered == 6:
                         file.write_bytes(b'hullo\n')
                     deny = case.startswith('deny') and answered == approvals
-                    reply = b'\n' if deny else matches[-1].replace(b'\r', b'')
+                    reply = b'\n' if deny else b'y\n'
+                    if case in ("ok", "deny_write", "full", "deny_full") and env.get("TERM") != "dumb":
+                        assert b'\x1b[7mcancel' in buf
+                        reply = b'\x1b' if deny else b'\x1b[B\n'
                     os.write(tty, b'\x03' if case == 'cancel' or (case == 'interrupt' and answered == 4) else reply)
                     wait += time.monotonic() - seen
             _, result = os.waitpid(pid, 0)
@@ -350,7 +355,7 @@ def run(case, root, listener, env):
                 if size == 2048:
                     url = f'http://127.0.0.1:{listener.getsockname()[1]}/v1'
                     details = (f'接收端 "{url}" 模型 "fixture"\nyes 仅本次，task 到任务结束，'
-                               'remember 到 @@permissions forget-workspace，替换确认行首 yes，保留编号和随机码')
+                               'remember 到 @@permissions forget-workspace，取消任务停止任务内复用')
                     assert preview + b'\n' + details.encode() in buf.replace(b'\r', b'')
                 assert ('替换 目录='.encode() in buf) == (size <= 2048)
                 assert file.read_bytes() == (replacement.encode() + b'\n' + padding.encode() if status == 0 else before)
@@ -464,6 +469,9 @@ credential="file:{version}"
     config.write_text(full)
     for case in ('full_no_tty', 'deny_full', 'full', 'remembered'):
         run(case, root, sock, env)
+    config.write_text(full + '# plain terminal\n')
+    for case in ('deny_full', 'full'):
+        run(case, root, sock, dict(env, TERM='dumb'))
     previous = set(config.parent.glob('.full-*'))
     config.write_text(full + '# new snapshot\n')
     run('full_no_tty', root, sock, env)

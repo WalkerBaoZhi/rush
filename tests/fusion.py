@@ -105,7 +105,7 @@ def call(name, **args):
 
 
 def exchange(server, reply=DONE, run=None):
-    # 等待下一次请求时逐条响应终端实际给出的挑战码。
+    # 等待下一次请求时逐条响应终端实际给出的选项。
     output = b''
     pending = b''
     end = time.monotonic() + 4
@@ -117,7 +117,7 @@ def exchange(server, reply=DONE, run=None):
         chunk = os.read(run.fd, 8192)
         output += chunk
         pending += chunk
-        if match := re.search('确认请输入 '.encode()+rb'(yes \d+ [a-f0-9]{8}\r?\n)', pending):
+        if match := re.search('确认请输入 '.encode()+rb'(yes\r?\n)', pending):
             if '替换 目录='.encode() in pending:
                 assert Path(FILE).read_bytes() == b'helo\n'
             os.write(run.fd, match[1].replace(b'\r', b''))
@@ -169,7 +169,7 @@ fi""")
         edit, prompts = result(server, run, 'replace_text',
                                call('run_command', program='/usr/bin/wc', args=['-c'], stdin_file=FILE))
         assert edit == 'replaced' and '替换 目录='.encode() in prompts and FILE.encode() in prompts
-        assert re.search(rb'yes \d+ [a-f0-9]{8}', prompts)
+        assert re.search(rb'yes', prompts)
         assert result(server, run, 'run_command')[0] == '6'
         assert b'accepted' in run()
         status(run, 0)
@@ -177,7 +177,7 @@ fi""")
 
         os.write(run.fd, '@复验 ./build_check'.encode()+SHIFT*2+b'\n')
         _, warning = exchange(server, call('run_command', program=str(build), args=[]), run)
-        assert b'yes 0 ' in warning and '任意程序'.encode() in warning
+        assert b'yes\r\n' in warning and '任意程序'.encode() in warning
         report, _ = result(server, run, 'run_command')
         assert json.loads(report) == dict(exit=0, stdout='BUILD_OK\n', stderr='')
         assert b'accepted' in run()
@@ -186,7 +186,7 @@ fi""")
         os.write(run.fd, '@帮我进入刚才出错的模块目录'.encode()+SHIFT+b'\n')
         exchange(server, call('change_directory', path='mod_a'), run)
         registered, prompts = result(server, run, 'change_directory')
-        assert 'Registered' in registered and str(module).encode() in prompts and b'yes ' in prompts
+        assert 'Registered' in registered and str(module).encode() in prompts and b'yes\r\n' in prompts
         assert b'accepted' in run()
         pwd(run, module)
         assert (str(root)+'\r\n').encode() in run(b'cd -\n')
@@ -336,10 +336,23 @@ def analysis_pipe(shell, server, cfg):
         status(run, 0)
         os.write(run.fd, b'echo hi | @check\n')
         preview = b''
-        while not re.search(rb'yes 1 [a-f0-9]{8}\r?\n', preview):
+        while not re.search(rb'yes\r?\n', preview):
             preview += run(prompt=b'\n')
         run(b'no\n')
         status(run, 1)
+        for keys in (b'\x1b', b'y\ny\n', b'\x1b[B\n'):
+            preview = run(b'echo hi | @check\n', prompt=b'yes\r\n')
+            assert b'\x1b[7mcancel' in preview and b'remember' not in preview
+            os.write(run.fd, keys)
+            if keys == b'\x1b[B\n':
+                messages, _ = exchange(server)
+                assert 'hi' in messages[-1]['content']
+                assert b'accepted' in run()
+                status(run, 0)
+            else:
+                run()
+                status(run, 1)
+                assert not select.select([server], [], [], 0)[0]
         run(b'/bin/true | @privatepipe\n')
         status(run, 1)
     history = Path('state/rush/history').read_bytes()
@@ -367,36 +380,42 @@ def analysis_pipe(shell, server, cfg):
             output = run(b'/bin/cat sample | @check\n')
             assert b'fixture-819' not in output and b'hidden' not in output
             status(run, 1)
-            assert b'yes 1 ' not in output and not select.select([server], [], [], 0)[0]
+            assert b'yes\r\n' not in output and not select.select([server], [], [], 0)[0]
         for word, task in ((b'task-list', b'check'), (b'disk-0', b'check'),
                            (b'risk-high', b'ask-mode'), (b'oldpwd=/tmp', b'check')):
             os.write(run.fd, b'echo '+word+b' | @'+task+b'\n')
             messages, preview = exchange(server, run=run)
-            assert re.search(rb'yes 1 [a-f0-9]{8}\r?\n', preview)
+            assert re.search(rb'yes\r?\n', preview)
             content = messages[-1]['content'].encode()
             assert word in content and task in content
             assert b'accepted' in run()
             status(run, 0)
-        run(b"echo hi | @check | /bin/sh -c '/bin/sleep 0.3; /bin/cat'\nno\n")
+        run(b"echo hi | @check | /bin/sh -c '/bin/sleep 0.3; /bin/cat'\n", prompt=b'yes\r\n')
+        run(b'no\n')
         result = run(b'probe $?\n')
         assert b'result:0\r\n' in result, result
-        run(b'echo hi | @check | /usr/bin/wc -l\nno\n')
+        run(b'echo hi | @check | /usr/bin/wc -l\n', prompt=b'yes\r\n')
+        run(b'no\n')
         status(run, 0)
-        run(b'/usr/bin/yes | @check\nno\n')
+        run(b'/usr/bin/yes | @check\n', prompt=b'yes\r\n')
+        run(b'no\n')
         status(run, 1)
-        run(b'linger | @check\nno\n')
+        run(b'linger | @check\n', prompt=b'yes\r\n')
+        run(b'no\n')
         status(run, 1)
-        run(b"linger | @check | /bin/sh -c '/bin/cat; exit 7'\nno\n")
+        run(b"linger | @check | /bin/sh -c '/bin/cat; exit 7'\n", prompt=b'yes\r\n')
+        run(b'no\n')
         status(run, 7)
         assert not (proc/'task'/str(run.pid)/'children').read_text()
         run(b'/bin/true | @check | /usr/bin/wc -l\n')
         status(run, 0)
-        run(b'probe hi | @check\nno\n')
+        run(b'probe hi | @check\n', prompt=b'yes\r\n')
+        run(b'no\n')
         status(run, 1)
         assert not select.select([server], [], [], 0)[0]
         start = time.monotonic()
         timeout = run(b'probe hi | @check\n', timeout=65)
-        assert b'yes 1 ' in timeout and time.monotonic() - start >= 59
+        assert b'yes\r\n' in timeout and time.monotonic() - start >= 59
         status(run, 1)
         assert not select.select([server], [], [], 0)[0]
         for data, expected, cut in [(b'a'*32768,32768,False),(b'a'*32769,32768,True),
@@ -506,15 +525,15 @@ def agent_jobs(shell, server, cfg):
             else:
                 def challenge():
                     data = b''
-                    while not (match := re.search(rb'yes 1 [a-f0-9]{8}', data)):
+                    while not (match := re.search(rb'yes(?=\r?\n)', data)):
                         assert select.select([run.fd], [], [], 3)[0], data
                         data += os.read(run.fd, 4096)
                     return match[0]
-                old = challenge()
+                challenge()
                 stop()
                 os.write(run.fd, b'fg\n')
-                assert challenge() != old
-                run(old+b'\n')
+                challenge()
+                run(b'\n')
                 status(run, 1)
                 pwd(run, Path.cwd())
             clean()

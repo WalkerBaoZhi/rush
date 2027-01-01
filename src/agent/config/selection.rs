@@ -284,14 +284,7 @@ impl View {
 
 // 各字段独立限长，避免大规则遮住后续权限。先转义，再按 UTF-8 边界截断。
 fn preview_field(value: impl std::fmt::Debug) -> String {
-    // 11 个动态字段连同省略标记、实例名和固定提示须放入 16 KiB。
-    const MAX: usize = 1400;
-    let mut text = format!("{value:?}");
-    if text.len() > MAX {
-        text.truncate(text.floor_char_boundary(MAX));
-        text.push_str("…（其余内容已省略）");
-    }
-    text
+    format!("{value:?}")
 }
 
 // D7/D6 的内部管理作业。父进程限定候选目标，子进程仅在控制终端复核。

@@ -216,8 +216,9 @@ impl Wizard<'_> {
         name: &str,
         detail: &str,
     ) -> Result<()> {
-        eprintln!("将删除提供商 {detail}");
-        confirm("确认删除此提供商及其受管凭据？")?;
+        confirm(&format!(
+            "将删除提供商 {detail}\n确认删除此提供商及其受管凭据？"
+        ))?;
         foreground()?;
         let keep = view.target.as_ref().is_some_and(|t| t.0 != name);
         let warning =

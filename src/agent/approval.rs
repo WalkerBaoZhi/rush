@@ -1,5 +1,6 @@
 //! B2 前台审批。动作由本地构造，模型不能指定策略或审批号。
 mod grants;
+pub(super) mod menu;
 use super::{
     Control, End, Mode,
     permissions::{Fallback, Permissions},
@@ -287,6 +288,17 @@ impl Gate {
             Policy::Deny => false,
             Policy::Ask => match snapshot.clone() {
                 Some(key) => self.request(control, number, action, key),
+                None if !self.permissions.stamp.is_empty() => {
+                    let preview = action.preview();
+                    preview.len() <= ACTION_LIMIT
+                        && ask(
+                            number,
+                            &format!(
+                                "{preview}\n接收端 {:?} 模型 {:?}",
+                                self.permissions.raw_endpoint, self.permissions.recipient
+                            ),
+                        )
+                }
                 None => ask(number, &action.preview()),
             },
         };
@@ -303,7 +315,11 @@ impl Gate {
             };
             let _ = writeln!(out, "rush: #{number} {kind} {policy:?} approved={allowed}");
         }
-        if !allowed || !self.active() || snapshot != self.key(action) {
+        if !allowed
+            || (policy == Policy::Ask && snapshot.is_none() && !self.permissions.fresh())
+            || !self.active()
+            || snapshot != self.key(action)
+        {
             return Err(End::ToolRejected);
         }
         self.log[number - 1].1 = true;
@@ -331,7 +347,7 @@ impl Gate {
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// 仅由交互 @ 的独立子进程启用。每次继续都使已展示的挑战失效。
+// 仅由独占进程的 Agent 入口启用。每次继续都使旧选择失效。
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn enable_job_control() -> std::io::Result<()> {
     // SAFETY: 信号回调只更新无锁原子计数，子进程随本次任务退出。
@@ -354,7 +370,7 @@ fn foreground(tty: &File) -> nix::Result<bool> {
     Ok(true)
 }
 
-// 只读取控制终端。随机挑战防止预输入、跨任务重播和模型猜测下一动作号。
+// 只读取控制终端。菜单不接受模型提供的选项。
 #[derive(PartialEq)]
 pub(super) enum Answer {
     Task,
@@ -367,7 +383,17 @@ pub(super) enum Answer {
 const ACTION_LIMIT: usize = 2048;
 
 pub(super) fn confirm(control: &Control<'_>, number: usize, preview: &str) -> Option<bool> {
-    challenge(control, number, preview, false).map(|s| s == Answer::Yes)
+    confirm_checked(control, number, preview, || true)
+}
+
+pub(super) fn confirm_checked(
+    control: &Control<'_>,
+    number: usize,
+    preview: &str,
+    fresh: impl Fn() -> bool,
+) -> Option<bool> {
+    scoped_challenge(control, number, preview, false, None, &fresh)
+        .map(|s| s == Answer::Yes && fresh())
 }
 
 pub(super) fn challenge(
@@ -376,16 +402,19 @@ pub(super) fn challenge(
     preview: &str,
     switch: bool,
 ) -> Option<Answer> {
-    scoped_challenge(control, number, preview, switch, false)
+    scoped_challenge(control, number, preview, switch, None, || true)
 }
 fn scoped_challenge(
     control: &Control<'_>,
     number: usize,
     preview: &str,
     switch: bool,
-    scoped: bool,
+    scoped: Option<(bool, bool)>,
+    fresh: impl Fn() -> bool,
 ) -> Option<Answer> {
-    let limit = if switch || scoped {
+    let limit = if switch {
+        128 * 1024
+    } else if scoped.is_some() {
         16 * 1024
     } else {
         ACTION_LIMIT
@@ -393,114 +422,39 @@ fn scoped_challenge(
     if preview.len() > limit || control.deadline.is_none() {
         return None;
     }
-    let mut tty = loop {
-        if control.stopped().is_some() {
-            return None;
+    let mut choices = vec!["cancel", "yes"];
+    if switch {
+        choices.push("ask");
+    }
+    if let Some((session, persistent)) = scoped {
+        choices.push("task");
+        if session {
+            choices.push("session");
         }
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags((OFlag::O_NOCTTY | OFlag::O_NONBLOCK).bits())
-            .open("/dev/tty")
-        {
-            Ok(file) => break file,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    };
-    'resume: loop {
-        let epoch = GENERATION.load(Ordering::Relaxed);
-        if control.stopped().is_some() {
-            return None;
-        }
-        let start = (control.now)();
-        let mut random = [0; 4];
-        File::open("/dev/urandom")
-            .ok()?
-            .read_exact(&mut random)
-            .ok()?;
-        let answer = format!("yes {number} {:08x}\n", u32::from_ne_bytes(random));
-        let manual = answer.replacen("yes", "ask", 1);
-        let prompt = if switch {
-            format!(
-                "\n{preview}\n取消请输入 cancel（默认取消）\n仅人工审批请输入 {manual}信任并记住请输入 {answer}"
-            )
-        } else {
-            format!("\n动作 #{number} {preview}\n默认拒绝，确认请输入 {answer}")
-        };
-        let mut pending = prompt.as_bytes();
-        let mut line = [0; 128];
-        let mut received = None;
-        loop {
-            if control.stopped().is_some() {
-                return None;
-            }
-            let state = foreground(&tty);
-            // 先采样时钟再核对代数，跨暂停的旧样本不能写入永久超时标志。
-            let elapsed = (control.now)().duration_since(start);
-            if GENERATION.load(Ordering::Relaxed) != epoch {
-                continue 'resume;
-            }
-            match state {
-                Ok(false) if epoch != 0 => {
-                    nix::sys::signal::raise(nix::sys::signal::Signal::SIGTTIN).ok()?;
-                    continue 'resume;
-                }
-                Err(nix::errno::Errno::EINTR) => continue,
-                Ok(true) => (),
-                _ => return None,
-            }
-            if control.approval_expired(elapsed) {
-                return None;
-            }
-            if GENERATION.load(Ordering::Relaxed) != epoch {
-                continue 'resume;
-            }
-            if let Some(n) = received {
-                return Some(if line.get(..n) == Some(answer.as_bytes()) {
-                    Answer::Yes
-                } else if scoped
-                    && line.get(..n) == Some(answer.replacen("yes", "task", 1).as_bytes())
-                {
-                    Answer::Task
-                } else if scoped
-                    && line.get(..n) == Some(answer.replacen("yes", "session", 1).as_bytes())
-                {
-                    Answer::Session
-                } else if scoped
-                    && line.get(..n) == Some(answer.replacen("yes", "remember", 1).as_bytes())
-                {
-                    Answer::Remember
-                } else if switch && line.get(..n) == Some(manual.as_bytes()) {
-                    Answer::Ask
-                } else {
-                    Answer::Cancel
-                });
-            }
-            let result = if pending.is_empty() {
-                tty.read(&mut line).map(|n| received = Some(n))
-            } else {
-                tty.write(pending).and_then(|n| {
-                    if n == 0 {
-                        return Err(std::io::ErrorKind::WriteZero.into());
-                    }
-                    pending = &pending[n..];
-                    Ok(())
-                })
-            };
-            if GENERATION.load(Ordering::Relaxed) != epoch {
-                continue 'resume;
-            }
-            match result {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(_) => return None,
-            }
+        if persistent {
+            choices.push("remember");
         }
     }
+    let title = if switch {
+        format!("{preview}\n仅人工审批 ask，信任并记住 yes，取消 cancel")
+    } else {
+        format!("动作 #{number} {preview}")
+    };
+    let answer = menu::choose(
+        &title,
+        &choices,
+        "默认拒绝，确认请输入 yes\n",
+        Some(control),
+        fresh,
+    )?;
+    Some(match answer {
+        "yes" => Answer::Yes,
+        "ask" => Answer::Ask,
+        "task" => Answer::Task,
+        "session" => Answer::Session,
+        "remember" => Answer::Remember,
+        _ => Answer::Cancel,
+    })
 }
 
 #[test]
@@ -557,7 +511,7 @@ fn policy_and_one_shot_preview() {
 fn controlling_terminal() {
     use std::{process::Command, time::Instant};
     if let Ok(case) = std::env::var("RUSH_B2_CHILD") {
-        if matches!(case.as_str(), "resume" | "expired" | "bg") {
+        if matches!(case.as_str(), "resume" | "expired" | "bg" | "arrow_resume") {
             use nix::sys::signal::{SigSet, Signal};
             std::io::stdin().read_exact(&mut [0]).unwrap();
             enable_job_control().unwrap();
@@ -596,7 +550,7 @@ fn controlling_terminal() {
         assert_eq!(
             result,
             match case.as_str() {
-                "accept" | "resume" | "bg" => Ok(()),
+                "accept" | "arrow_yes" | "resume" | "bg" => Ok(()),
                 "cancel" => Err(End::Cancelled),
                 "short" | "timeout" | "expired" => Err(End::TimedOut),
                 _ => Err(End::ToolRejected),

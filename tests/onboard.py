@@ -542,7 +542,7 @@ actions=["run_command"]
                 run(prompt=prompt)
                 os.write(run.fd, b'1\n' if decision == b'self' else b'2\n')
                 data = b''
-                while not (match := re.search(rb'yes 0 ([0-9a-f]{8})\r\n', data)):
+                while not (match := re.search(rb'yes\r\n', data)):
                     assert select.select([run.fd], [], [], 2)[0], data
                     data += os.read(run.fd, 4096)
                 if decision == b'esc':
@@ -554,7 +554,7 @@ actions=["run_command"]
                     run(b'cancel\n')
                     assert cfg.read_text() == original
                     continue
-                run(decision+b' 0 '+match[1]+b'\n', prompt)
+                run(decision+b'\n', prompt)
                 run(b'yes\n')
                 status(0)
                 data = tomllib.loads(cfg.read_text())
@@ -569,10 +569,10 @@ actions=["run_command"]
             assert '无法感知'.encode() in run(b'D6_ENV\n', prompt)
             request(b'fixture-env')
             data = b''
-            while not (match := re.search(rb'yes 0 ([0-9a-f]{8})\r\n', data)):
+            while not (match := re.search(rb'yes\r\n', data)):
                 assert select.select([run.fd], [], [], 2)[0], data
                 data += os.read(run.fd, 4096)
-            run(b'ask 0 '+match[1]+b'\n', prompt)
+            run(b'ask\n', prompt)
             run(b'yes\n')
             status(0)
             assert tomllib.loads(cfg.read_text())['permissions']['trust'] == {}

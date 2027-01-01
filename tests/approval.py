@@ -8,15 +8,16 @@ import signal
 import subprocess
 import sys
 import time
+import termios
 
 command = [sys.argv[1], "--exact", "agent::approval::controlling_terminal"]
 
 
-jobs = ("resume", "expired", "bg")
+jobs = ("resume", "expired", "bg", "arrow_resume")
 
 
 def child(case):
-    return subprocess.Popen(command, env={"RUSH_B2_CHILD": case},
+    return subprocess.Popen(command, env={"RUSH_B2_CHILD": case, "TERM": "xterm" if case.startswith("arrow") else "dumb"},
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, start_new_session=case == "none",
                             process_group=0 if case in (*jobs, "background") else -1)
@@ -26,6 +27,7 @@ def check(case):
     if case in jobs:
         # libtest 主线程继承屏蔽字，只有审批线程解除屏蔽。
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCONT})
+    saved = termios.tcgetattr(0) if case != "none" else None
     proc = child(case)
     try:
         if case in jobs:
@@ -51,6 +53,9 @@ def check(case):
                 time.sleep(.45)
             os.kill(proc.pid, signal.SIGCONT)
         output, _ = proc.communicate(b"yes 1\n", timeout=6)
+        if saved:
+            assert saved == termios.tcgetattr(0), case
+            assert os.tcgetpgrp(0) == (proc.pid if case in jobs else os.getpgrp()), case
         assert proc.returncode == 0 and b"1 passed" in output, (case, proc.returncode, output)
     finally:
         if proc.poll() is None:
@@ -78,7 +83,7 @@ def read_master():
 
 
 check("none")
-for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "cancel", "timeout", "short", *jobs):
+for case in ("accept", "arrow_yes", "arrow_no", "arrow_esc", "preinput", "deny", "stale", "unknown", "eof", "background", "cancel", "timeout", "short", *jobs):
     pid, master = pty.fork()
     if not pid:
         check(case)
@@ -87,31 +92,38 @@ for case in ("accept", "deny", "stale", "wrong_code", "eof", "background", "canc
         end = time.monotonic() + 6
         buf = b""
         offset = 0
+        if case == "preinput":
+            os.write(master, b"y\n")
         if case != "background":
-            while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf[offset:])):
+            while not (match := re.search(rb"yes\r?\n", buf[offset:])):
                 buf += read_master()
             assert b"fake\\nyes 1" in buf
             answer = match.group().replace(b"\r", b"")
             if case in jobs:
                 with open(f"/proc/{pid}/task/{pid}/children") as children:
                     target = int(children.read().strip())
+                if case == "arrow_resume":
+                    os.write(master, b"\x1b[B")
+                    while b"\x1b[7myes" not in buf:
+                        buf += read_master()
                 os.kill(target, signal.SIGSTOP)
                 if case != "expired":
                     offset = len(buf)
-                    while not (match := re.search(rb"yes 1 [0-9a-f]{8}\r?\n", buf[offset:])):
+                    while not (match := re.search(rb"yes\r?\n", buf[offset:])):
                         buf += read_master()
-                    fresh = match.group().replace(b"\r", b"")
-                    assert fresh != answer
-                    os.write(master, fresh)
+                    os.write(master, b"\n" if case == "arrow_resume" else b"y\n")
+            elif case.startswith("arrow"):
+                assert b"\x1b[7mcancel" in buf
+                os.write(master, b"\x1b[B"+{"arrow_yes":b"\n","arrow_no":b"\x1b[A\n","arrow_esc":b"\x1b"}[case])
+            elif case == "preinput":
+                time.sleep(.1)
+                os.write(master, b"\n")
             elif case == "accept":
                 os.write(master, answer)
             elif case == "stale":
-                os.write(master, answer.replace(b"yes 1 ", b"yes 2 "))
-            elif case == "wrong_code":
-                # 保持动作号、长度和十六进制格式，只改随机码的第一位。
-                prefix, code = answer.rsplit(b" ", 1)
-                digit = b"1" if code.startswith(b"0") else b"0"
-                os.write(master, prefix + b" " + digit + code[1:])
+                os.write(master, b"y\ny\n")
+            elif case == "unknown":
+                os.write(master, b"unknown\n")
             elif case == "deny":
                 os.write(master, b"\n")
             elif case == "eof":

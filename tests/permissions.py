@@ -1,4 +1,4 @@
-"""D14. No provider requests, including during terminal challenges."""
+"""D14. No provider requests, including during terminal approvals."""
 import hashlib
 import os
 from pathlib import Path
@@ -101,14 +101,14 @@ api_key_env="SECRET_REF"
             assert cfg.stat().st_ino == inode
             change(b' mode ask')
             assert data()['mode'] == 'ask'
-            for key in (b'yes\n', b'\x1b', b'\x04', b'\x03'):
-                cmd(b' mode full', b'[] > ')
+            for key in (b'bad\n', b'\x1b', b'\x04', b'\x03'):
+                cmd(b' mode full', prompt)
                 run(key)
                 status(130 if key == b'\x03' else 0)
                 assert data()['mode'] == 'ask'
-            warning = cmd(b' mode full', b'[] > ')
+            warning = cmd(b' mode full', prompt)
             assert '任意程序'.encode() in warning
-            run(re.search(rb'yes 0 [0-9a-f]{8}', warning).group()+b'\n')
+            run(b'y'+b'\n')
             status(0)
             assert data()['mode'] == 'full' and not list(cfg.parent.glob('.full-*'))
             cmd(b' reset-full')
@@ -138,7 +138,7 @@ api_key_env="SECRET_REF"
             assert other.exists() and not marker.exists()
             # Abort the independent full gate before any HTTP request.
             challenge = run(os.fsencode(sys.argv[1])+b' -a demo\n', b'\r\n')
-            while not re.search(rb'yes 0 [0-9a-f]{8}', challenge):
+            while not re.search(rb'yes(?=\r?\n)', challenge):
                 challenge += run(prompt=b'\r\n')
             run(b'no\n')
             status(1)
@@ -211,7 +211,7 @@ base_url="{url}"
             run(b'\n', b'Esc')
             run(b'\x1b[B', b'Esc')
             assert b'read_file' in run(b'\n', prompt)
-            run(b'yes\n')
+            run(b'\x1b[B\n')
             status(0)
             assert data()['mode'] == 'auto' and data()['trust'] == {}
         assert credential.stat().st_atime_ns == 10**9

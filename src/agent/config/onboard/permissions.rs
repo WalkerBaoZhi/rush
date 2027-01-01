@@ -2,7 +2,6 @@
 use super::super::valid_instance;
 use super::*;
 use crate::agent::{Mode, permissions::Fallback};
-use std::time::{Duration, Instant};
 
 enum Action<'a> {
     Clear,
@@ -59,36 +58,14 @@ fn tty_output() -> Result<File> {
     Ok(std::fs::OpenOptions::new().write(true).open("/dev/tty")?)
 }
 
-fn confirm(title: &str) -> Result<()> {
-    if timed_line(title, "yes/N", None, &mut tty_output()?)? == "yes" {
-        Ok(())
-    } else {
-        Err(Stop::Status(0))
-    }
-}
-
-fn full_challenge(default: &super::super::Config) -> Result<()> {
-    let mut bytes = [0; 4];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let answer = format!("yes 0 {:08x}", u32::from_ne_bytes(bytes));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let input = timed_line(
-        &format!(
-            "警告：默认目标 {} / {:?}，full 允许跨目录读写、执行任意程序、联网和外发结果。下次任务仍需独立确认。30 秒内确认请输入 {answer}",
-            default.permissions.instance, default.model
-        ),
-        "",
-        Some(deadline),
-        &mut tty_output()?,
-    )?;
-    foreground()?;
-    if Instant::now() >= deadline {
-        return Err("确认超时".into());
-    }
-    if input != answer {
-        return Err(Stop::Status(0));
-    }
-    Ok(())
+pub(super) fn full_challenge(default: &super::super::Config) -> Result<()> {
+    confirm(&format!(
+        "警告：默认目标 {} / {:?} / {:?}，默认模式 {} → full，允许跨目录读写、执行任意程序、联网和外发结果。下次任务仍需独立确认。30 秒内确认",
+        default.permissions.instance,
+        default.permissions.raw_endpoint,
+        default.model,
+        default.permissions.mode.name()
+    ))
 }
 
 fn report(s: &Snapshot, view: Option<&selection::View>, out: &mut impl Write) -> Result<()> {

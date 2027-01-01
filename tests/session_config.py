@@ -203,7 +203,7 @@ policy="count"
                     function=dict(name='run_command', arguments=json.dumps(args)))
         reply(main, dict(tool_calls=[call]), 'tool_calls')
         data = b''
-        while not (match := re.search(rb'yes 0 [a-f0-9]{8}', data)):
+        while not (match := re.search(rb'yes(?=\r?\n)', data)):
             assert select.select([run.fd], [], [], 2)[0], data[-150:]
             data += os.read(run.fd, 4096)
         assert reviewer.split('/v1')[0].encode() in data and b'fixture3' not in data
